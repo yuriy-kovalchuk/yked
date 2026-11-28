@@ -1,0 +1,97 @@
+name: CD
+
+on:
+  push:
+    tags: ["v*"]
+
+# A release always runs to completion: cancelling it midway could leave a half-made Release.
+concurrency:
+  group: cd-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  # The same gate as CI, and it builds the three binaries this job publishes: a tag pushed on
+  # a commit that fails it publishes nothing.
+  checks:
+    uses: ./.github/workflows/ci.yml
+    permissions:
+      contents: read
+
+  release:
+    name: Publish the three signed binaries
+    needs: checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write # the only job that writes: it creates the GitHub Release
+      id-token: write # keyless cosign signing: the signature names this workflow, no key to store
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # First, before anything is published: the tag must be semver, and CHANGELOG.md must
+      # already carry this release. Its section is the release notes, so a forgotten
+      # release-prep commit fails here instead of shipping a release nobody described.
+      - name: Verify the release-prep commit
+        run: |
+          ver="${GITHUB_REF_NAME#v}"
+          if ! [[ "$ver" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]]; then
+            echo "::error::tag $GITHUB_REF_NAME is not semver (expected e.g. v0.1.0, or v0.1.0-alpha.1)"
+            exit 1
+          fi
+          awk -v ver="$ver" '
+            index($0, "## [" ver "]") == 1 { on = 1; next }
+            on && /^## \[/ { exit }
+            on && /^\[[^]]+\]: / { exit }
+            on { print }
+          ' CHANGELOG.md > "$RUNNER_TEMP/notes.md"
+          if ! grep -q '[^[:space:]]' "$RUNNER_TEMP/notes.md"; then
+            echo "::error::CHANGELOG.md has no '## [$ver]' section; move the [Unreleased] entries" \
+              "under it, with today's date, before tagging"
+            exit 1
+          fi
+          cat "$RUNNER_TEMP/notes.md"
+
+      - name: Collect the binaries CI built
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: yked-*
+          path: dist
+          merge-multiple: true
+
+      # The names carry the tag (git describe on the tagged checkout), as `yked --version` does.
+      - name: Check the names
+        run: |
+          ls -l dist
+          for target in aarch64-apple-darwin x86_64-unknown-linux-musl aarch64-unknown-linux-musl; do
+            test -f "dist/yked-$target-$GITHUB_REF_NAME" || {
+              echo "::error::dist/yked-$target-$GITHUB_REF_NAME is missing"
+              exit 1
+            }
+          done
+
+      - name: Install cosign
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+
+      # Signed before the Release exists, so a signing failure publishes nothing rather than
+      # unsigned binaries. Each bundle holds the signature, the certificate and the log proof.
+      - name: Sign the binaries (keyless cosign)
+        run: |
+          chmod +x dist/yked-*
+          (cd dist && sha256sum yked-* > SHA256SUMS)
+          for f in dist/yked-*; do
+            cosign sign-blob --yes --bundle "$f.sigstore.json" "$f"
+          done
+
+      # A version with a suffix (v0.1.0-alpha.1) is marked as a pre-release.
+      - name: Create the GitHub release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          prerelease=()
+          [[ "$GITHUB_REF_NAME" == *-* ]] && prerelease=(--prerelease)
+          gh release create "$GITHUB_REF_NAME" \
+            --title "yked $GITHUB_REF_NAME" \
+            --notes-file "$RUNNER_TEMP/notes.md" \
+            "${prerelease[@]}" \
+            dist/yked-* dist/SHA256SUMS

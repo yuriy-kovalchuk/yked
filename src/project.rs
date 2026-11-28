@@ -1,0 +1,462 @@
+//! The Project tool window: the files under a folder, as a tree that opens folders on demand.
+
+use std::cell::Cell;
+use std::collections::HashSet;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver};
+use std::time::Duration;
+
+use notify_debouncer_mini::notify::{RecommendedWatcher, RecursiveMode};
+use notify_debouncer_mini::{DebounceEventResult, Debouncer, new_debouncer};
+
+/// Folders that are never shown.
+const HIDDEN: [&str; 1] = [".git"];
+/// How long files must stay still before the tree reads its folders again.
+const SETTLE: Duration = Duration::from_millis(200);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Entry {
+    pub path: PathBuf,
+    pub name: String,
+    /// How many folders deep below the root.
+    pub depth: usize,
+    pub kind: EntryKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EntryKind {
+    File,
+    Folder { is_expanded: bool },
+}
+
+/// The rows of the tree as shown, top to bottom: a folder's open contents follow it.
+pub struct ProjectTree {
+    root: PathBuf,
+    entries: Vec<Entry>,
+    selected: usize,
+    /// The first row shown; drawing moves it to keep the selection in sight.
+    pub scroll: Cell<usize>,
+    /// Columns wide, its edge included; dragging the edge changes it.
+    width: u16,
+    /// Watches the folders shown, so files added or removed outside yked show up; None
+    /// when the system can't watch files (the tree then stays as read).
+    watch: Option<Watch>,
+}
+
+/// The folders the tree shows (the root and every open folder), each watched on its own, so
+/// a big folder nobody opened (`target/`) costs nothing.
+struct Watch {
+    changes: Receiver<()>,
+    debouncer: Debouncer<RecommendedWatcher>,
+    watched: HashSet<PathBuf>,
+}
+
+impl Watch {
+    fn start() -> Option<Self> {
+        let (sender, changes) = mpsc::channel();
+        let debouncer = new_debouncer(SETTLE, move |events: DebounceEventResult| {
+            if events.is_ok_and(|events| !events.is_empty()) {
+                // nobody listens once the tree has gone; nothing left to do then
+                let _ = sender.send(());
+            }
+        })
+        .ok()?;
+        Some(Self {
+            changes,
+            debouncer,
+            watched: HashSet::new(),
+        })
+    }
+
+    /// Watches exactly `folders`.
+    fn follow(&mut self, folders: HashSet<PathBuf>) {
+        let watcher = self.debouncer.watcher();
+        for gone in self.watched.difference(&folders) {
+            // a folder deleted outside is no longer watched anyway
+            let _ = watcher.unwatch(gone);
+        }
+        for new in folders.difference(&self.watched) {
+            // one that can't be watched (no permission) just doesn't update by itself
+            let _ = watcher.watch(new, RecursiveMode::NonRecursive);
+        }
+        self.watched = folders;
+    }
+}
+
+/// The tool window's width at first, and the least it can be dragged to.
+const DEFAULT_WIDTH: u16 = 32;
+const MIN_WIDTH: u16 = 16;
+
+impl ProjectTree {
+    pub fn open(root: &Path) -> io::Result<Self> {
+        let root = root.canonicalize()?;
+        let entries = read_folder(&root, 0)?;
+        let mut tree = Self {
+            root,
+            entries,
+            selected: 0,
+            scroll: Cell::new(0),
+            width: DEFAULT_WIDTH,
+            watch: Watch::start(),
+        };
+        tree.follow_shown_folders();
+        Ok(tree)
+    }
+
+    pub fn width(&self) -> u16 {
+        self.width
+    }
+
+    /// A drag of the edge: the tool window is `width` columns wide, but never narrower than
+    /// its least width.
+    pub fn set_width(&mut self, width: u16) {
+        self.width = width.max(MIN_WIDTH);
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// The name shown above the tree: the root folder's.
+    pub fn title(&self) -> String {
+        self.root.file_name().map_or_else(
+            || self.root.display().to_string(),
+            |name| name.to_string_lossy().into_owned(),
+        )
+    }
+
+    pub fn entries(&self) -> &[Entry] {
+        &self.entries
+    }
+
+    pub fn selected(&self) -> usize {
+        self.selected
+    }
+
+    /// Moves the selection by `rows`, stopping at either end.
+    pub fn move_by(&mut self, rows: isize) {
+        let last = self.entries.len().saturating_sub(1);
+        self.selected = self.selected.saturating_add_signed(rows).min(last);
+    }
+
+    pub fn select(&mut self, row: usize) {
+        if row < self.entries.len() {
+            self.selected = row;
+        }
+    }
+
+    pub fn select_first(&mut self) {
+        self.selected = 0;
+    }
+
+    pub fn select_last(&mut self) {
+        self.selected = self.entries.len().saturating_sub(1);
+    }
+
+    /// `l` / Enter on a folder: opens it, or if open, moves into it. On a file: the file to open.
+    pub fn open_selected(&mut self) -> io::Result<Option<PathBuf>> {
+        let Some(entry) = self.entries.get(self.selected) else {
+            return Ok(None);
+        };
+        match entry.kind {
+            EntryKind::File => Ok(Some(entry.path.clone())),
+            EntryKind::Folder { is_expanded: false } => {
+                self.expand(self.selected)?;
+                Ok(None)
+            }
+            EntryKind::Folder { is_expanded: true } => {
+                if self.child_count(self.selected) > 0 {
+                    self.selected += 1;
+                }
+                Ok(None)
+            }
+        }
+    }
+
+    /// Enter on a folder: opens or closes it. On a file: the file to open.
+    pub fn toggle_selected(&mut self) -> io::Result<Option<PathBuf>> {
+        match self.entries.get(self.selected).map(|entry| entry.kind) {
+            Some(EntryKind::Folder { is_expanded: true }) => {
+                self.collapse(self.selected);
+                Ok(None)
+            }
+            _ => self.open_selected(),
+        }
+    }
+
+    /// `h`: closes the selected folder, or else moves to the folder holding the selection.
+    pub fn close_selected(&mut self) {
+        let Some(entry) = self.entries.get(self.selected) else {
+            return;
+        };
+        if entry.kind == (EntryKind::Folder { is_expanded: true }) {
+            self.collapse(self.selected);
+            return;
+        }
+        let depth = entry.depth;
+        if let Some(parent) = (0..self.selected)
+            .rev()
+            .find(|&row| self.entries[row].depth < depth)
+        {
+            self.selected = parent;
+        }
+    }
+
+    /// After files changed in a shown folder: reads them again and says whether rows changed.
+    pub fn take_changes(&mut self) -> bool {
+        let Some(watch) = &self.watch else {
+            return false;
+        };
+        if watch.changes.try_iter().count() == 0 {
+            return false;
+        }
+        // a folder that can't be read any more keeps its rows until the next change
+        self.reload().unwrap_or(false)
+    }
+
+    /// Reads the shown folders again (files added or removed outside yked), keeping open
+    /// folders open and the selection on the same path, or on its row if that path went.
+    /// Returns whether any row changed.
+    pub fn reload(&mut self) -> io::Result<bool> {
+        let open: HashSet<PathBuf> = self.open_folders().collect();
+        let selected = self
+            .entries
+            .get(self.selected)
+            .map(|entry| entry.path.clone());
+        let mut entries = read_folder(&self.root, 0)?;
+        let mut row = 0;
+        while row < entries.len() {
+            let entry = &entries[row];
+            if open.contains(&entry.path)
+                && let Ok(children) = read_folder(&entry.path, entry.depth + 1)
+            {
+                entries[row].kind = EntryKind::Folder { is_expanded: true };
+                entries.splice(row + 1..row + 1, children);
+            }
+            row += 1;
+        }
+        let is_changed = entries != self.entries;
+        self.entries = entries;
+        let last = self.entries.len().saturating_sub(1);
+        self.selected = selected
+            .and_then(|path| self.entries.iter().position(|entry| entry.path == path))
+            .unwrap_or(self.selected.min(last));
+        self.follow_shown_folders();
+        Ok(is_changed)
+    }
+
+    /// The open folders' paths.
+    fn open_folders(&self) -> impl Iterator<Item = PathBuf> + '_ {
+        self.entries
+            .iter()
+            .filter(|entry| entry.kind == (EntryKind::Folder { is_expanded: true }))
+            .map(|entry| entry.path.clone())
+    }
+
+    /// Watches the root and the open folders, and no others.
+    fn follow_shown_folders(&mut self) {
+        let mut shown: HashSet<PathBuf> = self.open_folders().collect();
+        shown.insert(self.root.clone());
+        if let Some(watch) = &mut self.watch {
+            watch.follow(shown);
+        }
+    }
+
+    fn expand(&mut self, row: usize) -> io::Result<()> {
+        let entry = &self.entries[row];
+        let children = read_folder(&entry.path, entry.depth + 1)?;
+        self.entries[row].kind = EntryKind::Folder { is_expanded: true };
+        self.entries.splice(row + 1..row + 1, children);
+        self.follow_shown_folders();
+        Ok(())
+    }
+
+    fn collapse(&mut self, row: usize) {
+        let children = self.child_count(row);
+        self.entries.drain(row + 1..row + 1 + children);
+        self.entries[row].kind = EntryKind::Folder { is_expanded: false };
+        self.follow_shown_folders();
+    }
+
+    /// Rows below `row` that are inside it, at any depth.
+    fn child_count(&self, row: usize) -> usize {
+        let depth = self.entries[row].depth;
+        self.entries[row + 1..]
+            .iter()
+            .take_while(|entry| entry.depth > depth)
+            .count()
+    }
+}
+
+/// A folder's contents: folders first, then files, each by name ignoring case.
+fn read_folder(folder: &Path, depth: usize) -> io::Result<Vec<Entry>> {
+    let mut entries: Vec<Entry> = std::fs::read_dir(folder)?
+        .flatten()
+        .filter_map(|item| {
+            let name = item.file_name().to_string_lossy().into_owned();
+            if HIDDEN.contains(&name.as_str()) {
+                return None;
+            }
+            let path = item.path();
+            // follows symlinks, so a link to a folder opens like one
+            let kind = if path.is_dir() {
+                EntryKind::Folder { is_expanded: false }
+            } else {
+                EntryKind::File
+            };
+            Some(Entry {
+                path,
+                name,
+                depth,
+                kind,
+            })
+        })
+        .collect();
+    entries.sort_by_key(|entry| (entry.kind == EntryKind::File, entry.name.to_lowercase()));
+    Ok(entries)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A folder with `src/main.rs`, `src/lib/`, `README.md`, `.git/` and `b.txt`.
+    fn sample(name: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!("yked-project-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("src/lib")).unwrap();
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        for file in ["src/main.rs", "README.md", "b.txt"] {
+            std::fs::write(root.join(file), "").unwrap();
+        }
+        root
+    }
+
+    fn rows(tree: &ProjectTree) -> Vec<String> {
+        tree.entries()
+            .iter()
+            .map(|entry| format!("{}{}", "  ".repeat(entry.depth), entry.name))
+            .collect()
+    }
+
+    #[test]
+    fn folders_come_first_and_git_is_hidden() {
+        let root = sample("order");
+        let tree = ProjectTree::open(&root).unwrap();
+        assert_eq!(rows(&tree), ["src", "b.txt", "README.md"]);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn folders_open_and_close() {
+        let root = sample("expand");
+        let mut tree = ProjectTree::open(&root).unwrap();
+        assert_eq!(tree.open_selected().unwrap(), None);
+        assert_eq!(
+            rows(&tree),
+            ["src", "  lib", "  main.rs", "b.txt", "README.md"]
+        );
+
+        // `l` again moves into the open folder; `h` on a file goes back to its folder
+        tree.open_selected().unwrap();
+        assert_eq!(tree.selected(), 1);
+        tree.move_by(1);
+        tree.close_selected();
+        assert_eq!(tree.selected(), 0);
+        tree.close_selected();
+        assert_eq!(rows(&tree), ["src", "b.txt", "README.md"]);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn opening_a_file_hands_back_its_path() {
+        let root = sample("file");
+        let mut tree = ProjectTree::open(&root).unwrap();
+        tree.select_last();
+        let opened = tree.open_selected().unwrap().unwrap();
+        assert_eq!(opened, root.canonicalize().unwrap().join("README.md"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn enter_toggles_folders() {
+        let root = sample("toggle");
+        let mut tree = ProjectTree::open(&root).unwrap();
+        tree.toggle_selected().unwrap();
+        assert_eq!(tree.entries().len(), 5);
+        tree.toggle_selected().unwrap();
+        assert_eq!(tree.entries().len(), 3);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn reloading_shows_files_added_and_removed_outside() {
+        let root = sample("reload");
+        let mut tree = ProjectTree::open(&root).unwrap();
+        tree.open_selected().unwrap(); // src open
+        tree.select_last(); // README.md
+        std::fs::create_dir_all(root.join(".github/workflows")).unwrap();
+        std::fs::write(root.join("src/new.rs"), "").unwrap();
+        std::fs::remove_file(root.join("b.txt")).unwrap();
+        assert!(tree.reload().unwrap());
+        assert_eq!(
+            rows(&tree),
+            [
+                ".github",
+                "src",
+                "  lib",
+                "  main.rs",
+                "  new.rs",
+                "README.md"
+            ],
+            "open folders stay open"
+        );
+        assert_eq!(
+            tree.entries()[tree.selected()].name,
+            "README.md",
+            "same file selected"
+        );
+        assert!(!tree.reload().unwrap(), "nothing changed");
+
+        // the selected file gone: the selection stays on its row
+        tree.select(4);
+        std::fs::remove_file(root.join("src/new.rs")).unwrap();
+        tree.reload().unwrap();
+        assert_eq!(tree.selected(), 4);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn the_tree_notices_changes_in_the_folders_it_shows() {
+        let root = sample("watch");
+        let mut tree = ProjectTree::open(&root).unwrap();
+        tree.open_selected().unwrap(); // src open, so it is watched too
+        let wait_for = |tree: &mut ProjectTree, name: &str| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while std::time::Instant::now() < deadline {
+                tree.take_changes();
+                if rows(tree).iter().any(|row| row.trim() == name) {
+                    return true;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            false
+        };
+        std::fs::create_dir_all(root.join(".github")).unwrap();
+        assert!(wait_for(&mut tree, ".github"), "{:?}", rows(&tree));
+        std::fs::write(root.join("src/added.rs"), "").unwrap();
+        assert!(wait_for(&mut tree, "added.rs"), "{:?}", rows(&tree));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn moving_stops_at_the_ends() {
+        let root = sample("move");
+        let mut tree = ProjectTree::open(&root).unwrap();
+        tree.move_by(-5);
+        assert_eq!(tree.selected(), 0);
+        tree.move_by(50);
+        assert_eq!(tree.selected(), 2);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}

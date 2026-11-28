@@ -1,0 +1,110 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  # cd.yml calls this before releasing, so a tag on a red commit never ships.
+  workflow_call:
+
+# Read-only: the gate builds and judges, it publishes nothing.
+permissions:
+  contents: read
+
+# Superseded PR runs are cancelled; a main run always finishes, so every commit on main gets judged.
+concurrency:
+  group: ci-${{ github.ref }}-${{ github.event_name }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  # Tools are pinned (and zig by sha256, from ziglang.org's index), so a run means the same
+  # thing next month; dependabot does not move these, a commit of its own does.
+  RUST_VERSION: "1.100.0"
+  ZIG_VERSION: "0.17.1"
+  ZIG_SHA256: 3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a
+  CARGO_ZIGBUILD_VERSION: "0.24.1"
+  CARGO_HACK_VERSION: "0.6.46"
+  CARGO_TERM_COLOR: always
+
+jobs:
+  linux:
+    name: Gate, features, Linux binaries
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0 # tags are needed for git describe, which names the version
+
+      - name: Install Rust
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y \
+            --profile minimal --default-toolchain "$RUST_VERSION" -c clippy,rustfmt
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      # make check is the project's gate: fmt, clippy -D warnings, every test.
+      - name: The gate
+        run: make check
+
+      # Each lang-* feature alone, so a build with fewer languages never rots.
+      - name: Every feature on its own
+        run: |
+          cargo install --locked cargo-hack --version "$CARGO_HACK_VERSION"
+          make check-features
+
+      - name: Install zig and cargo-zigbuild
+        run: |
+          f="zig-x86_64-linux-${ZIG_VERSION}"
+          curl -fsSLo "$RUNNER_TEMP/$f.tar.xz" "https://ziglang.org/download/${ZIG_VERSION}/$f.tar.xz"
+          echo "${ZIG_SHA256}  $RUNNER_TEMP/$f.tar.xz" | sha256sum -c -
+          tar -xJf "$RUNNER_TEMP/$f.tar.xz" -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/$f" >> "$GITHUB_PATH"
+          cargo install --locked cargo-zigbuild --version "$CARGO_ZIGBUILD_VERSION"
+          rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl
+
+      # Fully static musl binaries, linked by zig. A PR proves they still build, so a release
+      # is never the first to find a broken target.
+      - name: Build the Linux binaries
+        run: make release TARGETS="x86_64-unknown-linux-musl aarch64-unknown-linux-musl"
+
+      - name: Keep them for a release
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: yked-linux
+          path: dist/yked-*
+          if-no-files-found: error
+          retention-days: 7
+
+  macos:
+    name: Gate and macOS binary
+    # arm64: the macOS binary is built natively, where Apple's frameworks (CoreServices, for
+    # file watching) are at hand
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Install Rust
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y \
+            --profile minimal --default-toolchain "$RUST_VERSION" -c clippy,rustfmt
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      # The tests on the platform most people run it on, too.
+      - name: The gate
+        run: make check
+
+      - name: Build the macOS binary
+        run: make release TARGETS=aarch64-apple-darwin RELEASE_BUILD=build
+
+      - name: Keep it for a release
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: yked-macos
+          path: dist/yked-*
+          if-no-files-found: error
+          retention-days: 7

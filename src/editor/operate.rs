@@ -1,0 +1,551 @@
+//! Operators, `p`/`P` and Visual-mode selection handling.
+
+use super::{Editor, Flash};
+use crate::text::{Cursor, Position};
+use crate::vim::register::Register;
+use crate::vim::{
+    Mode, Motion, MotionContext, Operator, Range, TextObject, first_non_blank, indent,
+};
+
+impl Editor {
+    pub(super) fn operate_motion(
+        &mut self,
+        operator: Operator,
+        motion: Motion,
+        count: Option<usize>,
+        register: Option<char>,
+    ) {
+        let motion = self.change_word_motion(operator, motion);
+        let context = MotionContext {
+            buffer: &self.doc.buffer,
+            mode: self.mode,
+            operator_pending: true,
+            count,
+            last_find: self.last_find,
+            search: self.search.as_ref(),
+        };
+        let Some(target) = motion.apply(self.view.cursor, &context) else {
+            if let Motion::SearchNext { .. } = motion {
+                self.report_search_failure();
+            }
+            return;
+        };
+        let kind = motion.kind(&context);
+        if let Motion::Find(find) = motion {
+            self.last_find = Some(find);
+        }
+        let is_word_start = matches!(motion, Motion::NextWordStart(_));
+        let range = Range::for_motion(
+            &self.doc.buffer,
+            self.view.cursor.pos,
+            target.pos,
+            kind,
+            is_word_start,
+        );
+        if let Some(range) = range {
+            self.operate(operator, range, register);
+        }
+    }
+
+    pub(super) fn operate_lines(
+        &mut self,
+        operator: Operator,
+        count: Option<usize>,
+        register: Option<char>,
+    ) {
+        let first = self.view.cursor.pos.line;
+        let last = (first + count.unwrap_or(1) - 1).min(self.doc.buffer.line_count() - 1);
+        self.operate(operator, Range::Lines { first, last }, register);
+    }
+
+    pub(super) fn operate_selection(
+        &mut self,
+        operator: Operator,
+        register: Option<char>,
+        linewise: bool,
+    ) {
+        let (mode, anchor, cursor) = (self.mode, self.view.anchor, self.view.cursor.pos);
+        let linewise = linewise || mode == Mode::VisualLine;
+        let range = Range::selection(&self.doc.buffer, anchor, cursor, linewise);
+        self.mode = Mode::Normal;
+        self.operate(operator, range, register);
+        if let Operator::Indent | Operator::Outdent = operator {
+            // LazyVim maps Visual `>`/`<` to `>gv`/`<gv`, so the selection stays for another shift
+            self.mode = mode;
+            self.view.anchor = anchor;
+            self.place_cursor(cursor);
+        }
+    }
+
+    pub(super) fn operate_text_object(
+        &mut self,
+        operator: Operator,
+        object: TextObject,
+        around: bool,
+        count: Option<usize>,
+        register: Option<char>,
+    ) {
+        let count = count.unwrap_or(1);
+        let Some(range) = object.range(&self.doc.buffer, self.view.cursor.pos, around, count)
+        else {
+            return;
+        };
+        if let Range::Chars { start, .. } = range
+            && range.is_empty()
+        {
+            // `ci(` on `()` still starts typing between the brackets
+            if operator == Operator::Change {
+                self.mode = Mode::Insert;
+                self.place_cursor(start);
+            }
+            return;
+        }
+        self.operate(operator, range, register);
+    }
+
+    /// Visual `iw`, `ip`...: the selection becomes the object; `ip` turns it into V-Line.
+    pub(super) fn select_text_object(
+        &mut self,
+        object: TextObject,
+        around: bool,
+        count: Option<usize>,
+    ) {
+        let count = count.unwrap_or(1);
+        let Some(range) = object.range(&self.doc.buffer, self.view.cursor.pos, around, count)
+        else {
+            return;
+        };
+        match range {
+            Range::Chars { start, end } if start < end => {
+                self.mode = Mode::Visual;
+                self.view.anchor = start;
+                // the last char may be a line break, which the cursor stands on to select it
+                let last = self
+                    .doc
+                    .buffer
+                    .position_of(self.doc.buffer.char_index(end) - 1);
+                self.view.cursor = Cursor::at(last);
+            }
+            Range::Chars { .. } => {}
+            Range::Lines { first, last } => {
+                self.mode = Mode::VisualLine;
+                self.view.anchor = Position::new(first, 0);
+                self.place_cursor(Position::new(last, 0));
+            }
+        }
+    }
+
+    pub(super) fn swap_selection_ends(&mut self) {
+        let cursor = self.view.cursor.pos;
+        self.place_cursor(self.view.anchor);
+        self.view.anchor = cursor;
+    }
+
+    pub(super) fn put(&mut self, before: bool, count: Option<usize>, register: Option<char>) {
+        let content = match self.registers.get(register) {
+            Ok(content) => content,
+            Err(message) => {
+                self.status = Some(message);
+                return;
+            }
+        };
+        self.status = self.registers.take_warning().or(self.status.take());
+        if content.text.is_empty() {
+            return;
+        }
+        let text = content.text.repeat(count.unwrap_or(1));
+        if self.mode.is_visual() {
+            self.replace_selection(&text, content.linewise, before);
+        } else if content.linewise {
+            let line = self.view.cursor.pos.line + usize::from(!before);
+            self.insert_lines(line, &text);
+        } else {
+            let Position { line, col } = self.view.cursor.pos;
+            let after_cursor = !before && self.doc.buffer.line_len(line) > 0;
+            self.insert_chars(Position::new(line, col + usize::from(after_cursor)), &text);
+        }
+    }
+
+    /// `cw` on a word changes to its end and keeps the space after it, as in vim.
+    fn change_word_motion(&self, operator: Operator, motion: Motion) -> Motion {
+        let Motion::NextWordStart(kind) = motion else {
+            return motion;
+        };
+        let Position { line, col } = self.view.cursor.pos;
+        let on_word = self
+            .doc
+            .buffer
+            .line(line)
+            .get_char(col)
+            .is_some_and(|c| !c.is_whitespace());
+        if operator == Operator::Change && on_word {
+            Motion::CurrentWordEnd(kind)
+        } else {
+            motion
+        }
+    }
+
+    fn operate(&mut self, operator: Operator, range: Range, register: Option<char>) {
+        let takes_text = matches!(
+            operator,
+            Operator::Delete | Operator::Change | Operator::Yank
+        );
+        if takes_text {
+            let content = self.content_of(range);
+            let is_yank = operator == Operator::Yank;
+            if let Err(message) = self.registers.store(register, content, is_yank) {
+                self.status = Some(message);
+                return;
+            }
+            if is_yank {
+                self.start_flash(Flash::Text(range));
+            }
+            self.status = self.registers.take_warning().or(self.status.take());
+        }
+        // undo brings the cursor back to where the operated text began, as in vim
+        if !self.doc.buffer.has_uncommitted_edits() {
+            self.view.change_start = match range {
+                Range::Chars { start, .. } => start,
+                Range::Lines { first, .. } => Position::new(first, self.view.cursor.pos.col),
+            };
+        }
+        match (operator, range) {
+            (Operator::Indent, _) => self.shift_lines(range, false),
+            (Operator::Outdent, _) => self.shift_lines(range, true),
+            (Operator::Yank, Range::Chars { start, .. }) => self.place_cursor(start),
+            (Operator::Yank, Range::Lines { first, .. }) => {
+                self.place_cursor(Position::new(first, self.view.cursor.pos.col));
+            }
+            (Operator::Delete, Range::Chars { start, end }) => {
+                self.doc.buffer.remove(start, end);
+                self.place_cursor(start);
+            }
+            (Operator::Delete, Range::Lines { first, last }) => {
+                // Neovim keeps the column ('nostartofline'), unlike classic vim
+                let col = self.view.cursor.pos.col;
+                self.remove_lines(first, last);
+                let line = first.min(self.doc.buffer.line_count() - 1);
+                self.place_cursor(Position::new(line, col));
+            }
+            (Operator::Change, Range::Chars { start, end }) => {
+                self.doc.buffer.remove(start, end);
+                self.mode = Mode::Insert;
+                self.place_cursor(start);
+            }
+            (Operator::Change, Range::Lines { first, last }) => {
+                // the first line's indent stays, like Neovim's autoindent
+                let indent: String = self
+                    .doc
+                    .buffer
+                    .line(first)
+                    .chars()
+                    .take_while(|c| c.is_whitespace())
+                    .collect();
+                let end = Position::new(last, self.doc.buffer.line_len(last));
+                self.doc.buffer.remove(Position::new(first, 0), end);
+                self.doc.buffer.insert(Position::new(first, 0), &indent);
+                self.mode = Mode::Insert;
+                self.place_cursor(Position::new(first, indent.chars().count()));
+            }
+        }
+    }
+
+    /// `>`/`<` always act on whole lines; empty lines stay empty, as in vim.
+    fn shift_lines(&mut self, range: Range, outward: bool) {
+        let (first, last) = match range {
+            Range::Lines { first, last } => (first, last),
+            // a range ending at the start of a line doesn't reach into that line
+            Range::Chars { start, end } if end.col == 0 && end.line > start.line => {
+                (start.line, end.line - 1)
+            }
+            Range::Chars { start, end } => (start.line, end.line),
+        };
+        let cursor_line = self.view.cursor.pos.line;
+        let cursor_line_text = self.doc.buffer.line(cursor_line);
+        let screen_col = indent::display_col(cursor_line_text.chars(), self.view.cursor.pos.col);
+        for line in first..=last {
+            if self.doc.buffer.line_len(line) == 0 {
+                continue;
+            }
+            let indent: String = self
+                .doc
+                .buffer
+                .line(line)
+                .chars()
+                .take_while(|c| c.is_whitespace())
+                .collect();
+            let shifted = indent::shifted(&indent, outward);
+            if shifted != indent {
+                let end = Position::new(line, indent.chars().count());
+                self.doc.buffer.remove(Position::new(line, 0), end);
+                self.doc.buffer.insert(Position::new(line, 0), &shifted);
+            }
+        }
+        // Neovim keeps the cursor's screen column ('nostartofline')
+        let col = indent::col_at_display(self.doc.buffer.line(cursor_line).chars(), screen_col);
+        self.place_cursor(Position::new(cursor_line, col));
+    }
+
+    fn content_of(&self, range: Range) -> Register {
+        match range {
+            Range::Chars { start, end } => Register {
+                text: self.doc.buffer.text_between(start, end),
+                linewise: false,
+            },
+            Range::Lines { first, last } => {
+                let end = Position::new(last, self.doc.buffer.line_len(last));
+                let text = self.doc.buffer.text_between(Position::new(first, 0), end) + "\n";
+                Register {
+                    text,
+                    linewise: true,
+                }
+            }
+        }
+    }
+
+    /// Removes whole lines; removing every line leaves one empty line.
+    fn remove_lines(&mut self, first: usize, last: usize) {
+        let line_count = self.doc.buffer.line_count();
+        let (start, end) = if last + 1 < line_count {
+            (Position::new(first, 0), Position::new(last + 1, 0))
+        } else if first > 0 {
+            let before = first - 1;
+            let start = Position::new(before, self.doc.buffer.line_len(before));
+            (start, Position::new(last, self.doc.buffer.line_len(last)))
+        } else {
+            (
+                Position::new(0, 0),
+                Position::new(last, self.doc.buffer.line_len(last)),
+            )
+        };
+        self.doc.buffer.remove(start, end);
+    }
+
+    /// Puts `text` (whole lines, each ending in `\n`) so its first line becomes `line`.
+    fn insert_lines(&mut self, line: usize, text: &str) {
+        if line < self.doc.buffer.line_count() {
+            self.doc.buffer.insert(Position::new(line, 0), text);
+        } else {
+            let last = line - 1;
+            let body = text.strip_suffix('\n').unwrap_or(text);
+            let end_of_last = Position::new(last, self.doc.buffer.line_len(last));
+            self.doc.buffer.insert(end_of_last, &format!("\n{body}"));
+        }
+        self.place_cursor(Position::new(line, first_non_blank(&self.doc.buffer, line)));
+    }
+
+    /// Puts `text` at `at`; the cursor ends on its last char, or its start when it spans lines.
+    fn insert_chars(&mut self, at: Position, text: &str) {
+        self.doc.buffer.insert(at, text);
+        if text.contains('\n') {
+            self.place_cursor(at);
+        } else {
+            let last = at.col + text.chars().count() - 1;
+            self.place_cursor(Position::new(at.line, last));
+        }
+    }
+
+    /// Visual `p`/`P`: the selection is replaced; `p` keeps the replaced text in the unnamed
+    /// register, `P` leaves the register as it was, as in Neovim.
+    fn replace_selection(&mut self, text: &str, linewise: bool, before: bool) {
+        let Some(range) = self.selection() else {
+            return;
+        };
+        let replaced = self.content_of(range);
+        self.mode = Mode::Normal;
+        match range {
+            Range::Chars { start, end } => {
+                self.doc.buffer.remove(start, end);
+                if linewise {
+                    let body = text.strip_suffix('\n').unwrap_or(text);
+                    self.doc.buffer.insert(start, &format!("\n{body}\n"));
+                    let line = start.line + 1;
+                    self.place_cursor(Position::new(line, first_non_blank(&self.doc.buffer, line)));
+                } else {
+                    self.insert_chars(start, text);
+                }
+            }
+            Range::Lines { first, last } => {
+                let lines = if linewise {
+                    text.to_string()
+                } else {
+                    format!("{text}\n")
+                };
+                self.remove_lines(first, last);
+                self.insert_lines(first, &lines);
+            }
+        }
+        if !before {
+            self.registers
+                .store(None, replaced, false)
+                .expect("the unnamed register always takes text");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::testing::assert_normal;
+
+    #[test]
+    fn delete_with_char_motions() {
+        assert_normal(&[
+            ("a|bc def", "dw", "a|def"),
+            ("|foo bar", "dw", "|bar"),
+            ("foo |bar", "dw", "foo| "),
+            ("fo|o\n  bar", "dw", "f|o\n  bar"),
+            ("|foo\n\nbar", "dw", "|\n\nbar"),
+            ("|a b c d", "d2w", "|c d"),
+            ("|a b c d", "2dw", "|c d"),
+            ("|a b c d e f g", "2d2w", "|e f g"),
+            ("|foo bar", "de", "| bar"),
+            ("|foo bar", "d$", "|"),
+            ("f|oo bar", "D", "|f"),
+            ("foo b|ar", "d0", "|ar"),
+            ("foo b|ar", "db", "foo |ar"),
+            ("|a,b,c", "df,", "|b,c"),
+            ("|a,b,c", "dt,", "|,b,c"),
+            ("a,b,|c", "dF,", "a,b|c"),
+            ("a,b,|c", "dT,", "a,b,|c"),
+            ("|f(a) x", "d%", "| x"),
+            ("|abc", "dfz", "|abc"),
+        ]);
+    }
+
+    #[test]
+    fn x_and_capital_x_delete_one_char() {
+        assert_normal(&[
+            ("a|bc", "x", "a|c"),
+            ("ab|c", "x", "a|b"),
+            ("|\nabc", "x", "|\nabc"),
+            ("|abcd", "3x", "|d"),
+            ("ab|c", "X", "a|c"),
+            ("|abc", "X", "|abc"),
+        ]);
+    }
+
+    #[test]
+    fn delete_whole_lines() {
+        assert_normal(&[
+            ("a\n|b\nc", "dd", "a\n|c"),
+            ("a\nb\n|c", "dd", "a\n|b"),
+            ("|a", "dd", "|"),
+            ("|a\nb\nc", "2dd", "|c"),
+            ("|a\nb", "5dd", "|"),
+            ("|a\n  b", "dd", "|  b"),
+            ("a|bc\ndef", "dd", "d|ef"),
+            ("abc|d\nef", "dd", "e|f"),
+            ("a\n|b\nc", "dj", "|a"),
+            ("|a\nb\nc", "dj", "|c"),
+            ("a\n|b\nc", "dk", "|c"),
+            ("|a\nb", "dk", "|a\nb"),
+            ("a\n|b\nc", "dG", "|a"),
+            ("a\n|b\nc", "dgg", "|c"),
+        ]);
+    }
+
+    #[test]
+    fn exclusive_motions_ending_at_a_line_start() {
+        assert_normal(&[
+            ("|a\nb\n\nc", "d}", "|\nc"),
+            ("a|b\nc\n\nd", "d}", "|a\n\nd"),
+        ]);
+    }
+
+    #[test]
+    fn yank_and_put() {
+        assert_normal(&[
+            ("|ab", "yyp", "ab\n|ab"),
+            ("|ab", "yyP", "|ab\nab"),
+            ("|a\nb", "ddp", "b\n|a"),
+            ("|ab", "xp", "b|a"),
+            ("a|b", "xp", "a|b"),
+            ("|ab cd", "ywP", "ab| ab cd"),
+            ("|ab", "yl3p", "aaa|ab"),
+            ("|a\nb", "yjGp", "a\nb\n|a\nb"),
+            ("a|b", "y$", "a|b"),
+            ("ab |cd", "yb", "|ab cd"),
+            ("|ab\ncd", "yyj2p", "ab\ncd\n|ab\nab"),
+            ("|", "p", "|"),
+        ]);
+    }
+
+    #[test]
+    fn named_registers() {
+        assert_normal(&[
+            ("|a\nb", "\"ayyj\"byy\"ap", "a\nb\n|a"),
+            ("|a\nb", "\"ayyj\"Ayy\"ap", "a\nb\n|a\nb"),
+            ("|a\nb", "yyj\"_ddp", "a\n|a"),
+            ("|ab\ncd", "yyjdd\"0p", "ab\n|ab"),
+        ]);
+    }
+
+    #[test]
+    fn indent_and_outdent() {
+        assert_normal(&[
+            ("|a\nb", ">>", "|  a\nb"),
+            ("|a\nb", ">j", "|  a\n  b"),
+            ("|a\nb\nc", "2>>", "|  a\n  b\nc"),
+            ("|a\n\nb", ">2j", "|  a\n\n  b"),
+            ("    |a", "<lt><lt>", "  |a"),
+            ("   |a", "<lt><lt>", "  |a"),
+            (" |a", "<lt><lt>", "|a"),
+            ("|a", "<lt><lt>", "|a"),
+            ("   |a", ">>", "   | a"),
+            ("\t|a", ">>", "  |  a"),
+            ("|ab\ncd", "Vj><Esc>", "  ab\n|  cd"),
+            ("|ab\ncd", "Vj>><Esc>", "    ab\n|    cd"),
+            ("  |ab\n  cd", "vj<lt><Esc>", "ab\nc|d"),
+            ("a|b", ">>u", "a|b"),
+            ("|a\nb", "yy>>p", "  a\n|a\nb"),
+        ]);
+    }
+
+    #[test]
+    fn change() {
+        assert_normal(&[
+            ("|foo bar", "cwX<Esc>", "|X bar"),
+            ("fo|o bar", "cwX<Esc>", "fo|X bar"),
+            ("|foo bar", "c2wX<Esc>", "|X"),
+            ("|  foo", "cwX<Esc>", "|Xfoo"),
+            ("a|bc", "c$X<Esc>", "a|X"),
+            ("a|bc", "CX<Esc>", "a|X"),
+            ("  a|b", "ccX<Esc>", "  |X"),
+            ("|a\nb\nc", "cjX<Esc>", "|X\nc"),
+        ]);
+    }
+
+    #[test]
+    fn visual_selections() {
+        assert_normal(&[
+            ("|abc", "vlyP", "a|babc"),
+            ("|abc", "vld", "|c"),
+            ("a|bc", "vhd", "|c"),
+            ("|abc", "vlx", "|c"),
+            ("|ab\ncd", "vjd", "|d"),
+            ("|abc", "v$d", "|"),
+            ("|ab\ncd", "v$d", "|cd"),
+            ("ab|cd", "vhold", "|a"),
+            ("|ab cd", "vey", "|ab cd"),
+            ("ab |cd", "vby", "|ab cd"),
+            ("|a b c", "v2ed", "|"),
+            ("|abc", "vlcX<Esc>", "|Xc"),
+            ("|ab", "vl<Esc>", "a|b"),
+            ("|ab", "vD", "|"),
+            ("|ab cd", "yewvep", "ab a|b"),
+        ]);
+    }
+
+    #[test]
+    fn visual_line_selections() {
+        assert_normal(&[
+            ("a\n|b\nc", "Vd", "a\n|c"),
+            ("|a\nb\nc", "Vjd", "|c"),
+            ("|a\nb\nc", "V2jd", "|"),
+            ("|a\nb", "VyGp", "a\nb\n|a"),
+            ("|ab\ncd", "vVd", "|cd"),
+            ("|ab\ncd", "Vvd", "|b\ncd"),
+            ("|a\nb", "yyjVp", "a\n|a"),
+        ]);
+    }
+}

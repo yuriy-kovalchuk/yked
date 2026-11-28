@@ -1,0 +1,59 @@
+[package]
+name = "yked"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[dependencies]
+ignore = "0.4.34"
+notify-debouncer-mini = "0.7.0"
+nucleo-matcher = "0.3.1"
+# the Markdown preview; only the parser, not its HTML output
+pulldown-cmark = { version = "0.13.6", default-features = false }
+ratatui = "0.30.2"
+regex = "1.13.1"
+# only \n breaks lines (no lone \r or unicode separators), matching vim and git
+ropey = { version = "1.6.1", default-features = false, features = ["simd"] }
+similar = "3.2.1"
+streaming-iterator = "0.1.9"
+tree-sitter = "0.27.2"
+tree-sitter-bash = { version = "0.25.1", optional = true }
+tree-sitter-css = { version = "0.25.0", optional = true }
+tree-sitter-go = { version = "0.25.0", optional = true }
+tree-sitter-html = { version = "0.23.2", optional = true }
+tree-sitter-javascript = { version = "0.25.0", optional = true }
+tree-sitter-json = { version = "0.24.8", optional = true }
+tree-sitter-md = { version = "0.5.4", optional = true }
+tree-sitter-python = { version = "0.25.0", optional = true }
+tree-sitter-rust = { version = "0.24.2", optional = true }
+tree-sitter-toml-ng = { version = "0.7.0", optional = true }
+tree-sitter-typescript = { version = "0.23.2", optional = true }
+tree-sitter-yaml = { version = "0.7.2", optional = true }
+unicode-width = "0.2.3"
+
+[features]
+default = [
+    "lang-rust", "lang-go", "lang-python", "lang-javascript", "lang-typescript", "lang-json",
+    "lang-toml", "lang-bash", "lang-yaml", "lang-markdown", "lang-html", "lang-css",
+]
+# one feature per language grammar; leave some out for a smaller binary
+lang-rust = ["dep:tree-sitter-rust"]
+lang-go = ["dep:tree-sitter-go"]
+lang-python = ["dep:tree-sitter-python"]
+lang-javascript = ["dep:tree-sitter-javascript"]
+# TypeScript highlighting builds on the JavaScript rules
+lang-typescript = ["dep:tree-sitter-typescript", "dep:tree-sitter-javascript"]
+lang-json = ["dep:tree-sitter-json"]
+lang-toml = ["dep:tree-sitter-toml-ng"]
+lang-bash = ["dep:tree-sitter-bash"]
+lang-yaml = ["dep:tree-sitter-yaml"]
+lang-markdown = ["dep:tree-sitter-md"]
+lang-html = ["dep:tree-sitter-html"]
+lang-css = ["dep:tree-sitter-css"]
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+strip = true
+panic = "abort"

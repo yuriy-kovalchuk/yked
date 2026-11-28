@@ -1,0 +1,783 @@
+//! Find in Files (and Replace in Files): a text search across the project, run on background
+//! threads so typing never waits for it. Results stream in as files are searched, kept in path
+//! order; a new query cancels the old search.
+
+use std::borrow::Cow;
+use std::cell::{Cell, Ref, RefCell};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+
+use ignore::WalkState;
+use regex::{Regex, RegexBuilder};
+
+use crate::syntax::{Language, Syntax};
+use crate::text::Buffer;
+
+/// Stop after this many matches; more aren't worth reading through.
+const MAX_MATCHES: usize = 1000;
+/// Lines longer than this are cut when shown.
+const MAX_LINE_CHARS: usize = 400;
+/// A file with a zero byte in its first this-many bytes is taken to be binary.
+const BINARY_CHECK_BYTES: usize = 8 * 1024;
+
+/// How the query is read, toggled by the Cc, W and .* buttons.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Options {
+    /// Exact case; otherwise smart case (exact only when the query has a capital).
+    pub match_case: bool,
+    pub whole_words: bool,
+    pub regex: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TextMatch {
+    pub path: PathBuf,
+    /// Relative to the project root, with `/` between folders.
+    pub relative: String,
+    /// Zero-based line, and the match's char columns on it.
+    pub line: usize,
+    pub start: usize,
+    pub end: usize,
+    /// The whole line (cut if very long).
+    pub text: String,
+}
+
+/// The selected match's file, loaded with its highlighting for the preview.
+pub struct Preview {
+    pub path: PathBuf,
+    pub buffer: Buffer,
+    pub syntax: Option<Syntax>,
+}
+
+/// Which input keys go to, in Replace in Files.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Field {
+    Query,
+    Replacement,
+}
+
+/// What the search threads send back.
+enum Message {
+    File { matches: Vec<TextMatch> },
+    Done,
+}
+
+pub struct FindInFiles {
+    root: PathBuf,
+    /// The folder the Directory scope searches (the active file's), if there is one.
+    directory: Option<PathBuf>,
+    is_in_directory: bool,
+    query: String,
+    /// What matches become, in Replace in Files; `None` when only finding.
+    replacement: Option<String>,
+    field: Field,
+    options: Options,
+    /// The query as compiled for the current search.
+    regex: Option<Regex>,
+    matches: Vec<TextMatch>,
+    files_with_matches: usize,
+    error: Option<String>,
+    is_searching: bool,
+    selected: usize,
+    /// The first result shown; drawing moves it to keep the selection in sight.
+    pub scroll: Cell<usize>,
+    receiver: Option<Receiver<Message>>,
+    /// Tells the running search to stop.
+    cancel: Arc<AtomicBool>,
+    /// Kept until the selection moves to another file.
+    preview: RefCell<Option<Preview>>,
+    /// The text of files open with unsaved changes (by full path), searched instead of the
+    /// copy on disk, so results show what the editor shows.
+    open_texts: Arc<HashMap<PathBuf, String>>,
+}
+
+/// Unsaved text of open files, by full path.
+pub type OpenTexts = HashMap<PathBuf, String>;
+
+impl FindInFiles {
+    /// Find in Files over `root`; `directory` is what the Directory scope searches.
+    pub fn open(root: &Path, directory: Option<PathBuf>) -> Self {
+        Self {
+            root: root.to_path_buf(),
+            directory,
+            is_in_directory: false,
+            query: String::new(),
+            replacement: None,
+            field: Field::Query,
+            options: Options::default(),
+            regex: None,
+            matches: Vec::new(),
+            files_with_matches: 0,
+            error: None,
+            is_searching: false,
+            selected: 0,
+            scroll: Cell::new(0),
+            receiver: None,
+            cancel: Arc::new(AtomicBool::new(false)),
+            preview: RefCell::new(None),
+            open_texts: Arc::new(HashMap::new()),
+        }
+    }
+
+    /// What open files hold right now, for the next search (and the one after a replace).
+    pub fn set_open_texts(&mut self, texts: OpenTexts) {
+        self.open_texts = Arc::new(texts);
+    }
+
+    /// Replace in Files: the same, with a field for what matches become.
+    pub fn open_replace(root: &Path, directory: Option<PathBuf>) -> Self {
+        let mut find = Self::open(root, directory);
+        find.replacement = Some(String::new());
+        find
+    }
+
+    pub fn replacement(&self) -> Option<&str> {
+        self.replacement.as_deref()
+    }
+
+    pub fn field(&self) -> Field {
+        self.field
+    }
+
+    /// Tab in Replace in Files: the other input.
+    pub fn next_field(&mut self) {
+        if self.replacement.is_some() {
+            self.field = match self.field {
+                Field::Query => Field::Replacement,
+                Field::Replacement => Field::Query,
+            };
+        }
+    }
+
+    /// The Directory scope's folder relative to the project, while that scope is on.
+    pub fn directory_scope(&self) -> Option<String> {
+        let directory = self.directory.as_ref().filter(|_| self.is_in_directory)?;
+        let relative = directory.strip_prefix(&self.root).unwrap_or(directory);
+        Some(relative.to_string_lossy().replace('\\', "/"))
+    }
+
+    pub fn has_directory(&self) -> bool {
+        self.directory.is_some()
+    }
+
+    /// Ctrl-D: between the whole project and the active file's folder.
+    pub fn toggle_directory(&mut self) {
+        if self.directory.is_some() {
+            self.is_in_directory = !self.is_in_directory;
+            self.restart();
+        }
+    }
+
+    /// Search Everywhere's Text tab: takes the query typed on another tab.
+    pub fn set_query(&mut self, query: &str) {
+        if self.query != query {
+            self.query = query.to_string();
+            self.restart();
+        }
+    }
+
+    /// `line` with the query's matches replaced: all of them, or only the one starting at char
+    /// column `only_at`. `None` when nothing would change (or not in Replace in Files).
+    pub fn replace_line(&self, line: &str, only_at: Option<usize>) -> Option<String> {
+        let (regex, replacement) = (self.regex.as_ref()?, self.replacement.as_deref()?);
+        let expand = |captures: &regex::Captures, into: &mut String| {
+            if self.options.regex {
+                captures.expand(replacement, into);
+            } else {
+                into.push_str(replacement);
+            }
+        };
+        let mut replaced = String::new();
+        let mut copied = 0;
+        for captures in regex.captures_iter(line) {
+            let found = captures.get(0).expect("a match has a whole");
+            let start = line[..found.start()].chars().count();
+            if found.is_empty() || only_at.is_some_and(|at| at != start) {
+                continue;
+            }
+            replaced.push_str(&line[copied..found.start()]);
+            expand(&captures, &mut replaced);
+            copied = found.end();
+        }
+        if copied == 0 {
+            return None;
+        }
+        replaced.push_str(&line[copied..]);
+        Some(replaced)
+    }
+
+    /// Searches again (after replacing, so the results show what is left).
+    pub fn refresh(&mut self) {
+        self.restart();
+    }
+
+    /// The selected match's file, loaded (and parsed) only when the selection reaches a new one.
+    pub fn preview(&self) -> Option<Ref<'_, Preview>> {
+        let found = self.selected_match()?;
+        let is_stale = self
+            .preview
+            .borrow()
+            .as_ref()
+            .is_none_or(|preview| preview.path != found.path);
+        if is_stale {
+            let buffer = Buffer::open(&found.path).ok()?;
+            let syntax = Language::for_path(&found.path)
+                .and_then(|language| Syntax::new(language, &buffer).ok());
+            *self.preview.borrow_mut() = Some(Preview {
+                path: found.path.clone(),
+                buffer,
+                syntax,
+            });
+        }
+        Ref::filter_map(self.preview.borrow(), Option::as_ref).ok()
+    }
+
+    pub fn query(&self) -> &str {
+        &self.query
+    }
+
+    pub fn options(&self) -> Options {
+        self.options
+    }
+
+    pub fn matches(&self) -> &[TextMatch] {
+        &self.matches
+    }
+
+    pub fn files_with_matches(&self) -> usize {
+        self.files_with_matches
+    }
+
+    /// Why the query isn't a valid pattern, in regex mode.
+    pub fn error(&self) -> Option<&str> {
+        self.error.as_deref()
+    }
+
+    pub fn is_searching(&self) -> bool {
+        self.is_searching
+    }
+
+    pub fn selected(&self) -> usize {
+        self.selected
+    }
+
+    pub fn selected_match(&self) -> Option<&TextMatch> {
+        self.matches.get(self.selected)
+    }
+
+    pub fn type_char(&mut self, c: char) {
+        self.edit_field(|text| text.push(c));
+    }
+
+    pub fn backspace(&mut self) {
+        self.edit_field(|text| {
+            text.pop();
+        });
+    }
+
+    pub fn delete_word(&mut self) {
+        self.edit_field(|text| {
+            let kept = text.trim_end().len();
+            let word_start = text[..kept].rfind(' ').map_or(0, |space| space + 1);
+            text.truncate(word_start);
+        });
+    }
+
+    pub fn clear(&mut self) {
+        self.edit_field(String::clear);
+    }
+
+    /// Changes the input that has focus; a changed query searches again.
+    fn edit_field(&mut self, change: impl FnOnce(&mut String)) {
+        match (self.field, &mut self.replacement) {
+            (Field::Replacement, Some(replacement)) => change(replacement),
+            _ => {
+                change(&mut self.query);
+                self.restart();
+            }
+        }
+    }
+
+    pub fn toggle(&mut self, change: impl FnOnce(&mut Options)) {
+        change(&mut self.options);
+        self.restart();
+    }
+
+    pub fn move_by(&mut self, rows: isize) {
+        let last = self.matches.len().saturating_sub(1);
+        self.selected = self.selected.saturating_add_signed(rows).min(last);
+    }
+
+    pub fn select(&mut self, row: usize) {
+        if row < self.matches.len() {
+            self.selected = row;
+        }
+    }
+
+    /// Takes in what the search threads found since the last call.
+    pub fn poll(&mut self) {
+        let Some(receiver) = self.receiver.take() else {
+            return;
+        };
+        loop {
+            match receiver.try_recv() {
+                Ok(Message::File { matches }) => self.add_file(matches),
+                Ok(Message::Done) | Err(TryRecvError::Disconnected) => {
+                    self.is_searching = false;
+                    return;
+                }
+                Err(TryRecvError::Empty) => {
+                    self.receiver = Some(receiver);
+                    return;
+                }
+            }
+        }
+    }
+
+    /// Puts a file's matches among the others in path order; the selection stays on its match.
+    fn add_file(&mut self, matches: Vec<TextMatch>) {
+        self.files_with_matches += 1;
+        let room = MAX_MATCHES.saturating_sub(self.matches.len());
+        let Some(first) = matches.first().filter(|_| room > 0) else {
+            return;
+        };
+        let at = self
+            .matches
+            .partition_point(|found| found.relative < first.relative);
+        let added = matches.len().min(room);
+        if self.selected > 0 && at <= self.selected {
+            self.selected += added;
+        }
+        self.matches.splice(at..at, matches.into_iter().take(room));
+    }
+
+    /// Waits for the search to finish (tests only; the app polls instead).
+    #[cfg(test)]
+    pub fn wait(&mut self) {
+        while self.is_searching {
+            self.poll();
+            std::thread::yield_now();
+        }
+    }
+
+    /// Stops the running search and starts one for the current query and options.
+    fn restart(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+        self.matches.clear();
+        self.files_with_matches = 0;
+        self.selected = 0;
+        self.scroll.set(0);
+        self.error = None;
+        self.receiver = None;
+        self.is_searching = false;
+        self.regex = None;
+        if self.query.is_empty() {
+            return;
+        }
+        let regex = match pattern(&self.query, self.options) {
+            Ok(regex) => regex,
+            Err(error) => {
+                self.error = Some(error);
+                return;
+            }
+        };
+        self.regex = Some(regex.clone());
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.cancel = Arc::clone(&cancel);
+        let (sender, receiver) = mpsc::channel();
+        self.receiver = Some(receiver);
+        self.is_searching = true;
+        let root = self.root.clone();
+        let scope = match &self.directory {
+            Some(directory) if self.is_in_directory => directory.clone(),
+            _ => root.clone(),
+        };
+        let open_texts = Arc::clone(&self.open_texts);
+        std::thread::spawn(move || {
+            search(&root, &scope, &regex, &open_texts, &cancel, &sender);
+            // the popup may be gone; then nobody is listening, which is fine
+            let _ = sender.send(Message::Done);
+        });
+    }
+}
+
+impl Drop for FindInFiles {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+}
+
+/// The query as a regex: literal unless regex mode is on, smart case unless match case is on.
+fn pattern(query: &str, options: Options) -> Result<Regex, String> {
+    let mut source = if options.regex {
+        query.to_string()
+    } else {
+        regex::escape(query)
+    };
+    if options.whole_words {
+        source = format!(r"\b(?:{source})\b");
+    }
+    let ignore_case = !options.match_case && !query.chars().any(char::is_uppercase);
+    RegexBuilder::new(&source)
+        .case_insensitive(ignore_case)
+        .build()
+        .map_err(|_| format!("Bad pattern: {query}"))
+}
+
+/// Searches every file under `scope` (as Search Everywhere lists them) on all cores, sending
+/// each file's matches until `cancel` is set, nobody listens, or enough have been found.
+fn search(
+    root: &Path,
+    scope: &Path,
+    regex: &Regex,
+    open_texts: &Arc<OpenTexts>,
+    cancel: &Arc<AtomicBool>,
+    sender: &Sender<Message>,
+) {
+    let total = Arc::new(AtomicUsize::new(0));
+    ignore::WalkBuilder::new(scope)
+        .hidden(false)
+        .require_git(false)
+        .filter_entry(|entry| entry.file_name() != ".git")
+        .build_parallel()
+        .run(|| {
+            let (root, regex, sender) = (root.to_path_buf(), regex.clone(), sender.clone());
+            let (cancel, total) = (Arc::clone(cancel), Arc::clone(&total));
+            let open_texts = Arc::clone(open_texts);
+            Box::new(move |entry| {
+                if cancel.load(Ordering::Relaxed) || total.load(Ordering::Relaxed) >= MAX_MATCHES {
+                    return WalkState::Quit;
+                }
+                let Ok(entry) = entry else {
+                    return WalkState::Continue;
+                };
+                if !entry.file_type().is_some_and(|kind| kind.is_file()) {
+                    return WalkState::Continue;
+                }
+                let matches = search_file(&root, entry.path(), &regex, &open_texts);
+                if matches.is_empty() {
+                    return WalkState::Continue;
+                }
+                total.fetch_add(matches.len(), Ordering::Relaxed);
+                match sender.send(Message::File { matches }) {
+                    Ok(()) => WalkState::Continue,
+                    Err(_) => WalkState::Quit,
+                }
+            })
+        });
+}
+
+/// Writes `changes` (line, new text) into the file at `path`, keeping each line's ending.
+pub fn rewrite_lines(path: &Path, changes: &[(usize, String)]) -> std::io::Result<()> {
+    let text = std::fs::read_to_string(path)?;
+    let mut rewritten = String::with_capacity(text.len());
+    for (index, line) in text.split_inclusive('\n').enumerate() {
+        let content = line.trim_end_matches(['\n', '\r']);
+        match changes.iter().find(|(changed, _)| *changed == index) {
+            Some((_, new)) => {
+                rewritten.push_str(new);
+                rewritten.push_str(&line[content.len()..]);
+            }
+            None => rewritten.push_str(line),
+        }
+    }
+    std::fs::write(path, rewritten)
+}
+
+/// The matches in one text file (its unsaved text if it is open); none for binary or
+/// unreadable files.
+fn search_file(root: &Path, path: &Path, regex: &Regex, open_texts: &OpenTexts) -> Vec<TextMatch> {
+    let unsaved = (!open_texts.is_empty())
+        .then(|| path.canonicalize().ok())
+        .flatten()
+        .and_then(|full| open_texts.get(&full));
+    let text = match unsaved {
+        Some(text) => Cow::Borrowed(text.as_str()),
+        None => {
+            let Ok(bytes) = std::fs::read(path) else {
+                return Vec::new();
+            };
+            if bytes.iter().take(BINARY_CHECK_BYTES).any(|&byte| byte == 0) {
+                return Vec::new();
+            }
+            Cow::Owned(String::from_utf8_lossy(&bytes).into_owned())
+        }
+    };
+    let relative = path
+        .strip_prefix(root)
+        .unwrap_or(path)
+        .to_string_lossy()
+        .replace('\\', "/");
+    let mut matches = Vec::new();
+    for (line, content) in text.lines().enumerate() {
+        for found in regex.find_iter(content).filter(|found| !found.is_empty()) {
+            let start = content[..found.start()].chars().count();
+            let end = start + found.as_str().chars().count();
+            matches.push(TextMatch {
+                path: path.to_path_buf(),
+                relative: relative.clone(),
+                line,
+                start,
+                end,
+                text: content.chars().take(MAX_LINE_CHARS).collect(),
+            });
+        }
+    }
+    matches
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn project(name: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!("yked-find-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::create_dir_all(root.join("target")).unwrap();
+        std::fs::write(root.join(".gitignore"), "target/\n").unwrap();
+        std::fs::write(
+            root.join("src/main.rs"),
+            "fn main() {\n    let total = sum(1);\n}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("src/sum.rs"),
+            "pub fn sum(x: u8) -> u8 { x }\n// Sum of things\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("target/out.rs"), "fn sum() {}\n").unwrap();
+        std::fs::write(root.join("image.bin"), [0u8, 1, 2, b's', b'u', b'm']).unwrap();
+        root
+    }
+
+    fn found(root: &Path, query: &str, options: Options) -> Vec<(String, usize, usize, usize)> {
+        let mut find = FindInFiles::open(root, None);
+        find.toggle(|current| *current = options);
+        for c in query.chars() {
+            find.type_char(c);
+        }
+        find.wait();
+        find.matches()
+            .iter()
+            .map(|found| (found.relative.clone(), found.line, found.start, found.end))
+            .collect()
+    }
+
+    #[test]
+    fn finds_text_in_files_but_not_ignored_or_binary_ones() {
+        let root = project("plain");
+        assert_eq!(
+            found(&root, "sum", Options::default()),
+            [
+                ("src/main.rs".to_string(), 1, 16, 19),
+                ("src/sum.rs".to_string(), 0, 7, 10),
+                ("src/sum.rs".to_string(), 1, 3, 6),
+            ]
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn options_change_what_matches() {
+        let root = project("options");
+        let match_case = Options {
+            match_case: true,
+            ..Options::default()
+        };
+        assert_eq!(found(&root, "sum", match_case).len(), 2);
+        // a capital turns smart case exact
+        assert_eq!(found(&root, "Sum", Options::default()).len(), 1);
+        let whole = Options {
+            whole_words: true,
+            ..Options::default()
+        };
+        assert_eq!(found(&root, "tot", whole).len(), 0);
+        let regex = Options {
+            regex: true,
+            ..Options::default()
+        };
+        assert_eq!(found(&root, r"fn \w+\(", regex).len(), 2);
+        // a literal query keeps its brackets
+        assert_eq!(found(&root, "sum(", Options::default()).len(), 2);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn unsaved_text_of_open_files_is_searched_instead_of_the_disk() {
+        let root = project("unsaved");
+        let mut find = FindInFiles::open(&root, None);
+        let main = root.join("src/main.rs").canonicalize().unwrap();
+        find.set_open_texts(HashMap::from([(main, "fn renamed() {}\n".to_string())]));
+        for c in "renamed".chars() {
+            find.type_char(c);
+        }
+        find.wait();
+        assert_eq!(find.matches().len(), 1);
+        assert_eq!(find.matches()[0].relative, "src/main.rs");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn the_directory_scope_searches_one_folder() {
+        let root = project("scope");
+        let mut find = FindInFiles::open(&root, Some(root.join("src")));
+        for c in "fn".chars() {
+            find.type_char(c);
+        }
+        find.wait();
+        assert_eq!(find.files_with_matches(), 2);
+        let mut only_docs = FindInFiles::open(&root, Some(root.join("target")));
+        only_docs.toggle_directory();
+        assert_eq!(only_docs.directory_scope().as_deref(), Some("target"));
+        for c in "fn".chars() {
+            only_docs.type_char(c);
+        }
+        only_docs.wait();
+        // choosing a folder searches it, even one .gitignore leaves out of the project
+        assert_eq!(only_docs.matches().len(), 1);
+        let mut no_folder = FindInFiles::open(&root, None);
+        no_folder.toggle_directory();
+        assert_eq!(no_folder.directory_scope(), None);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    fn replacer(query: &str, replacement: &str, options: Options) -> FindInFiles {
+        let mut find = FindInFiles::open_replace(Path::new("."), None);
+        find.toggle(|current| *current = options);
+        for c in query.chars() {
+            find.type_char(c);
+        }
+        find.next_field();
+        for c in replacement.chars() {
+            find.type_char(c);
+        }
+        find
+    }
+
+    #[test]
+    fn replacements_are_literal_unless_in_regex_mode() {
+        let literal = replacer("a.b", "$1x", Options::default());
+        assert_eq!(literal.query(), "a.b");
+        assert_eq!(literal.replacement(), Some("$1x"));
+        assert_eq!(
+            literal.replace_line("a.b axb a.b", None).as_deref(),
+            Some("$1x axb $1x")
+        );
+        assert_eq!(
+            literal.replace_line("a.b axb a.b", Some(8)).as_deref(),
+            Some("a.b axb $1x")
+        );
+        assert_eq!(literal.replace_line("nothing", None), None);
+
+        let regex = Options {
+            regex: true,
+            ..Options::default()
+        };
+        let groups = replacer(r"(\w+)=(\w+)", "$2=$1", regex);
+        assert_eq!(
+            groups.replace_line("a=b, c=d", None).as_deref(),
+            Some("b=a, d=c")
+        );
+        let finder = FindInFiles::open(Path::new("."), None);
+        assert_eq!(finder.replace_line("anything", None), None);
+    }
+
+    /// The examples `:help` gives for Find and Replace in Files.
+    #[test]
+    fn the_help_examples_hold() {
+        let finds = |query: &str, options: Options, line: &str| {
+            pattern(query, options).unwrap().is_match(line)
+        };
+        let plain = Options::default();
+        // smart case; Cc makes it exact
+        assert!(finds("foo", plain, "Foo"));
+        assert!(!finds("Foo", plain, "foo"));
+        let exact = Options {
+            match_case: true,
+            ..plain
+        };
+        assert!(!finds("foo", exact, "Foo"));
+        // whole words
+        let whole = Options {
+            whole_words: true,
+            ..plain
+        };
+        assert!(finds("id", whole, "let id = 1"));
+        assert!(!finds("id", whole, "idle uid"));
+        // without regex, every char is searched as typed
+        assert!(finds("a.b(", plain, "x = a.b(1)"));
+        assert!(!finds("a.b(", plain, "axb("));
+        // regex
+        let regex = Options {
+            regex: true,
+            ..plain
+        };
+        assert!(finds(r"^\s*//", regex, "    // note"));
+        assert!(!finds(r"^\s*//", regex, "x // note"));
+        assert!(finds("colou?r", regex, "color") && finds("colou?r", regex, "colour"));
+        assert!(finds(r"\d{3,}", regex, "id 1234") && !finds(r"\d{3,}", regex, "id 12"));
+        assert!(finds("(foo|bar)Id", regex, "barId"));
+        assert!(finds(r"\.unwrap\(\)", regex, "x.unwrap()"));
+        assert!(pattern(r"a(?=b)", regex).is_err(), "no lookarounds");
+        // replacement groups: ${1}x when a letter follows, $$ for a dollar
+        let replaced = |query: &str, replacement: &str, line: &str| {
+            replacer(query, replacement, regex).replace_line(line, None)
+        };
+        assert_eq!(
+            replaced(r"(\w+)=(\w+)", "$2=$1", "a=b").as_deref(),
+            Some("b=a")
+        );
+        assert_eq!(replaced(r"(\w+)", "${1}x", "ab").as_deref(), Some("abx"));
+        assert_eq!(replaced(r"(\w+)", "$1x", "ab").as_deref(), Some(""));
+        assert_eq!(replaced(r"(\w+)", "$$$0", "ab").as_deref(), Some("$ab"));
+        assert_eq!(
+            replaced(r"(?<key>\w+)", "<${key}>", "ab").as_deref(),
+            Some("<ab>")
+        );
+    }
+
+    #[test]
+    fn rewriting_lines_keeps_their_endings() {
+        let root = std::env::temp_dir().join(format!("yked-find-rewrite-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("crlf.txt");
+        std::fs::write(&path, "one\r\ntwo\r\nthree").unwrap();
+        rewrite_lines(&path, &[(1, "TWO".to_string()), (2, "THREE".to_string())]).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "one\r\nTWO\r\nTHREE"
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_bad_regex_is_reported_not_searched() {
+        let root = project("bad");
+        let mut find = FindInFiles::open(&root, None);
+        find.toggle(|options| options.regex = true);
+        find.type_char('(');
+        assert!(!find.is_searching());
+        assert_eq!(find.error(), Some("Bad pattern: ("));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_new_query_replaces_the_old_results() {
+        let root = project("restart");
+        let mut find = FindInFiles::open(&root, None);
+        for c in "sum".chars() {
+            find.type_char(c);
+        }
+        find.wait();
+        assert_eq!(find.files_with_matches(), 2);
+        find.backspace();
+        find.backspace();
+        find.backspace();
+        assert!(find.matches().is_empty());
+        assert!(!find.is_searching());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}

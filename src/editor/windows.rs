@@ -1,0 +1,633 @@
+//! Documents, the windows (splits) showing them and each window's tabs: opening, closing,
+//! switching and splitting. The active tab's document and view are checked out into the
+//! editor's `doc` and `view`; everything here keeps that true.
+
+use std::path::Path;
+
+use super::document::{Document, View};
+use super::layout::{Area, Direction, Layout, WindowId};
+use super::{Editor, lines_label};
+use crate::text::{Buffer, Position};
+use crate::vim::Mode;
+
+pub type DocumentId = usize;
+
+/// One tab: which document, and where in it.
+pub struct Tab {
+    pub doc: DocumentId,
+    pub view: View,
+}
+
+/// A split: its tabs and which one shows.
+pub struct Window {
+    pub tabs: Vec<Tab>,
+    pub active: usize,
+}
+
+/// What a window shows, for drawing it.
+pub struct WindowContent<'a> {
+    pub tabs: Vec<&'a Document>,
+    pub active_tab: usize,
+    pub document: &'a Document,
+    pub view: &'a View,
+}
+
+/// The space directions are judged in; only the windows' proportions matter.
+const LAYOUT_AREA: Area = Area {
+    x: 0,
+    y: 0,
+    width: 1000,
+    height: 500,
+};
+
+impl Editor {
+    pub fn layout(&self) -> &Layout {
+        &self.layout
+    }
+
+    pub fn active_window(&self) -> WindowId {
+        self.active_window
+    }
+
+    /// Every tab's document in the active window, and which is active.
+    #[cfg(test)]
+    pub fn tabs(&self) -> (Vec<&Document>, usize) {
+        let content = self.window(self.active_window);
+        (content.tabs, content.active_tab)
+    }
+
+    pub fn window(&self, id: WindowId) -> WindowContent<'_> {
+        let window = &self.windows[&id];
+        let is_active = id == self.active_window;
+        let tab = &window.tabs[window.active];
+        WindowContent {
+            tabs: window
+                .tabs
+                .iter()
+                .map(|tab| self.document_by_id(tab.doc))
+                .collect(),
+            active_tab: window.active,
+            document: if is_active {
+                &self.doc
+            } else {
+                self.document_by_id(tab.doc)
+            },
+            view: if is_active { &self.view } else { &tab.view },
+        }
+    }
+
+    fn document_by_id(&self, id: DocumentId) -> &Document {
+        if id == self.doc_id {
+            &self.doc
+        } else {
+            &self.docs[&id]
+        }
+    }
+
+    fn documents(&self) -> impl Iterator<Item = (DocumentId, &Document)> {
+        std::iter::once((self.doc_id, &self.doc))
+            .chain(self.docs.iter().map(|(id, doc)| (*id, doc)))
+    }
+
+    /// The text of every open file with unsaved changes, by full path, for searching.
+    pub fn unsaved_texts(&self) -> crate::find_in_files::OpenTexts {
+        self.documents()
+            .filter(|(_, doc)| doc.buffer().is_dirty())
+            .filter_map(|(_, doc)| {
+                let full = doc.buffer().path()?.canonicalize().ok()?;
+                Some((full, doc.buffer().text()))
+            })
+            .collect()
+    }
+
+    /// The open document for `path`.
+    pub fn open_document(&self, path: &Path) -> Option<&Document> {
+        self.documents()
+            .map(|(_, doc)| doc)
+            .find(|doc| doc.is_file(path))
+    }
+
+    /// Puts `changes` (line, new text) into the open document for `path` as one undo step,
+    /// leaving it unsaved; false when `path` isn't open.
+    pub fn replace_lines(&mut self, path: &Path, changes: &[(usize, String)]) -> bool {
+        let is_active = self.doc.is_file(path);
+        let doc = if is_active {
+            &mut self.doc
+        } else {
+            match self.docs.values_mut().find(|doc| doc.is_file(path)) {
+                Some(doc) => doc,
+                None => return false,
+            }
+        };
+        let line_count = doc.buffer.line_count();
+        for (line, text) in changes.iter().filter(|(line, _)| *line < line_count) {
+            let end = Position::new(*line, doc.buffer.line_len(*line));
+            doc.buffer.remove(Position::new(*line, 0), end);
+            doc.buffer.insert(Position::new(*line, 0), text);
+        }
+        let first = changes.first().map_or(0, |(line, _)| *line);
+        doc.buffer.commit_change(Position::new(first, 0));
+        doc.sync_syntax();
+        if is_active {
+            self.place_cursor(self.view.cursor.pos);
+        }
+        true
+    }
+
+    /// Files changed on disk (a checkout, a pull) come back in;
+    /// those with unsaved edits are left alone. Returns how many came back.
+    pub fn reload_changed_files(&mut self) -> usize {
+        let mut reloaded = 0;
+        let documents = std::iter::once(&mut self.doc).chain(self.docs.values_mut());
+        for doc in documents.filter(|doc| !doc.buffer.is_dirty()) {
+            let Some(fresh) = doc.buffer.path().and_then(|path| Buffer::open(path).ok()) else {
+                continue;
+            };
+            if fresh.text() != doc.buffer.text() {
+                *doc = Document::new(fresh).0;
+                reloaded += 1;
+            }
+        }
+        if reloaded > 0 {
+            let line = self
+                .view
+                .cursor
+                .pos
+                .line
+                .min(self.doc.buffer.line_count() - 1);
+            self.place_cursor(Position::new(line, self.view.cursor.pos.col));
+        }
+        reloaded
+    }
+
+    /// Opens `buffer` in a new tab after the active one (or in place of a blank first buffer).
+    pub fn open(&mut self, buffer: Buffer) {
+        let (doc, error) = Document::new(buffer);
+        self.status = error;
+        self.set_mode(Mode::Normal);
+        let is_only_tab = self.windows[&self.active_window].tabs.len() == 1;
+        if self.doc.is_blank() && is_only_tab && self.tab_count(self.doc_id) == 1 {
+            self.doc = doc;
+            return;
+        }
+        let id = self.new_id();
+        self.docs.insert(id, doc);
+        self.add_tab(id);
+    }
+
+    /// `:e path`: the file's tab if the window has one, otherwise a new tab with it (sharing
+    /// the document if another window has it open).
+    pub fn open_file(&mut self, path: &Path) {
+        let open = self
+            .documents()
+            .find(|(_, doc)| doc.is_file(path))
+            .map(|(id, _)| id);
+        if let Some(id) = open {
+            let window = &self.windows[&self.active_window];
+            match window.tabs.iter().position(|tab| tab.doc == id) {
+                Some(index) => self.activate(self.active_window, index),
+                None => self.add_tab(id),
+            }
+            return;
+        }
+        match Buffer::open(path) {
+            Ok(buffer) => {
+                let lines = lines_label(buffer.line_count());
+                self.open(buffer);
+                self.status = self
+                    .status
+                    .take()
+                    .or(Some(format!("\"{}\" {lines}", path.display())));
+            }
+            Err(error) => self.status = Some(format!("\"{}\": {error}", path.display())),
+        }
+    }
+
+    /// Makes the tab at `index` (in tab order) the active one.
+    pub fn switch_tab(&mut self, index: usize) {
+        self.activate(self.active_window, index);
+    }
+
+    /// Shows tab `tab` of window `window`, and puts the cursor there.
+    pub fn activate(&mut self, window: WindowId, tab: usize) {
+        let Some(target) = self.windows.get(&window) else {
+            return;
+        };
+        if tab >= target.tabs.len() || (window == self.active_window && tab == target.active) {
+            return;
+        }
+        self.set_mode(Mode::Normal);
+        self.check_in();
+        self.active_window = window;
+        self.windows.get_mut(&window).expect("checked above").active = tab;
+        self.check_out();
+    }
+
+    /// Puts the focus on window `id`, as it was left.
+    pub fn focus_window_id(&mut self, id: WindowId) {
+        if let Some(window) = self.windows.get(&id) {
+            self.activate(id, window.active);
+        }
+    }
+
+    /// The next or previous tab of the active window, wrapping around.
+    pub(super) fn cycle_tab(&mut self, forward: bool) {
+        let window = &self.windows[&self.active_window];
+        let count = window.tabs.len();
+        let index = if forward {
+            (window.active + 1) % count
+        } else {
+            (window.active + count - 1) % count
+        };
+        self.switch_tab(index);
+    }
+
+    /// `:bd`: closes the active tab; the tab to its right (or left) becomes active. A window
+    /// left with no tabs closes, and the last tab of the last window leaves an empty buffer.
+    pub(super) fn close_tab(&mut self, force: bool) {
+        let id = self.doc_id;
+        let is_last_view = self.tab_count(id) == 1;
+        if is_last_view && self.doc.buffer.is_dirty() && !force {
+            self.status = Some(format!(
+                "E89: No write since last change for buffer \"{}\" (add ! to override)",
+                self.doc.name()
+            ));
+            return;
+        }
+        self.set_mode(Mode::Normal);
+        self.check_in();
+        if is_last_view {
+            self.docs.remove(&id);
+        }
+        let window = self.windows.get_mut(&self.active_window).expect("active");
+        window.tabs.remove(window.active);
+        window.active = window.active.min(window.tabs.len().saturating_sub(1));
+        if window.tabs.is_empty() {
+            if self.windows.len() > 1 {
+                self.remove_active_window();
+            } else {
+                let blank = self.new_id();
+                self.docs.insert(blank, Document::empty());
+                let window = self.windows.get_mut(&self.active_window).expect("active");
+                window.tabs.push(Tab {
+                    doc: blank,
+                    view: View::default(),
+                });
+            }
+        }
+        self.check_out();
+    }
+
+    /// `:vsplit` / `:split`: a new window beside (or below) this one, on the same file.
+    pub(super) fn split(&mut self, vertical: bool) {
+        self.set_mode(Mode::Normal);
+        self.check_in();
+        let window = &self.windows[&self.active_window];
+        let tab = &window.tabs[window.active];
+        let copy = Tab {
+            doc: tab.doc,
+            view: tab.view.clone(),
+        };
+        let id = self.new_id();
+        self.windows.insert(
+            id,
+            Window {
+                tabs: vec![copy],
+                active: 0,
+            },
+        );
+        self.layout.split(self.active_window, id, vertical);
+        self.active_window = id;
+        self.check_out();
+    }
+
+    /// `:vs path` / `:sp path`: a new window showing only that file, beside (or below).
+    pub fn split_open(&mut self, vertical: bool, path: &Path) {
+        self.split(vertical);
+        let split_from = self.doc_id;
+        self.open_file(path);
+        if self.doc_id == split_from {
+            return;
+        }
+        // the split's copy of the old tab goes; that file is still shown where it was
+        let window = self.windows.get_mut(&self.active_window).expect("active");
+        if let Some(index) = window.tabs.iter().position(|tab| tab.doc == split_from) {
+            window.tabs.remove(index);
+            if index < window.active {
+                window.active -= 1;
+            }
+        }
+    }
+
+    /// `:close`: this window goes, its tabs moving to the window that takes focus, so
+    /// no open file is lost. The last window stays.
+    pub(super) fn close_window(&mut self) {
+        if self.windows.len() == 1 {
+            self.status = Some("E444: Cannot close last window".to_string());
+            return;
+        }
+        self.set_mode(Mode::Normal);
+        self.check_in();
+        self.remove_active_window();
+        self.check_out();
+    }
+
+    /// `:only`: every other window closes, their tabs joining this one's.
+    pub(super) fn only(&mut self) {
+        self.set_mode(Mode::Normal);
+        self.check_in();
+        let others: Vec<WindowId> = self
+            .layout
+            .windows()
+            .into_iter()
+            .filter(|&id| id != self.active_window)
+            .collect();
+        for id in others {
+            let closing = self.windows.remove(&id).expect("in the layout");
+            self.layout.remove(id);
+            self.merge_tabs(closing);
+        }
+        self.check_out();
+    }
+
+    /// `<C-w>l`, `<C-l>` ...: the window in `direction`; false when there is none.
+    pub fn focus_window(&mut self, direction: Direction) -> bool {
+        let Some(id) = self
+            .layout
+            .neighbour(self.active_window, direction, LAYOUT_AREA)
+        else {
+            return false;
+        };
+        self.focus_window_id(id);
+        true
+    }
+
+    /// `<C-w>w`: the next window in layout order, wrapping around.
+    pub(super) fn next_window(&mut self) {
+        let order = self.layout.windows();
+        let here = order
+            .iter()
+            .position(|&id| id == self.active_window)
+            .unwrap_or(0);
+        let next = order[(here + 1) % order.len()];
+        self.focus_window_id(next);
+    }
+
+    /// `:wa`: every changed file that has a name.
+    pub fn save_all(&mut self) {
+        self.doc.buffer.commit_change(self.view.change_start);
+        let mut failures = Vec::new();
+        let mut written = 0;
+        let documents = std::iter::once(&mut self.doc).chain(self.docs.values_mut());
+        for doc in documents.filter(|doc| doc.buffer.is_dirty()) {
+            match doc.buffer.save() {
+                Ok(()) => written += 1,
+                Err(error) => failures.push(format!("{}: {error}", doc.name())),
+            }
+        }
+        self.status = Some(if failures.is_empty() {
+            format!("{written} written")
+        } else {
+            format!("save failed: {}", failures.join(", "))
+        });
+    }
+
+    /// `:q`: closes this window while there are others (its tabs move on), else closes this
+    /// file, so the editor stays open; only an empty editor quits. `force` drops changes.
+    pub(super) fn quit(&mut self, force: bool) {
+        let is_last_tab = self.windows[&self.active_window].tabs.len() == 1;
+        if self.windows.len() > 1 {
+            self.close_window();
+        } else if is_last_tab && self.doc.is_blank() {
+            self.quit_all(force);
+        } else if self.doc.buffer.is_dirty() && self.tab_count(self.doc_id) == 1 && !force {
+            self.status = Some("E37: No write since last change (add ! to override)".to_string());
+        } else {
+            self.close_tab(true);
+        }
+    }
+
+    /// `:qa`: quits, unless a file has unsaved changes and `force` isn't given.
+    pub(super) fn quit_all(&mut self, force: bool) {
+        let unsaved = self.documents().find(|(_, doc)| doc.buffer.is_dirty());
+        match unsaved {
+            Some(_) if force => self.should_quit = true,
+            Some((id, _)) if id == self.doc_id => {
+                self.status =
+                    Some("E37: No write since last change (add ! to override)".to_string());
+            }
+            Some((_, doc)) => {
+                self.status = Some(format!(
+                    "E162: No write since last change for buffer \"{}\"",
+                    doc.name()
+                ));
+            }
+            None => self.should_quit = true,
+        }
+    }
+
+    /// Puts the active document and view back with their window.
+    fn check_in(&mut self) {
+        let window = self.windows.get_mut(&self.active_window).expect("active");
+        window.tabs[window.active].view = self.view.clone();
+        let doc = std::mem::replace(&mut self.doc, Document::empty());
+        self.docs.insert(self.doc_id, doc);
+    }
+
+    /// Takes out the active window's active tab's document and view.
+    fn check_out(&mut self) {
+        let window = &self.windows[&self.active_window];
+        let tab = &window.tabs[window.active];
+        self.doc_id = tab.doc;
+        self.view = tab.view.clone();
+        self.doc = self
+            .docs
+            .remove(&tab.doc)
+            .expect("every tab's document is open");
+        // another window may have shortened the text since this view last looked
+        let line = self
+            .view
+            .cursor
+            .pos
+            .line
+            .min(self.doc.buffer.line_count() - 1);
+        self.place_cursor(Position::new(line, self.view.cursor.pos.col));
+    }
+
+    /// A new tab after the active one in the active window, showing `doc`.
+    fn add_tab(&mut self, doc: DocumentId) {
+        self.check_in();
+        let window = self.windows.get_mut(&self.active_window).expect("active");
+        window.active += 1;
+        window.tabs.insert(
+            window.active,
+            Tab {
+                doc,
+                view: View::default(),
+            },
+        );
+        self.check_out();
+    }
+
+    /// Takes the active window out (checked in), focusing the one before it (or after).
+    fn remove_active_window(&mut self) {
+        let order = self.layout.windows();
+        let here = order
+            .iter()
+            .position(|&id| id == self.active_window)
+            .unwrap_or(0);
+        let next = if here > 0 { order[here - 1] } else { order[1] };
+        let closing = self.windows.remove(&self.active_window).expect("active");
+        self.layout.remove(self.active_window);
+        self.active_window = next;
+        self.merge_tabs(closing);
+    }
+
+    /// `closing`'s tabs join the active window's, except for files it already shows.
+    fn merge_tabs(&mut self, closing: Window) {
+        let window = self.windows.get_mut(&self.active_window).expect("active");
+        for tab in closing.tabs {
+            if !window.tabs.iter().any(|kept| kept.doc == tab.doc) {
+                window.tabs.push(tab);
+            }
+        }
+    }
+
+    /// How many tabs, in all windows, show document `id`.
+    fn tab_count(&self, id: DocumentId) -> usize {
+        self.windows
+            .values()
+            .flat_map(|window| &window.tabs)
+            .filter(|tab| tab.doc == id)
+            .count()
+    }
+
+    fn new_id(&mut self) -> usize {
+        self.next_id += 1;
+        self.next_id
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing::editor_after;
+
+    fn names(window: &WindowContent) -> Vec<String> {
+        window.tabs.iter().map(|doc| doc.name()).collect()
+    }
+
+    /// The windows left to right (top to bottom), and which one has focus.
+    fn windows(editor: &Editor) -> (Vec<WindowId>, usize) {
+        let order = editor.layout().windows();
+        let focused = order
+            .iter()
+            .position(|&id| id == editor.active_window())
+            .unwrap();
+        (order, focused)
+    }
+
+    #[test]
+    fn a_split_shows_the_same_text_in_both_windows() {
+        let editor = editor_after(Buffer::from_text("one\ntwo"), "<C-w>vjx");
+        let (order, focused) = windows(&editor);
+        assert_eq!((order.len(), focused), (2, 1));
+        assert!(matches!(
+            editor.layout(),
+            Layout::Split { vertical: true, .. }
+        ));
+        let left = editor.window(order[0]);
+        assert_eq!(left.document.buffer().line(1).to_string(), "wo");
+        assert_eq!(left.view.cursor(), Position::new(0, 0));
+
+        let editor = editor_after(Buffer::from_text("a"), " -");
+        assert!(matches!(
+            editor.layout(),
+            Layout::Split {
+                vertical: false,
+                ..
+            }
+        ));
+        let editor = editor_after(Buffer::from_text("a"), ":vs<CR> |:sp<CR>");
+        assert_eq!(editor.layout().windows().len(), 4);
+    }
+
+    #[test]
+    fn focus_moves_between_windows_by_direction_and_in_turn() {
+        for (keys, expected) in [
+            ("<C-w>v", 1),
+            ("<C-w>v<C-h>", 0),
+            ("<C-w>v<C-w>h<C-l>", 1),
+            ("<C-w>v<C-l>", 1),
+            ("<C-w>v<C-w>w", 0),
+            ("<C-w>s<C-k>", 0),
+            ("<C-w>s<C-k><C-w>j", 1),
+        ] {
+            let editor = editor_after(Buffer::from_text("a"), keys);
+            assert_eq!(windows(&editor).1, expected, "{keys}");
+        }
+    }
+
+    #[test]
+    fn closing_windows_and_quitting() {
+        let editor = editor_after(Buffer::from_text("a"), "<C-w>v<C-w>c");
+        assert_eq!(editor.layout().windows().len(), 1);
+        let editor = editor_after(Buffer::from_text("a"), ":close<CR>");
+        assert_eq!(editor.status(), Some("E444: Cannot close last window"));
+
+        // :q closes a window while there are others; :qa quits
+        let editor = editor_after(Buffer::from_text("a"), "<C-w>v:q<CR>");
+        assert_eq!(editor.layout().windows().len(), 1);
+        assert!(!editor.should_quit());
+        let editor = editor_after(Buffer::from_text("a"), "<C-w>v<C-w>v:qa<CR>");
+        assert!(editor.should_quit());
+        let editor = editor_after(Buffer::from_text("a"), "<C-w>v<C-w>v<C-w>o");
+        assert_eq!(editor.layout().windows().len(), 1);
+    }
+
+    #[test]
+    fn a_closed_window_hands_its_tabs_to_the_focused_one() {
+        let dir = std::env::temp_dir().join(format!("yked-unsplit-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in ["a", "b", "c"] {
+            std::fs::write(dir.join(name), format!("{name}\n")).unwrap();
+        }
+        let file = |name: &str| dir.join(name).display().to_string();
+        // a | b, then c joins the left window
+        let split = format!(":vs {}<CR><C-h>:e {}<CR>", file("b"), file("c"));
+        let open = || Buffer::open(&dir.join("a")).unwrap();
+
+        let editor = editor_after(open(), &split);
+        let (order, _) = windows(&editor);
+        assert_eq!(names(&editor.window(order[0])), ["a", "c"]);
+        assert_eq!(names(&editor.window(order[1])), ["b"]);
+
+        let editor = editor_after(open(), &format!("{split}<C-l> wd"));
+        let (order, _) = windows(&editor);
+        assert_eq!(order.len(), 1);
+        assert_eq!(names(&editor.window(order[0])), ["a", "c", "b"]);
+        assert_eq!(editor.document().name(), "c");
+
+        let editor = editor_after(open(), &format!("{split}:only<CR>"));
+        assert_eq!(editor.tabs().0.len(), 3);
+
+        // splitting to the file already shown keeps it
+        let editor = editor_after(open(), &format!(":vs {}<CR>", file("a")));
+        assert_eq!(names(&editor.window(editor.active_window())), ["a"]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_file_shown_in_another_window_closes_without_asking() {
+        let editor = editor_after(Buffer::from_text("a"), "x<C-w>v:bd<CR>");
+        assert_eq!(editor.status(), None);
+        assert_eq!(editor.layout().windows().len(), 1);
+        assert!(editor.buffer().is_dirty());
+    }
+
+    #[test]
+    fn the_cursor_stays_in_text_another_window_shortened() {
+        let editor = editor_after(Buffer::from_text("a\nb\nc"), "G<C-w>vggdG<C-h>");
+        assert_eq!(editor.cursor().pos, Position::new(0, 0));
+    }
+}

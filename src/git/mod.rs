@@ -1,0 +1,481 @@
+//! Git, through the `git` command installed on the machine. `GitWatch` keeps the repository's
+//! status fresh: a file watcher notices changes, a worker thread runs `git status`, and the
+//! session picks up the result.
+
+pub mod blame;
+pub mod branch;
+mod diff;
+pub mod graph;
+pub mod log;
+pub mod merge;
+pub mod remote;
+mod status;
+
+pub use diff::{
+    ChangeBlock, ChangedChars, DiffLine, DiffLineKind, DiffRow, Hunk, HunkKind, LineChanges,
+    RowKind, apply_blocks, change_blocks, change_texts, changed_chars, side_by_side, unified,
+};
+pub use status::{Change, FileStatus, Status};
+
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::time::Duration;
+
+use notify_debouncer_mini::notify::{RecommendedWatcher, RecursiveMode};
+use notify_debouncer_mini::{DebounceEventResult, Debouncer, new_debouncer};
+
+/// The file mode git records for an ordinary file.
+const REGULAR_FILE: &str = "100644";
+
+/// How long changes must settle before status is read again; a save or a build changes many
+/// files at once.
+const SETTLE: Duration = Duration::from_millis(200);
+
+/// Runs `git args` in `dir`; its output, or what git said went wrong.
+pub fn run(dir: &Path, args: &[&str]) -> io::Result<Vec<u8>> {
+    run_in(dir, None, args, None)
+}
+
+/// Runs `git args` in `dir`, on `index` instead of the repository's own if given, with
+/// `input` on its standard input if given.
+fn run_in(
+    dir: &Path,
+    index: Option<&Path>,
+    args: &[&str],
+    input: Option<&str>,
+) -> io::Result<Vec<u8>> {
+    let mut command = git(dir, args);
+    if let Some(index) = index {
+        command.env("GIT_INDEX_FILE", index);
+    }
+    let Some(input) = input else {
+        return output(command.output()?);
+    };
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    child
+        .stdin
+        .take()
+        .expect("stdin is piped")
+        .write_all(input.as_bytes())?;
+    output(child.wait_with_output()?)
+}
+
+fn git(dir: &Path, args: &[&str]) -> Command {
+    // no optional locks: reading status must not rewrite the index, which would wake the
+    // watcher again
+    let mut command = Command::new("git");
+    // git must never ask for a password in the terminal yked draws on
+    command.env("GIT_TERMINAL_PROMPT", "0");
+    command
+        .arg("--no-optional-locks")
+        .arg("-C")
+        .arg(dir)
+        .args(args);
+    command
+}
+
+fn output(output: Output) -> io::Result<Vec<u8>> {
+    if output.status.success() {
+        Ok(output.stdout)
+    } else {
+        // most commands explain on stderr; merge and stash tell of conflicts on stdout
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        let message = if stderr.is_empty() {
+            String::from_utf8_lossy(&output.stdout).trim().to_string()
+        } else {
+            stderr
+        };
+        Err(io::Error::other(message))
+    }
+}
+
+/// The top folder of the repository holding `dir`, if it is in one.
+pub fn repository_root(dir: &Path) -> Option<PathBuf> {
+    let output = run(dir, &["rev-parse", "--show-toplevel"]).ok()?;
+    let root = String::from_utf8(output).ok()?;
+    PathBuf::from(root.trim()).canonicalize().ok()
+}
+
+/// The status of the repository at `root`.
+pub fn status(root: &Path) -> io::Result<Status> {
+    let args = [
+        "status",
+        "--porcelain=v2",
+        "--branch",
+        "-z",
+        "--untracked-files=all",
+        "--ignored=traditional",
+    ];
+    Ok(Status::parse(root, &run(root, &args)?))
+}
+
+/// A file to commit: its change, and for a partial commit the text to record instead of
+/// what is on disk.
+pub struct CommitFile<'a> {
+    pub change: &'a Change,
+    pub partial: Option<String>,
+}
+
+/// Commits exactly `files`: the commit is built in a temporary index from the
+/// last commit plus these files, so other staged changes stay staged and partly committed
+/// files keep their other edits on disk. `amend` rewrites the last commit; with no files it
+/// only changes the message.
+pub fn commit(root: &Path, message: &str, files: &[CommitFile], amend: bool) -> io::Result<()> {
+    if merge::operation(root) == merge::Operation::Merge {
+        // the merge's own changes are in the repository's index: the commit takes them all
+        let index = None;
+        return commit_with_index(root, index, message, files, amend);
+    }
+    let index_path = run(root, &["rev-parse", "--git-path", "yked-commit-index"])?;
+    let index = root.join(String::from_utf8_lossy(&index_path).trim());
+    let result = commit_with_index(root, Some(&index), message, files, amend);
+    // a failed commit (a hook said no) leaves nothing behind either
+    let _ = std::fs::remove_file(&index);
+    result
+}
+
+/// Commits `files` on `index`, a temporary one built from HEAD, or the repository's own
+/// (None) when a merge is to be finished.
+fn commit_with_index(
+    root: &Path,
+    index: Option<&Path>,
+    message: &str,
+    files: &[CommitFile],
+    amend: bool,
+) -> io::Result<()> {
+    let relative = |path: &Path| -> io::Result<String> {
+        let relative = path.strip_prefix(root).map_err(io::Error::other)?;
+        Ok(relative.to_string_lossy().into_owned())
+    };
+    let staged = |args: &[&str], input: Option<&str>| run_in(root, index, args, input);
+    let has_commits = run(root, &["rev-parse", "--verify", "-q", "HEAD"]).is_ok();
+    match index {
+        Some(_) if has_commits => staged(&["read-tree", "HEAD"], None).map(drop)?,
+        Some(_) => staged(&["read-tree", "--empty"], None).map(drop)?,
+        None => {}
+    }
+    let mut paths = Vec::new();
+    for file in files {
+        let path = relative(&file.change.path)?;
+        let old = file.change.old_path.as_deref().map(relative).transpose()?;
+        match &file.partial {
+            None => {
+                let mut args = vec!["add", "-A", "--", path.as_str()];
+                args.extend(old.as_deref());
+                staged(&args, None)?;
+            }
+            Some(text) => {
+                let blob = run_in(root, None, &["hash-object", "-w", "--stdin"], Some(text))?;
+                let blob = String::from_utf8_lossy(&blob).trim().to_string();
+                let listed = staged(&["ls-files", "-s", "--", &path], None)?;
+                let listed = String::from_utf8_lossy(&listed);
+                let mode = listed.split(' ').next().filter(|mode| !mode.is_empty());
+                let entry = format!("{},{blob},{path}", mode.unwrap_or(REGULAR_FILE));
+                staged(&["update-index", "--add", "--cacheinfo", &entry], None)?;
+            }
+        }
+        paths.push(path);
+        paths.extend(old);
+    }
+    let mut args = vec!["commit", "-F", "-"];
+    if amend {
+        args.push("--amend");
+    }
+    staged(&args, Some(message))?;
+    // the real index catches up with the new commit for these files; the rest stays staged
+    if index.is_some() && !paths.is_empty() {
+        let mut args = vec!["reset", "-q", "--"];
+        args.extend(paths.iter().map(String::as_str));
+        run(root, &args)?;
+    }
+    Ok(())
+}
+
+/// The files with unresolved conflicts, by full path.
+pub fn conflicted_files(root: &Path) -> Vec<PathBuf> {
+    let output = run(root, &["diff", "--name-only", "--diff-filter=U", "-z"]).unwrap_or_default();
+    output
+        .split(|&byte| byte == 0)
+        .filter(|name| !name.is_empty())
+        .map(|name| root.join(String::from_utf8_lossy(name).as_ref()))
+        .collect()
+}
+
+/// The last commit's message, for amending it.
+pub fn last_message(root: &Path) -> Option<String> {
+    let output = run(root, &["log", "-1", "--format=%B"]).ok()?;
+    Some(String::from_utf8_lossy(&output).trim_end().to_string())
+}
+
+/// The repository's status, read again whenever its files change.
+pub struct GitWatch {
+    root: PathBuf,
+    status: Option<Status>,
+    results: Receiver<Status>,
+    /// Kept so the watching goes on; dropping it stops the watcher and then the worker.
+    _watcher: Option<Debouncer<RecommendedWatcher>>,
+}
+
+impl GitWatch {
+    /// Starts watching the repository holding `dir`; None outside a repository. The second
+    /// value says why files can't be watched, if they can't (status is then read once).
+    pub fn open(dir: &Path) -> Option<(Self, Option<String>)> {
+        let root = repository_root(dir)?;
+        let (refresh, requests) = mpsc::channel();
+        let (sender, results) = mpsc::channel();
+        refresh.send(()).ok()?;
+        let watcher = watch(&root, refresh);
+        let worker_root = root.clone();
+        std::thread::spawn(move || read_on_request(&worker_root, &requests, &sender));
+        let (watcher, error) = match watcher {
+            Ok(watcher) => (Some(watcher), None),
+            Err(error) => (None, Some(format!("git: can't watch files: {error}"))),
+        };
+        let watch = Self {
+            root,
+            status: None,
+            results,
+            _watcher: watcher,
+        };
+        Some((watch, error))
+    }
+
+    pub fn status(&self) -> Option<&Status> {
+        self.status.as_ref()
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// Takes the newest status read: None when none came, else whether it changed. A read
+    /// comes after files changed even when their status stays the same.
+    pub fn poll(&mut self) -> Option<bool> {
+        let newest = self.results.try_iter().last()?;
+        let is_changed = self.status.as_ref() != Some(&newest);
+        self.status = Some(newest);
+        Some(is_changed)
+    }
+
+    /// Waits for the status read in progress, for tests.
+    #[cfg(test)]
+    pub fn wait(&mut self) {
+        if let Ok(status) = self.results.recv_timeout(Duration::from_secs(5)) {
+            self.status = Some(status);
+        }
+        self.poll();
+    }
+}
+
+fn watch(
+    root: &Path,
+    refresh: Sender<()>,
+) -> notify_debouncer_mini::notify::Result<Debouncer<RecommendedWatcher>> {
+    let mut debouncer = new_debouncer(SETTLE, move |events: DebounceEventResult| {
+        if events.is_ok_and(|events| !events.is_empty()) {
+            // nobody listens once the session has gone; nothing left to do then
+            let _ = refresh.send(());
+        }
+    })?;
+    debouncer.watcher().watch(root, RecursiveMode::Recursive)?;
+    Ok(debouncer)
+}
+
+/// Reads status each time it is asked to, until nobody asks or listens any more. Requests
+/// that pile up while git runs are served by one read.
+fn read_on_request(root: &Path, requests: &Receiver<()>, results: &Sender<Status>) {
+    while requests.recv().is_ok() {
+        while requests.try_recv().is_ok() {}
+        // a failed read (a rebase holding the index) keeps the last status; the next change
+        // reads again
+        let Ok(status) = status(root) else {
+            continue;
+        };
+        if results.send(status).is_err() {
+            return;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing::git_repository as repository;
+
+    #[test]
+    fn status_of_a_real_repository() {
+        let dir = repository("status", &[("kept.txt", "a\n"), ("changed.txt", "a\n")]);
+        std::fs::write(dir.join("changed.txt"), "b\n").unwrap();
+        std::fs::write(dir.join("new.txt"), "c\n").unwrap();
+
+        let status = status(&dir).unwrap();
+        assert_eq!(status.branch, "main");
+        assert_eq!(
+            status.of(&dir.join("changed.txt")),
+            Some(FileStatus::Modified)
+        );
+        assert_eq!(status.of(&dir.join("new.txt")), Some(FileStatus::Untracked));
+        assert_eq!(status.of(&dir.join("kept.txt")), None);
+        assert_eq!(repository_root(&dir), Some(dir.clone()));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn the_watch_reads_status_again_when_files_change() {
+        let dir = repository("watch", &[("a.txt", "a\n")]);
+        let (mut watch, error) = GitWatch::open(&dir).unwrap();
+        assert_eq!(error, None);
+        watch.wait();
+        assert_eq!(watch.status().unwrap().of(&dir.join("a.txt")), None);
+
+        std::fs::write(dir.join("a.txt"), "b\n").unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while watch.status().unwrap().of(&dir.join("a.txt")).is_none()
+            && std::time::Instant::now() < deadline
+        {
+            watch.wait();
+        }
+        assert_eq!(
+            watch.status().unwrap().of(&dir.join("a.txt")),
+            Some(FileStatus::Modified)
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn commit_of(dir: &Path, names: &[&str], message: &str, amend: bool) {
+        let status = status(dir).unwrap();
+        let chosen: Vec<CommitFile> = status
+            .changes()
+            .iter()
+            .filter(|change| names.iter().any(|name| change.path == dir.join(name)))
+            .map(|change| CommitFile {
+                change,
+                partial: None,
+            })
+            .collect();
+        commit(dir, message, &chosen, amend).unwrap();
+    }
+
+    fn committed_text(dir: &Path, name: &str) -> String {
+        let text = run(dir, &["show", &format!("HEAD:{name}")]).unwrap();
+        String::from_utf8(text).unwrap()
+    }
+
+    #[test]
+    fn a_partial_commit_records_the_given_text_and_keeps_the_file_and_other_staging() {
+        let dir = repository("partial", &[("a.txt", "1\n2\n3\n"), ("s.txt", "s\n")]);
+        std::fs::write(dir.join("a.txt"), "ONE\n2\nTHREE\n").unwrap();
+        std::fs::write(dir.join("s.txt"), "staged\n").unwrap();
+        run(&dir, &["add", "s.txt"]).unwrap();
+        let before = status(&dir).unwrap();
+        let change = before
+            .changes()
+            .iter()
+            .find(|change| change.path == dir.join("a.txt"))
+            .unwrap();
+        let file = CommitFile {
+            change,
+            partial: Some("ONE\n2\n3\n".to_string()),
+        };
+        commit(&dir, "Only the first line", &[file], false).unwrap();
+
+        assert_eq!(committed_text(&dir, "a.txt"), "ONE\n2\n3\n");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("a.txt")).unwrap(),
+            "ONE\n2\nTHREE\n",
+            "the file on disk is untouched"
+        );
+        let after = status(&dir).unwrap();
+        assert_eq!(after.of(&dir.join("a.txt")), Some(FileStatus::Modified));
+        assert_eq!(
+            committed_text(&dir, "s.txt"),
+            "s\n",
+            "not ticked, not committed"
+        );
+        let staged = run(&dir, &["diff", "--cached", "--name-only"]).unwrap();
+        assert_eq!(String::from_utf8_lossy(&staged), "s.txt\n", "still staged");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn commit_takes_only_the_chosen_files_and_adds_untracked_ones() {
+        let dir = repository("commit", &[("a.txt", "a\n"), ("b.txt", "b\n")]);
+        std::fs::write(dir.join("a.txt"), "a2\n").unwrap();
+        std::fs::write(dir.join("b.txt"), "b2\n").unwrap();
+        std::fs::write(dir.join("new.txt"), "n\n").unwrap();
+        commit_of(
+            &dir,
+            &["a.txt", "new.txt"],
+            "Change a\n\nand add new",
+            false,
+        );
+
+        let status = status(&dir).unwrap();
+        assert_eq!(status.of(&dir.join("a.txt")), None);
+        assert_eq!(status.of(&dir.join("new.txt")), None);
+        assert_eq!(status.of(&dir.join("b.txt")), Some(FileStatus::Modified));
+        assert_eq!(
+            last_message(&dir).as_deref(),
+            Some("Change a\n\nand add new")
+        );
+
+        // amending with nothing chosen only rewrites the message
+        commit_of(&dir, &[], "Change a, add new", true);
+        assert_eq!(last_message(&dir).as_deref(), Some("Change a, add new"));
+        let count = run(&dir, &["rev-list", "--count", "HEAD"]).unwrap();
+        assert_eq!(String::from_utf8_lossy(&count).trim(), "2");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_merge_is_committed_with_everything_it_brought() {
+        let dir = repository("merge-commit", &[("a.txt", "a\n"), ("b.txt", "b\n")]);
+        let git_in = |args: &[&str]| {
+            let mut all = vec![
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@example.com",
+                "-c",
+                "commit.gpgsign=false",
+            ];
+            all.extend(args);
+            run(&dir, &all).unwrap();
+        };
+        git_in(&["checkout", "-q", "-b", "other"]);
+        std::fs::write(dir.join("a.txt"), "theirs\n").unwrap();
+        std::fs::write(dir.join("b.txt"), "theirs b\n").unwrap();
+        git_in(&["commit", "-qam", "theirs"]);
+        git_in(&["checkout", "-q", "main"]);
+        std::fs::write(dir.join("a.txt"), "ours\n").unwrap();
+        git_in(&["commit", "-qam", "ours"]);
+        assert!(branch::merge(&dir, "other").is_err());
+        merge::resolve(&dir, &dir.join("a.txt"), "ours and theirs\n").unwrap();
+
+        commit_of(&dir, &["a.txt"], "Merge other", false);
+        let parents = run(&dir, &["rev-list", "--parents", "-n1", "HEAD"]).unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&parents).split_whitespace().count(),
+            3,
+            "a merge commit"
+        );
+        assert_eq!(
+            committed_text(&dir, "b.txt"),
+            "theirs b\n",
+            "with the merge's own change"
+        );
+        assert_eq!(committed_text(&dir, "a.txt"), "ours and theirs\n");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn folders_outside_a_repository_have_no_watch() {
+        assert!(GitWatch::open(Path::new("/")).is_none());
+    }
+}

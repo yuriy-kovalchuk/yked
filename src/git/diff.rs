@@ -1,0 +1,559 @@
+//! Which lines of a file differ from its last commit, for the gutter markers and `]h` / `[h`.
+
+use std::collections::HashMap;
+use std::ops::Range;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use similar::{ChangeTag, DiffOp, DiffTag, TextDiff};
+
+use super::{Change, FileStatus, Status, run};
+
+/// How long a diff may take before it settles for a rougher answer; huge rewrites stay fast.
+const DIFF_TIMEOUT: Duration = Duration::from_millis(50);
+
+/// Lines that changed together.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Hunk {
+    /// The lines now there; empty for a deletion, which happened just before `lines.start`.
+    pub lines: Range<usize>,
+    pub kind: HunkKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HunkKind {
+    Added,
+    Modified,
+    Deleted,
+}
+
+/// Lines of unchanged text shown around each change in a diff, as `git diff` does.
+const CONTEXT_LINES: usize = 3;
+
+/// One line of a unified diff.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiffLine {
+    pub kind: DiffLineKind,
+    /// The line's number (from 1) in the old and the new text, where it is in them.
+    pub old: Option<usize>,
+    pub new: Option<usize>,
+    pub text: String,
+    /// Which changed block (from 0) an added or removed line belongs to.
+    pub block: Option<usize>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiffLineKind {
+    Context,
+    Added,
+    Removed,
+    /// Unchanged lines left out between two changes.
+    Gap,
+}
+
+/// `base` turned into `current` as a unified diff: the changed lines with a few unchanged
+/// ones around them, and a gap where more were left out.
+pub fn unified(base: &str, current: &str) -> Vec<DiffLine> {
+    let diff = TextDiff::configure()
+        .timeout(DIFF_TIMEOUT)
+        .diff_lines(base, current);
+    let mut lines: Vec<DiffLine> = Vec::new();
+    // changed lines in a row form one block, numbered as `change_blocks` numbers them
+    let mut blocks = 0;
+    for (index, group) in diff.grouped_ops(CONTEXT_LINES).iter().enumerate() {
+        if index > 0 {
+            lines.push(DiffLine {
+                kind: DiffLineKind::Gap,
+                old: None,
+                new: None,
+                text: String::new(),
+                block: None,
+            });
+        }
+        for change in group.iter().flat_map(|op| diff.iter_changes(op)) {
+            let kind = match change.tag() {
+                ChangeTag::Equal => DiffLineKind::Context,
+                ChangeTag::Delete => DiffLineKind::Removed,
+                ChangeTag::Insert => DiffLineKind::Added,
+            };
+            let is_changed = kind != DiffLineKind::Context;
+            let follows_change = lines.last().is_some_and(|line| line.block.is_some());
+            if is_changed && !follows_change {
+                blocks += 1;
+            }
+            lines.push(DiffLine {
+                kind,
+                old: change.old_index().map(|index| index + 1),
+                new: change.new_index().map(|index| index + 1),
+                text: change.value().trim_end_matches(['\n', '\r']).to_string(),
+                block: is_changed.then(|| blocks - 1),
+            });
+        }
+    }
+    lines
+}
+
+/// One row of a side-by-side diff: a line of the old text, of the new, or both.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DiffRow {
+    /// Line indexes (from 0) in the old and new text; None where that side has a gap.
+    pub old: Option<usize>,
+    pub new: Option<usize>,
+    pub kind: RowKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RowKind {
+    Same,
+    Added,
+    Removed,
+    /// Old lines replaced by new ones, side by side; the shorter side gets gaps.
+    Modified,
+}
+
+/// `base` and `current` lined up row by row, as a side-by-side diff shows them.
+pub fn side_by_side(base: &str, current: &str) -> Vec<DiffRow> {
+    let diff = TextDiff::configure()
+        .timeout(DIFF_TIMEOUT)
+        .diff_lines(base, current);
+    let mut rows = Vec::new();
+    for op in diff.ops() {
+        let (tag, old, new) = op.as_tag_tuple();
+        let kind = match tag {
+            DiffTag::Equal => RowKind::Same,
+            DiffTag::Delete => RowKind::Removed,
+            DiffTag::Insert => RowKind::Added,
+            DiffTag::Replace => RowKind::Modified,
+        };
+        for index in 0..old.len().max(new.len()) {
+            rows.push(DiffRow {
+                old: (index < old.len()).then_some(old.start + index),
+                new: (index < new.len()).then_some(new.start + index),
+                kind,
+            });
+        }
+    }
+    rows
+}
+
+/// A run of changed rows: the old lines it replaces and the new lines it has (either may be
+/// empty, a pure addition or deletion; an empty range still says where).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChangeBlock {
+    pub old: Range<usize>,
+    pub new: Range<usize>,
+    /// The rows it spans.
+    pub rows: Range<usize>,
+}
+
+/// The changed blocks of side-by-side `rows`, in order.
+pub fn change_blocks(rows: &[DiffRow]) -> Vec<ChangeBlock> {
+    let mut blocks: Vec<ChangeBlock> = Vec::new();
+    // the next line index on each side, so an empty side still knows its place
+    let (mut old_next, mut new_next) = (0, 0);
+    let mut was_changed = false;
+    for (index, row) in rows.iter().enumerate() {
+        let is_changed = row.kind != RowKind::Same;
+        if is_changed && !was_changed {
+            blocks.push(ChangeBlock {
+                old: old_next..old_next,
+                new: new_next..new_next,
+                rows: index..index,
+            });
+        }
+        old_next = row.old.map_or(old_next, |line| line + 1);
+        new_next = row.new.map_or(new_next, |line| line + 1);
+        if let Some(block) = blocks.last_mut().filter(|_| is_changed) {
+            block.old.end = old_next;
+            block.new.end = new_next;
+            block.rows.end = index + 1;
+        }
+        was_changed = is_changed;
+    }
+    blocks
+}
+
+/// `base` with only the changed blocks `is_taken` says yes to (by number) turned into
+/// `current`'s lines: what a partial commit records.
+pub fn apply_blocks(base: &str, current: &str, is_taken: impl Fn(usize) -> bool) -> String {
+    let old: Vec<&str> = base.lines().collect();
+    let new: Vec<&str> = current.lines().collect();
+    let mut lines: Vec<&str> = Vec::new();
+    let mut old_next = 0;
+    for (number, block) in change_blocks(&side_by_side(base, current))
+        .iter()
+        .enumerate()
+    {
+        lines.extend(&old[old_next..block.old.start]);
+        if is_taken(number) {
+            lines.extend(&new[block.new.clone()]);
+        } else {
+            lines.extend(&old[block.old.clone()]);
+        }
+        old_next = block.old.end;
+    }
+    lines.extend(&old[old_next..]);
+    let mut text = lines.join("\n");
+    // the last line keeps its line break if the file it ends with has one
+    let ends_with = if old_next < old.len() { base } else { current };
+    if !text.is_empty() && ends_with.ends_with('\n') {
+        text.push('\n');
+    }
+    text
+}
+
+/// How alike two lines must be (0 to 1) for their changed chars to be picked out; lines
+/// rewritten from scratch are better shown whole.
+const MIN_LIKENESS: f32 = 0.4;
+
+/// The chars that differ between a replaced line and its replacement, as char columns.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ChangedChars {
+    pub old: Vec<Range<usize>>,
+    pub new: Vec<Range<usize>>,
+}
+
+/// The chars that differ between a replaced `old` line and its `new` one, to mark
+/// the changed words; None when the lines hardly match.
+pub fn changed_chars(old: &str, new: &str) -> Option<ChangedChars> {
+    let diff = TextDiff::configure()
+        .timeout(DIFF_TIMEOUT)
+        .diff_chars(old, new);
+    if diff.ratio() < MIN_LIKENESS {
+        return None;
+    }
+    let mut changed = ChangedChars::default();
+    for op in diff.ops() {
+        let (tag, old_range, new_range) = op.as_tag_tuple();
+        if tag == DiffTag::Equal {
+            continue;
+        }
+        if !old_range.is_empty() {
+            changed.old.push(old_range);
+        }
+        if !new_range.is_empty() {
+            changed.new.push(new_range);
+        }
+    }
+    Some(changed)
+}
+
+/// What committing `change` compares: its text in the last commit and the file on disk; an
+/// explanation instead when it isn't text.
+pub fn change_texts(root: &Path, change: &Change) -> Result<(String, String), String> {
+    let base = match change.status {
+        FileStatus::Untracked | FileStatus::Added => Vec::new(),
+        _ => {
+            let path = change.old_path.as_ref().unwrap_or(&change.path);
+            let relative = path.strip_prefix(root).map_err(|error| error.to_string())?;
+            let spec = format!("HEAD:{}", relative.to_string_lossy());
+            run(root, &["show", &spec]).unwrap_or_default()
+        }
+    };
+    let current = match change.status {
+        FileStatus::Deleted => Vec::new(),
+        _ => std::fs::read(&change.path).map_err(|error| error.to_string())?,
+    };
+    match (String::from_utf8(base), String::from_utf8(current)) {
+        (Ok(base), Ok(current)) => Ok((base, current)),
+        _ => Err("Binary file: no text to compare".to_string()),
+    }
+}
+
+/// The hunks that turn `base` into `current`, lines numbered as in `current`.
+pub fn hunks(base: &str, current: &str) -> Vec<Hunk> {
+    let diff = TextDiff::configure()
+        .timeout(DIFF_TIMEOUT)
+        .diff_lines(base, current);
+    diff.ops()
+        .iter()
+        .filter_map(|op| match *op {
+            DiffOp::Equal { .. } => None,
+            DiffOp::Insert {
+                new_index, new_len, ..
+            } => Some(Hunk {
+                lines: new_index..new_index + new_len,
+                kind: HunkKind::Added,
+            }),
+            DiffOp::Delete { new_index, .. } => Some(Hunk {
+                lines: new_index..new_index,
+                kind: HunkKind::Deleted,
+            }),
+            DiffOp::Replace {
+                new_index, new_len, ..
+            } => Some(Hunk {
+                lines: new_index..new_index + new_len,
+                kind: HunkKind::Modified,
+            }),
+        })
+        .collect()
+}
+
+/// The hunks of each open file against the last commit, worked out again when its text
+/// changes. Files are known by the path their buffer has.
+#[derive(Default)]
+pub struct LineChanges {
+    /// The commit the bases come from; a new one makes them all stale.
+    commit: String,
+    /// Each file's text in that commit; None when it has no markers (untracked, ignored,
+    /// outside the repository).
+    bases: HashMap<PathBuf, Option<String>>,
+    /// Each file's hunks, and the buffer revision they were worked out for.
+    hunks: HashMap<PathBuf, (usize, Vec<Hunk>)>,
+}
+
+impl LineChanges {
+    /// The hunks last worked out for `path`.
+    pub fn of(&self, path: &Path) -> &[Hunk] {
+        self.hunks.get(path).map_or(&[], |(_, hunks)| hunks)
+    }
+
+    /// Brings `path`'s hunks up to date with its text at `revision`. `text` is only asked for
+    /// when they are out of date.
+    pub fn update(
+        &mut self,
+        root: &Path,
+        status: &Status,
+        path: &Path,
+        revision: usize,
+        text: impl FnOnce() -> String,
+    ) {
+        if status.commit != self.commit {
+            self.commit = status.commit.clone();
+            self.bases.clear();
+            self.hunks.clear();
+        }
+        if self.hunks.get(path).is_some_and(|(at, _)| *at == revision) {
+            return;
+        }
+        let base = self
+            .bases
+            .entry(path.to_path_buf())
+            .or_insert_with(|| base_text(root, status, path));
+        // the buffer keeps the final line break aside; the commit's text has it
+        let hunks = base
+            .as_deref()
+            .map_or_else(Vec::new, |base| hunks(base, &format!("{}\n", text())));
+        self.hunks.insert(path.to_path_buf(), (revision, hunks));
+    }
+}
+
+/// `path`'s text in the last commit; empty for a file added since.
+fn base_text(root: &Path, status: &Status, path: &Path) -> Option<String> {
+    let full = path.canonicalize().ok()?;
+    let relative = full.strip_prefix(root).ok()?.to_str()?;
+    match status.of(&full) {
+        Some(FileStatus::Untracked | FileStatus::Ignored) => return None,
+        Some(FileStatus::Added) => return Some(String::new()),
+        _ => {}
+    }
+    let text = run(root, &["show", &format!("HEAD:{relative}")]).ok()?;
+    String::from_utf8(text).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hunk(lines: Range<usize>, kind: HunkKind) -> Hunk {
+        Hunk { lines, kind }
+    }
+
+    #[test]
+    fn only_committed_and_added_files_have_markers() {
+        let dir = crate::testing::git_repository("bases", &[("kept.txt", "a\n")]);
+        std::fs::write(dir.join("loose.txt"), "x\n").unwrap();
+        let status = super::super::status(&dir).unwrap();
+        let mut changes = LineChanges::default();
+        for name in ["kept.txt", "loose.txt"] {
+            changes.update(&dir, &status, &dir.join(name), 1, || "b".to_string());
+        }
+        assert_eq!(
+            changes.of(&dir.join("kept.txt")),
+            [hunk(0..1, HunkKind::Modified)]
+        );
+        assert_eq!(changes.of(&dir.join("loose.txt")), []);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn unified_diffs_keep_three_lines_around_changes() {
+        let base: String = (1..=12).map(|n| format!("{n}\n")).collect();
+        // line 2 changed, line 11 deleted
+        let current: String = (1..=12)
+            .filter(|&n| n != 11)
+            .map(|n| {
+                if n == 2 {
+                    "two\n".to_string()
+                } else {
+                    format!("{n}\n")
+                }
+            })
+            .collect();
+        let lines = unified(&base, &current);
+        let shown: Vec<(DiffLineKind, Option<usize>, Option<usize>, &str)> = lines
+            .iter()
+            .map(|line| (line.kind, line.old, line.new, line.text.as_str()))
+            .collect();
+        use DiffLineKind::*;
+        assert_eq!(
+            shown,
+            [
+                (Context, Some(1), Some(1), "1"),
+                (Removed, Some(2), None, "2"),
+                (Added, None, Some(2), "two"),
+                (Context, Some(3), Some(3), "3"),
+                (Context, Some(4), Some(4), "4"),
+                (Context, Some(5), Some(5), "5"),
+                (Gap, None, None, ""),
+                (Context, Some(8), Some(8), "8"),
+                (Context, Some(9), Some(9), "9"),
+                (Context, Some(10), Some(10), "10"),
+                (Removed, Some(11), None, "11"),
+                (Context, Some(12), Some(11), "12"),
+            ]
+        );
+    }
+
+    #[test]
+    fn side_by_side_rows_pair_replaced_lines_and_leave_gaps() {
+        let rows = side_by_side("a\nb\nc\nd\n", "a\nB\nB2\nc\n");
+        let shown: Vec<_> = rows
+            .iter()
+            .map(|row| (row.old, row.new, row.kind))
+            .collect();
+        use RowKind::*;
+        assert_eq!(
+            shown,
+            [
+                (Some(0), Some(0), Same),
+                (Some(1), Some(1), Modified),
+                (None, Some(2), Modified),
+                (Some(2), Some(3), Same),
+                (Some(3), None, Removed),
+            ]
+        );
+    }
+
+    #[test]
+    fn only_taken_blocks_are_applied() {
+        let base = "a\nb\nc\nd\ne\n";
+        let current = "A\nb\nc\nd\nE\nf\n";
+        assert_eq!(apply_blocks(base, current, |_| true), current);
+        assert_eq!(apply_blocks(base, current, |_| false), base);
+        assert_eq!(
+            apply_blocks(base, current, |block| block == 0),
+            "A\nb\nc\nd\ne\n"
+        );
+        assert_eq!(
+            apply_blocks(base, current, |block| block == 1),
+            "a\nb\nc\nd\nE\nf\n"
+        );
+        let numbered: Vec<Option<usize>> = unified(base, current)
+            .iter()
+            .map(|line| line.block)
+            .collect();
+        assert_eq!(
+            numbered,
+            [
+                Some(0),
+                Some(0),
+                None,
+                None,
+                None,
+                Some(1),
+                Some(1),
+                Some(1)
+            ],
+            "-a +A b c d -e +E +f"
+        );
+    }
+
+    #[test]
+    fn change_blocks_say_which_lines_they_replace() {
+        let rows = side_by_side("a\nb\nc\nd\n", "a\nB\nB2\nc\n");
+        assert_eq!(
+            change_blocks(&rows),
+            [
+                ChangeBlock {
+                    old: 1..2,
+                    new: 1..3,
+                    rows: 1..3
+                },
+                ChangeBlock {
+                    old: 3..4,
+                    new: 4..4,
+                    rows: 4..5
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn changed_chars_pick_out_the_edit_inside_similar_lines() {
+        let changed = changed_chars("let total = 1;", "let sum = 1;").unwrap();
+        assert_eq!((changed.old.len(), changed.old[0].clone()), (1, 4..9));
+        assert_eq!((changed.new.len(), changed.new[0].clone()), (1, 4..7));
+        assert_eq!(changed_chars("abc", "xyz"), None, "nothing in common");
+    }
+
+    #[test]
+    fn a_change_is_diffed_against_the_last_commit() {
+        let dir = crate::testing::git_repository("change-diff", &[("a.txt", "a\n")]);
+        std::fs::write(dir.join("a.txt"), "b\n").unwrap();
+        std::fs::write(dir.join("new.txt"), "n\n").unwrap();
+        std::fs::write(dir.join("blob.bin"), [0xff, 0xfe, 0x00]).unwrap();
+        let status = super::super::status(&dir).unwrap();
+        let diff_of = |name: &str| {
+            let change = status
+                .changes()
+                .iter()
+                .find(|change| change.path == dir.join(name))
+                .unwrap();
+            change_texts(&dir, change).map(|(base, current)| unified(&base, &current))
+        };
+        let kinds = |name: &str| -> Vec<(DiffLineKind, String)> {
+            diff_of(name)
+                .unwrap()
+                .into_iter()
+                .map(|line| (line.kind, line.text))
+                .collect()
+        };
+        assert_eq!(
+            kinds("a.txt"),
+            [
+                (DiffLineKind::Removed, "a".to_string()),
+                (DiffLineKind::Added, "b".to_string())
+            ]
+        );
+        assert_eq!(kinds("new.txt"), [(DiffLineKind::Added, "n".to_string())]);
+        assert!(diff_of("blob.bin").is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn added_modified_and_deleted_lines() {
+        let base = "a\nb\nc\nd\ne\n";
+        assert_eq!(hunks(base, base), []);
+        assert_eq!(
+            hunks(base, "a\nnew\nb\nc\nd\ne\n"),
+            [hunk(1..2, HunkKind::Added)]
+        );
+        assert_eq!(
+            hunks(base, "a\nb\nc\nd\ne\nf\n"),
+            [hunk(5..6, HunkKind::Added)]
+        );
+        assert_eq!(
+            hunks(base, "a\nB\nc\nd\ne\n"),
+            [hunk(1..2, HunkKind::Modified)]
+        );
+        assert_eq!(hunks(base, "a\nd\ne\n"), [hunk(1..1, HunkKind::Deleted)]);
+        assert_eq!(
+            hunks(base, "x\nb\nc\nd\n"),
+            [
+                hunk(0..1, HunkKind::Modified),
+                hunk(4..4, HunkKind::Deleted)
+            ]
+        );
+    }
+}

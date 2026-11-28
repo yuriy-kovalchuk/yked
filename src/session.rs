@@ -1,0 +1,3020 @@
+//! Keys in, edits out: the dispatcher, the editor and the Project tool window together, plus
+//! `.` (repeat last change), which needs the keys of the last change and so can't live in
+//! either alone. Keys go to whichever side has focus.
+
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use ratatui::crossterm::event::KeyCode;
+
+use crate::action::{
+    Action, CommitAction, DiffAction, GitAction, MergeAction, PopupAction, ProjectAction,
+};
+use crate::branches::{Branches, Request};
+use crate::commit::CommitPanel;
+use crate::conflicts::Conflicts;
+use crate::diff_view::DiffView;
+use crate::editor::{Direction, Editor, WindowId};
+use crate::find_in_files::{self, FindInFiles};
+use crate::git::blame::Blame;
+use crate::git::branch::{self, BranchError};
+use crate::git::merge;
+use crate::git::remote::{Operation, Outcome, Task};
+use crate::git::{self, GitWatch, LineChanges, Status as GitStatus, log};
+use crate::git_panel::{GitPanel, Pane};
+use crate::help::Help;
+use crate::input::{Dispatcher, Key, Lookup};
+use crate::merge_view::MergeView;
+use crate::popup::{Everywhere, Popup};
+use crate::project::ProjectTree;
+use crate::text::Position;
+use crate::vim::ex::{self, ExCommand};
+use crate::vim::{Mode, default_keymap};
+use crate::which_key::{self, Guide};
+
+/// The keys of a change, without its counts, and the count they came to (`2d3w` → `dw`, 6).
+#[derive(Debug, Default, Clone, PartialEq)]
+struct Change {
+    keys: Vec<Key>,
+    count: Option<usize>,
+}
+
+fn plural(count: usize) -> &'static str {
+    if count == 1 { "" } else { "s" }
+}
+
+/// Two presses on the same spot within this make a double click.
+const DOUBLE_CLICK: Duration = Duration::from_millis(400);
+/// Lines (or tree rows) one turn of the mouse wheel moves.
+const SCROLL_LINES: isize = 3;
+/// Lines `<C-d>` / `<C-u>` move the Commit dialog's diff, about half of it.
+const PREVIEW_SCROLL: usize = 10;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MouseKind {
+    Press,
+    Drag,
+    Release,
+    ScrollUp,
+    ScrollDown,
+}
+
+/// What the mouse is over, as the screen layout tells it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MouseTarget {
+    /// A place in a window's text.
+    Text(WindowId, crate::text::Position),
+    /// A window's tab.
+    Tab(WindowId, usize),
+    TreeRow(usize),
+    /// A result in the Search Everywhere popup.
+    PopupRow(usize),
+    /// The branch in the status bar.
+    Branch,
+    /// The Project tool window's edge, or the column a drag of it has reached.
+    TreeEdge(u16),
+    /// A key in the leader's guide.
+    WhichKey(usize),
+    Nothing,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Focus {
+    Editor,
+    Project,
+    /// Search Everywhere or Find in Files.
+    Popup,
+    Commit,
+    Diff,
+    Merge,
+    Git,
+}
+
+pub struct Session {
+    editor: Editor,
+    /// Kept while hidden, so it opens again as it was left.
+    project: Option<ProjectTree>,
+    is_project_shown: bool,
+    /// The popup over everything, while one is open.
+    popup: Option<Popup>,
+    /// Where focus goes back to when the popup closes.
+    focus_before_popup: Focus,
+    focus: Focus,
+    dispatcher: Dispatcher,
+    /// Where a drag in the text began, while the button is held.
+    drag_anchor: Option<crate::text::Position>,
+    /// Whether the Project tool window's edge is being dragged.
+    is_resizing_tree: bool,
+    /// The last press, to tell a double click.
+    last_press: Option<(Instant, MouseTarget)>,
+    /// Keys since the editor was last idle in Normal mode, each marked if it was a count digit.
+    recording: Vec<(Key, bool)>,
+    /// The buffer's revision when the recording began, to tell whether it changed text.
+    recording_revision: usize,
+    /// False once the recording holds something `.` must not repeat (undo, `.` itself).
+    is_repeatable: bool,
+    last_change: Change,
+    /// The repository's status, while the project is in one.
+    git: Option<GitWatch>,
+    /// Lines of the files on screen changed since the last commit.
+    line_changes: LineChanges,
+    /// Kept while closed, so ticks and the message stay.
+    commit: CommitPanel,
+    /// Whether the Commit dialog is open over the editor.
+    is_commit_shown: bool,
+    /// The side-by-side diff viewer, over everything while open.
+    diff_view: Option<DiffView>,
+    /// Where focus goes back to when the diff viewer closes.
+    focus_before_diff: Focus,
+    /// Update Project, Push or Fetch, while one runs in the background.
+    remote: Option<Task>,
+    /// The merge window, over the Conflicts dialog while open.
+    merge_view: Option<MergeView>,
+    /// The Git panel, over the editor while it or what it opened has focus.
+    git_panel: Option<GitPanel>,
+    /// The files annotated with git blame, by path.
+    annotations: HashMap<PathBuf, Blame>,
+    /// The commit the annotations were read at; a new one reads them again.
+    annotated_at: String,
+    /// When the first key of the sequence being typed was pressed, for the leader's guide.
+    sequence_started: Instant,
+}
+
+impl Session {
+    pub fn new(editor: Editor) -> Self {
+        Self {
+            editor,
+            project: None,
+            is_project_shown: false,
+            popup: None,
+            focus_before_popup: Focus::Editor,
+            focus: Focus::Editor,
+            dispatcher: Dispatcher::new(default_keymap()),
+            sequence_started: Instant::now(),
+            drag_anchor: None,
+            is_resizing_tree: false,
+            last_press: None,
+            recording: Vec::new(),
+            recording_revision: 0,
+            is_repeatable: true,
+            last_change: Change::default(),
+            git: None,
+            line_changes: LineChanges::default(),
+            commit: CommitPanel::default(),
+            is_commit_shown: false,
+            diff_view: None,
+            focus_before_diff: Focus::Editor,
+            remote: None,
+            merge_view: None,
+            git_panel: None,
+            annotations: HashMap::new(),
+            annotated_at: String::new(),
+        }
+    }
+
+    /// The same session with the Project tool window shown and focused, as `yked dir` starts.
+    /// Follows the git status of the repository the project is in, if it is in one.
+    pub fn with_git(mut self) -> Self {
+        if let Some((watch, error)) = GitWatch::open(&self.project_root()) {
+            self.git = Some(watch);
+            if let Some(error) = error {
+                self.editor.show_message(error);
+            }
+        }
+        self
+    }
+
+    pub fn git_status(&self) -> Option<&GitStatus> {
+        self.git.as_ref().and_then(GitWatch::status)
+    }
+
+    /// Lines changed since the last commit, while the project is in a repository.
+    pub fn line_changes(&self) -> Option<&LineChanges> {
+        self.git_status().map(|_| &self.line_changes)
+    }
+
+    /// Works out again the changed lines of every file shown whose text has changed.
+    pub fn update_line_changes(&mut self) {
+        let Some(git) = &self.git else {
+            return;
+        };
+        let Some(status) = git.status() else {
+            return;
+        };
+        if status.commit != self.annotated_at {
+            self.annotated_at = status.commit.clone();
+            let root = git.root();
+            self.annotations
+                .retain(|path, blame| match Blame::read(root, &canonical(path)) {
+                    Ok(fresh) => {
+                        *blame = fresh;
+                        true
+                    }
+                    Err(_) => false,
+                });
+        }
+        for window in self.editor.layout().windows() {
+            let buffer = self.editor.window(window).document.buffer();
+            if let Some(path) = buffer.path() {
+                self.line_changes
+                    .update(git.root(), status, path, buffer.revision(), || {
+                        buffer.text()
+                    });
+                if let Some(blame) = self.annotations.get_mut(path) {
+                    blame.follow(buffer.revision(), || format!("{}\n", buffer.text()));
+                }
+            }
+        }
+    }
+
+    /// The files annotated with git blame, by path.
+    pub fn annotations(&self) -> &HashMap<PathBuf, Blame> {
+        &self.annotations
+    }
+
+    /// `<Space>ghB`: annotates the file with git blame, or stops; `<Space>ghb`: the cursor
+    /// line's commit in the message line.
+    fn blame(&mut self, is_whole_file: bool) {
+        let Some(path) = self.editor.buffer().path().map(Path::to_path_buf) else {
+            return;
+        };
+        if is_whole_file && self.annotations.remove(&path).is_some() {
+            return;
+        }
+        let Some(root) = self.git_root().map(Path::to_path_buf) else {
+            self.editor
+                .show_message("Blame: not in a git repository".to_string());
+            return;
+        };
+        let mut blame = match Blame::read(&root, &canonical(&path)) {
+            Ok(blame) => blame,
+            Err(error) => {
+                self.editor.show_message(format!("Blame: {error}"));
+                return;
+            }
+        };
+        let buffer = self.editor.buffer();
+        blame.follow(buffer.revision(), || format!("{}\n", buffer.text()));
+        if is_whole_file {
+            self.annotations.insert(path, blame);
+            return;
+        }
+        let message = match blame.line(self.editor.cursor().pos.line) {
+            Some(commit) => format!(
+                "{} {}, {}: {}",
+                commit.short_hash(),
+                commit.author,
+                commit.date,
+                commit.summary
+            ),
+            None => "Not committed yet".to_string(),
+        };
+        self.editor.show_message(message);
+    }
+
+    /// `]h` / `[h`: the cursor goes to the start of the next or previous changed block,
+    /// wrapping around the file.
+    fn next_hunk(&mut self, forward: bool) {
+        self.update_line_changes();
+        let line = self.editor.cursor().pos.line;
+        let Some(path) = self.editor.buffer().path() else {
+            return;
+        };
+        let starts: Vec<usize> = self
+            .line_changes
+            .of(path)
+            .iter()
+            .map(|hunk| hunk.lines.start)
+            .collect();
+        let target = if forward {
+            starts
+                .iter()
+                .find(|&&start| start > line)
+                .or(starts.first())
+        } else {
+            starts
+                .iter()
+                .rev()
+                .find(|&&start| start < line)
+                .or(starts.last())
+        };
+        match target {
+            Some(&start) => self.editor.go_to(Position::new(start, 0)),
+            None => self
+                .editor
+                .show_message("No changes since the last commit".to_string()),
+        }
+    }
+
+    pub fn with_project(mut self, tree: ProjectTree) -> Self {
+        self.project = Some(tree);
+        self.is_project_shown = true;
+        self.focus = Focus::Project;
+        self
+    }
+
+    pub fn editor(&self) -> &Editor {
+        &self.editor
+    }
+
+    /// The Project tool window, while it is shown.
+    pub fn project(&self) -> Option<&ProjectTree> {
+        self.project.as_ref().filter(|_| self.is_project_shown)
+    }
+
+    /// The top folder of the repository, while the project is in one.
+    pub fn git_root(&self) -> Option<&Path> {
+        self.git.as_ref().map(GitWatch::root)
+    }
+
+    /// The Git panel, while open.
+    pub fn git_panel(&self) -> Option<&GitPanel> {
+        self.git_panel.as_ref()
+    }
+
+    /// The merge window, while open.
+    pub fn merge_view(&self) -> Option<&MergeView> {
+        self.merge_view.as_ref()
+    }
+
+    /// The diff viewer, while open.
+    pub fn diff_view(&self) -> Option<&DiffView> {
+        self.diff_view.as_ref()
+    }
+
+    /// The Commit dialog, while open.
+    pub fn commit_panel(&self) -> Option<&CommitPanel> {
+        self.is_commit_shown.then_some(&self.commit)
+    }
+
+    pub fn focus(&self) -> Focus {
+        self.focus
+    }
+
+    /// The popup over everything, while one is open.
+    pub fn popup(&self) -> Option<&Popup> {
+        self.popup.as_ref()
+    }
+
+    /// Whether work is running in the background (Find in Files searching), so the screen
+    /// should be redrawn as results come in.
+    /// What runs in the background and its latest progress, for the message line.
+    pub fn progress(&self) -> Option<(&'static str, &str)> {
+        let task = self.remote.as_ref()?;
+        Some((task.operation.label(), &task.progress))
+    }
+
+    pub fn is_busy(&self) -> bool {
+        // copied text is lit up for a moment, and the screen must be drawn when it goes out
+        if self.remote.is_some() || self.editor.flash().is_some() {
+            return true;
+        }
+        let find = self.popup.as_ref().and_then(Popup::text_search);
+        find.is_some_and(FindInFiles::is_searching)
+    }
+
+    /// Waits for background work to finish (tests only; the app polls instead).
+    #[cfg(test)]
+    pub fn wait_for_background(&mut self) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while self.remote.is_some() && Instant::now() < deadline {
+            self.tick();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        if let Some(git) = self.git.as_mut().filter(|git| git.status().is_none()) {
+            git.wait();
+        }
+        if let Some(find) = self.popup.as_mut().and_then(Popup::text_search_mut) {
+            find.wait();
+        }
+    }
+
+    /// Takes in what background work has produced since the last call.
+    /// Takes in what background work has found; true when there is something new to draw.
+    pub fn tick(&mut self) -> bool {
+        if self.editor.expire_flash(Instant::now()) {
+            return true;
+        }
+        if let Some(task) = &mut self.remote {
+            if let Some(outcome) = task.poll() {
+                self.remote = None;
+                self.editor.reload_changed_files();
+                let is_conflict = matches!(outcome, Outcome::Conflicts(_));
+                let (Outcome::Done(message)
+                | Outcome::Conflicts(message)
+                | Outcome::Failed(message)) = outcome;
+                self.editor.show_message(message);
+                self.reload_git_panel();
+                if is_conflict {
+                    self.open_conflicts();
+                }
+            }
+            return true;
+        }
+        if let Some(find) = self.popup.as_mut().and_then(Popup::text_search_mut) {
+            find.poll();
+            return true;
+        }
+        // files added or removed outside yked show up in the Project tree
+        let is_tree_changed = self.project.as_mut().is_some_and(ProjectTree::take_changes);
+        let Some(git) = self.git.as_mut() else {
+            return is_tree_changed;
+        };
+        let Some(is_changed) = git.poll() else {
+            return is_tree_changed;
+        };
+        // files changed on disk (a checkout, a pull in another terminal): reload clean ones
+        let reloaded = self.editor.reload_changed_files() > 0;
+        if let Some(status) = git.status() {
+            self.commit.update(status);
+        }
+        if self.is_commit_shown {
+            // files changed on disk, so the diff may have, even with the same status
+            self.commit.refresh_preview(git.root(), true);
+        }
+        // a commit, checkout or merge, here or in another terminal: the log is read again
+        if self
+            .git_panel
+            .as_ref()
+            .is_some_and(|panel| panel.read_at != self.head())
+        {
+            self.reload_git_panel();
+        }
+        is_changed || reloaded || self.is_commit_shown || is_tree_changed
+    }
+
+    /// Whether background work may bring news without a key being pressed.
+    pub fn is_watching(&self) -> bool {
+        self.git.is_some() || self.project.is_some()
+    }
+
+    /// The keymap layer keys go to: the editor's mode, or the tree's while it has focus.
+    pub fn input_mode(&self) -> Mode {
+        match self.focus {
+            Focus::Project => Mode::ProjectTree,
+            Focus::Popup => Mode::Popup,
+            Focus::Commit if self.commit.is_editing_message() => Mode::CommitMessage,
+            Focus::Commit => Mode::CommitFiles,
+            Focus::Diff => Mode::DiffView,
+            Focus::Merge => Mode::MergeView,
+            Focus::Git
+                if self
+                    .git_panel
+                    .as_ref()
+                    .is_some_and(|panel| panel.is_filtering) =>
+            {
+                Mode::GitFilter
+            }
+            Focus::Git => Mode::GitPanel,
+            Focus::Editor if self.editor.mode() == Mode::Normal && self.editor.is_previewing() => {
+                Mode::MarkdownPreview
+            }
+            Focus::Editor => self.editor.mode(),
+        }
+    }
+
+    /// The mode the cursor's shape shows: the Commit message box's own vim mode while it is
+    /// edited (a bar while typing, a block in Normal mode), otherwise where keys go.
+    pub fn cursor_mode(&self) -> Mode {
+        if self.focus == Focus::Commit && self.commit.is_editing_message() {
+            self.commit.message_box().editor().mode()
+        } else {
+            self.input_mode()
+        }
+    }
+
+    pub fn editor_mut(&mut self) -> &mut Editor {
+        &mut self.editor
+    }
+
+    #[cfg(test)]
+    pub fn into_editor(self) -> Editor {
+        self.editor
+    }
+
+    /// The `/` or `?` prompt and its pattern, while one is typed.
+    pub fn search_prompt(&self) -> Option<(char, &str)> {
+        self.dispatcher.search_prompt()
+    }
+
+    /// Keys of the command being typed, for the status bar.
+    pub fn pending(&self) -> &[Key] {
+        self.dispatcher.pending()
+    }
+
+    /// The leader's guide, once the keys typed after `<Space>` have waited
+    /// `which_key::DELAY` at `now`.
+    pub fn which_key(&self, now: Instant) -> Option<Guide> {
+        if now < self.sequence_started + which_key::DELAY {
+            return None;
+        }
+        self.next_guide()
+    }
+
+    /// How long until the leader's guide shows, while keys typed after `<Space>` wait for it.
+    pub fn which_key_wait(&self, now: Instant) -> Option<Duration> {
+        let due = self.sequence_started + which_key::DELAY;
+        (now < due && self.next_guide().is_some()).then(|| due - now)
+    }
+
+    /// Whether a key typed in the Commit dialog's message is one of the dialog's own (`<Tab>`,
+    /// Ctrl+C commit, ...) rather than one for the message box.
+    fn is_dialog_key(&self, key: Key) -> bool {
+        let keymap = self.dispatcher.keymap();
+        !self.commit.message_box().is_waiting()
+            && matches!(
+                keymap.lookup(Mode::CommitMessage, &[key]),
+                Lookup::Matched(_)
+            )
+    }
+
+    fn next_guide(&self) -> Option<Guide> {
+        let keymap = self.dispatcher.keymap();
+        which_key::guide(keymap, self.input_mode(), self.dispatcher.pending())
+    }
+
+    pub fn handle_key(&mut self, key: Key) {
+        if self.dispatcher.pending().is_empty() {
+            self.sequence_started = Instant::now();
+        }
+        if self.focus == Focus::Commit
+            && self.commit.is_editing_message()
+            && !self.is_dialog_key(key)
+        {
+            if !self.commit.message_box_mut().key(key, &mut self.editor) {
+                self.commit_action(CommitAction::LeaveMessage);
+            }
+            return;
+        }
+        if self.is_idle() {
+            self.recording.clear();
+            self.recording_revision = self.editor.buffer().revision();
+            self.is_repeatable = true;
+        }
+        let mode = self.input_mode();
+        let is_count = self.dispatcher.is_count_key(mode, key);
+        self.recording.push((key, is_count));
+        for action in self.dispatcher.feed(mode, key) {
+            match action {
+                Action::Project(action) => self.project_action(action),
+                Action::OpenSearch => {
+                    let mut everywhere = Everywhere::new(&self.project_root());
+                    everywhere.text.set_open_texts(self.editor.unsaved_texts());
+                    self.open_popup(Popup::Everywhere(Box::new(everywhere)));
+                }
+                Action::OpenHelp => self.open_popup(Popup::Help(Help::open())),
+                Action::ExecuteCommandLine
+                    if ex::parse(self.editor.command_line()) == Ok(ExCommand::Help) =>
+                {
+                    self.editor.apply(&Action::SetMode(Mode::Normal));
+                    self.open_popup(Popup::Help(Help::open()));
+                }
+                Action::OpenFindInFiles => self.open_find_in_files(false),
+                Action::OpenReplaceInFiles => self.open_find_in_files(true),
+                Action::Popup(action) => self.popup_action(action),
+                Action::InsertChar(c)
+                    if matches!(self.popup, Some(Popup::Conflicts(_)))
+                        && self.focus == Focus::Popup =>
+                {
+                    self.conflicts_key(c)
+                }
+                Action::InsertChar(c) if self.focus == Focus::Popup => {
+                    if let Some(popup) = &mut self.popup {
+                        popup.type_char(c);
+                    }
+                }
+                Action::InsertChar(c) if self.focus == Focus::Git => {
+                    if let Some(panel) = &mut self.git_panel {
+                        panel.type_char(c);
+                    }
+                }
+                Action::OpenGit { is_file_history } => self.open_git(is_file_history),
+                Action::Git(action) => self.git_action(action),
+                Action::Blame { is_whole_file } => self.blame(is_whole_file),
+                Action::ToggleCommit => self.toggle_commit(),
+                Action::Commit(action) => self.commit_action(action),
+                Action::OpenDiff => self.open_file_diff(),
+                Action::OpenBranches => self.open_branches(),
+                Action::Remote(operation) => self.start_remote(operation),
+                Action::OpenConflicts => self.open_conflicts(),
+                Action::Merge(action) => self.merge_action(action),
+                Action::RollBack { whole_file } => self.roll_back(whole_file),
+                Action::Diff(action) => self.diff_action(action),
+                Action::ToggleProject => self.toggle_project(),
+                Action::NextHunk { forward } => self.next_hunk(forward),
+                Action::FocusWindow(direction) => {
+                    let is_moved = self.editor.focus_window(direction);
+                    if !is_moved && direction == Direction::Left && self.is_project_shown {
+                        self.focus = Focus::Project;
+                    }
+                }
+                Action::FocusEditor => self.focus = Focus::Editor,
+                Action::RepeatChange { count } => {
+                    self.is_repeatable = false;
+                    self.repeat_change(count);
+                }
+                Action::Undo | Action::Redo => {
+                    self.is_repeatable = false;
+                    self.editor.apply(&action);
+                }
+                action => self.editor.apply(&action),
+            }
+        }
+        self.drop_git_panel_behind_editor();
+        let changed_text = self.editor.buffer().revision() != self.recording_revision;
+        if self.is_idle() && changed_text && self.is_repeatable {
+            self.last_change = split_counts(&self.recording);
+        }
+    }
+
+    /// Whether a drag in the text is going on; it keeps selecting even outside the text.
+    pub fn is_selecting_text(&self) -> bool {
+        self.drag_anchor.is_some()
+    }
+
+    /// Whether a drag of the Project tool window's edge is going on; it follows the mouse
+    /// anywhere.
+    pub fn is_resizing_tree(&self) -> bool {
+        self.is_resizing_tree
+    }
+
+    /// A mouse event over `target`; `text_height` is how many lines of text are shown.
+    pub fn handle_mouse(
+        &mut self,
+        kind: MouseKind,
+        target: MouseTarget,
+        now: Instant,
+        text_height: usize,
+    ) {
+        if self.editor.mode() == Mode::Command {
+            return;
+        }
+        // the leader's guide: a click on a key types it; a click anywhere else drops the keys
+        if let Some(guide) = self.which_key(now).filter(|_| kind == MouseKind::Press) {
+            match target {
+                MouseTarget::WhichKey(index) => {
+                    if let Some(item) = guide.items.get(index) {
+                        self.handle_key(item.key);
+                    }
+                    return;
+                }
+                _ => self.dispatcher.cancel(),
+            }
+        }
+        if self.popup.is_some() {
+            self.popup_mouse(kind, target, now);
+            return;
+        }
+        if let Some(view) = &mut self.merge_view {
+            match kind {
+                MouseKind::ScrollUp => view.scroll_by(-SCROLL_LINES),
+                MouseKind::ScrollDown => view.scroll_by(SCROLL_LINES),
+                _ => {}
+            }
+            return;
+        }
+        if let Some(view) = &mut self.diff_view {
+            match kind {
+                MouseKind::ScrollUp => view.scroll_by(-SCROLL_LINES),
+                MouseKind::ScrollDown => view.scroll_by(SCROLL_LINES),
+                _ => {}
+            }
+            return;
+        }
+        if self.is_commit_shown {
+            // a click outside the dialog closes it, as the other popups do
+            if kind == MouseKind::Press && target == MouseTarget::Nothing {
+                self.close_commit();
+            }
+            return;
+        }
+        if let Some(panel) = &mut self.git_panel {
+            match kind {
+                MouseKind::ScrollUp => panel.move_by(-SCROLL_LINES),
+                MouseKind::ScrollDown => panel.move_by(SCROLL_LINES),
+                _ => {}
+            }
+            return;
+        }
+        let is_double_click = kind == MouseKind::Press
+            && self
+                .last_press
+                .is_some_and(|(at, last)| last == target && now - at < DOUBLE_CLICK);
+        match (kind, target) {
+            (MouseKind::Press, MouseTarget::Text(window, pos)) => {
+                self.dispatcher.cancel();
+                self.focus = Focus::Editor;
+                self.editor.focus_window_id(window);
+                if is_double_click {
+                    self.editor.select_word_at(pos);
+                } else {
+                    self.editor.click(pos);
+                    self.drag_anchor = Some(pos);
+                }
+            }
+            (MouseKind::Drag, MouseTarget::Text(_, pos)) => {
+                if let Some(anchor) = self.drag_anchor {
+                    self.editor.select_to(anchor, pos);
+                }
+            }
+            (MouseKind::ScrollUp, MouseTarget::Text(window, _)) => {
+                self.editor.focus_window_id(window);
+                self.editor.scroll_by(-SCROLL_LINES, text_height)
+            }
+            (MouseKind::ScrollDown, MouseTarget::Text(window, _)) => {
+                self.editor.focus_window_id(window);
+                self.editor.scroll_by(SCROLL_LINES, text_height)
+            }
+            (MouseKind::Press, MouseTarget::Tab(window, index)) => {
+                self.dispatcher.cancel();
+                self.editor.activate(window, index);
+                self.focus = Focus::Editor;
+            }
+            (MouseKind::Press, MouseTarget::TreeEdge(_)) => {
+                self.dispatcher.cancel();
+                self.is_resizing_tree = true;
+            }
+            (MouseKind::Drag, MouseTarget::TreeEdge(column)) if self.is_resizing_tree => {
+                if let Some(tree) = &mut self.project {
+                    // the edge is the tool window's last column
+                    tree.set_width(column + 1);
+                }
+            }
+            (MouseKind::Press, MouseTarget::Branch) => {
+                self.dispatcher.cancel();
+                self.open_branches();
+            }
+            (MouseKind::Press, MouseTarget::TreeRow(row)) => {
+                self.dispatcher.cancel();
+                if let Some(tree) = self.project.as_mut().filter(|_| self.is_project_shown) {
+                    tree.select(row);
+                    self.focus = Focus::Project;
+                }
+                if is_double_click {
+                    self.project_action(ProjectAction::Toggle);
+                }
+            }
+            (MouseKind::ScrollUp, MouseTarget::TreeRow(_)) => {
+                self.move_tree_selection(-SCROLL_LINES)
+            }
+            (MouseKind::ScrollDown, MouseTarget::TreeRow(_)) => {
+                self.move_tree_selection(SCROLL_LINES)
+            }
+            _ => {}
+        }
+        if kind == MouseKind::Release {
+            self.drag_anchor = None;
+            self.is_resizing_tree = false;
+        }
+        if kind == MouseKind::Press {
+            // a double click ends the run, so a third press starts over
+            self.last_press = (!is_double_click).then_some((now, target));
+        }
+    }
+
+    /// Inside the popup: a click selects, a double click opens, the wheel scrolls. A click
+    /// anywhere else closes it.
+    fn popup_mouse(&mut self, kind: MouseKind, target: MouseTarget, now: Instant) {
+        let is_double_click = kind == MouseKind::Press
+            && self
+                .last_press
+                .is_some_and(|(at, last)| last == target && now - at < DOUBLE_CLICK);
+        let Some(popup) = &mut self.popup else {
+            return;
+        };
+        match (kind, target) {
+            (MouseKind::Press, MouseTarget::PopupRow(row)) => {
+                popup.select(row);
+                if is_double_click {
+                    self.popup_action(PopupAction::Open);
+                }
+            }
+            (MouseKind::Press, _) => self.popup_action(PopupAction::Close),
+            (MouseKind::ScrollUp, MouseTarget::PopupRow(_)) => popup.move_by(-SCROLL_LINES),
+            (MouseKind::ScrollDown, MouseTarget::PopupRow(_)) => popup.move_by(SCROLL_LINES),
+            _ => {}
+        }
+        if kind == MouseKind::Press {
+            self.last_press = (!is_double_click).then_some((now, target));
+        }
+    }
+
+    /// The folder searches look in: the Project tool window's, or else where yked started.
+    fn project_root(&self) -> PathBuf {
+        let here = || {
+            Path::new(".")
+                .canonicalize()
+                .unwrap_or_else(|_| PathBuf::from("."))
+        };
+        self.project
+            .as_ref()
+            .map_or_else(here, |tree| tree.root().to_path_buf())
+    }
+
+    fn open_popup(&mut self, popup: Popup) {
+        self.popup = Some(popup);
+        if self.focus != Focus::Popup {
+            self.focus_before_popup = self.focus;
+        }
+        self.focus = Focus::Popup;
+    }
+
+    fn popup_action(&mut self, action: PopupAction) {
+        if let Some(Popup::Conflicts(conflicts)) = &self.popup {
+            match action {
+                PopupAction::Open => {
+                    if let Some(file) = conflicts.selected_file().map(Path::to_path_buf) {
+                        self.open_merge(&file);
+                    }
+                    return;
+                }
+                PopupAction::Close => {
+                    self.close_popup();
+                    return;
+                }
+                _ => {}
+            }
+        }
+        if let Some(Popup::Branches(branches)) = &mut self.popup {
+            match action {
+                PopupAction::Open => {
+                    if let Some(request) = branches.open() {
+                        self.run_branch_request(request);
+                    }
+                    return;
+                }
+                PopupAction::Close => {
+                    if branches.back() {
+                        self.close_popup();
+                    }
+                    return;
+                }
+                _ => {}
+            }
+        }
+        let Some(popup) = &mut self.popup else {
+            return;
+        };
+        match action {
+            PopupAction::Down => popup.move_by(1),
+            PopupAction::Up => popup.move_by(-1),
+            PopupAction::Backspace => popup.backspace(),
+            PopupAction::DeleteWord => popup.delete_word(),
+            PopupAction::Clear => popup.clear(),
+            PopupAction::ToggleMatchCase => popup.toggle(|options| options.match_case ^= true),
+            PopupAction::ToggleWholeWords => popup.toggle(|options| options.whole_words ^= true),
+            PopupAction::ToggleRegex => popup.toggle(|options| options.regex ^= true),
+            PopupAction::ToggleDirectory => popup.toggle_directory(),
+            PopupAction::NextTab => popup.next_tab_or_field(),
+            PopupAction::ReplaceSelected => self.replace(false),
+            PopupAction::ReplaceAll => self.replace(true),
+            PopupAction::Close => self.close_popup(),
+            PopupAction::Open => {
+                let Some((path, at)) = popup.selection() else {
+                    return;
+                };
+                self.close_popup();
+                self.editor.open_file(&path);
+                if let Some(at) = at {
+                    self.editor.go_to(at);
+                }
+                self.focus = Focus::Editor;
+            }
+        }
+    }
+
+    /// Replace in Files: the selected match, or every match. Files open in a tab change there
+    /// (one undo step, unsaved); others are rewritten on disk. Then the search runs again.
+    fn replace(&mut self, all: bool) {
+        let Some(Popup::Text(find)) = &mut self.popup else {
+            return;
+        };
+        if find.replacement().is_none() {
+            return;
+        }
+        let targets: Vec<_> = if all {
+            find.matches().to_vec()
+        } else {
+            find.selected_match().cloned().into_iter().collect()
+        };
+        // which lines of which files, and on each, every match or just one
+        let mut by_file: BTreeMap<PathBuf, BTreeMap<usize, Option<usize>>> = BTreeMap::new();
+        for found in &targets {
+            let only_at = (!all).then_some(found.start);
+            by_file
+                .entry(found.path.clone())
+                .or_default()
+                .insert(found.line, only_at);
+        }
+        let (mut files, mut failures) = (0, Vec::new());
+        for (path, lines) in by_file {
+            let current: Vec<String> = match self.editor.open_document(&path) {
+                Some(doc) => lines
+                    .keys()
+                    .map(|&line| doc.buffer().line(line).to_string())
+                    .collect(),
+                None => match std::fs::read_to_string(&path) {
+                    Ok(text) => {
+                        let all_lines: Vec<&str> = text.lines().collect();
+                        lines
+                            .keys()
+                            .map(|&line| all_lines.get(line).copied().unwrap_or("").to_string())
+                            .collect()
+                    }
+                    Err(error) => {
+                        failures.push(format!("{}: {error}", path.display()));
+                        continue;
+                    }
+                },
+            };
+            let changes: Vec<(usize, String)> = lines
+                .iter()
+                .zip(current.iter())
+                .filter_map(|((&line, &only_at), text)| {
+                    find.replace_line(text, only_at).map(|new| (line, new))
+                })
+                .collect();
+            if changes.is_empty() {
+                continue;
+            }
+            if !self.editor.replace_lines(&path, &changes)
+                && let Err(error) = find_in_files::rewrite_lines(&path, &changes)
+            {
+                failures.push(format!("{}: {error}", path.display()));
+                continue;
+            }
+            files += 1;
+        }
+        let count = targets.len();
+        self.editor.show_message(if failures.is_empty() {
+            format!(
+                "Replaced {count} occurrence{} in {files} file{}",
+                plural(count),
+                plural(files)
+            )
+        } else {
+            format!("Replace failed: {}", failures.join(", "))
+        });
+        find.set_open_texts(self.editor.unsaved_texts());
+        find.refresh();
+    }
+
+    /// Find in Files, or with `replace` Replace in Files; it searches what open files hold.
+    fn open_find_in_files(&mut self, replace: bool) {
+        let (root, folder) = (self.project_root(), self.active_folder());
+        let mut find = if replace {
+            FindInFiles::open_replace(&root, folder)
+        } else {
+            FindInFiles::open(&root, folder)
+        };
+        find.set_open_texts(self.editor.unsaved_texts());
+        self.open_popup(Popup::Text(Box::new(find)));
+    }
+
+    /// The active file's folder, for Find in Files' Directory scope.
+    fn active_folder(&self) -> Option<PathBuf> {
+        let path = self.editor.buffer().path()?;
+        let folder = path
+            .parent()
+            .filter(|folder| !folder.as_os_str().is_empty())?;
+        Some(
+            folder
+                .canonicalize()
+                .unwrap_or_else(|_| folder.to_path_buf()),
+        )
+    }
+
+    fn close_popup(&mut self) {
+        self.popup = None;
+        self.focus = self.focus_before_popup;
+    }
+
+    fn move_tree_selection(&mut self, rows: isize) {
+        if let Some(tree) = self.project.as_mut().filter(|_| self.is_project_shown) {
+            tree.move_by(rows);
+        }
+    }
+
+    /// Shown and focused if it wasn't; hidden if it had focus; focused if it was only shown.
+    /// `<Space>gc`: opens the Commit dialog over everything, or closes it.
+    fn toggle_commit(&mut self) {
+        if self.is_commit_shown {
+            self.close_commit();
+            return;
+        }
+        let Some(root) = self.git_root().map(Path::to_path_buf) else {
+            self.editor
+                .show_message("Commit: not in a git repository".to_string());
+            return;
+        };
+        // read now: the last status read can be from before a merge or checkout just done
+        let fresh = git::status(&root).ok();
+        let Some(status) = fresh
+            .as_ref()
+            .or(self.git.as_ref().and_then(GitWatch::status))
+        else {
+            return;
+        };
+        self.commit.update(status);
+        self.commit.refresh_preview(&root, true);
+        self.is_commit_shown = true;
+        self.focus_before_popup = self.focus;
+        self.focus = Focus::Commit;
+    }
+
+    /// Closes the Commit dialog (keeping its ticks and message); focus goes back.
+    fn close_commit(&mut self) {
+        self.is_commit_shown = false;
+        self.focus = self.focus_before_popup;
+    }
+
+    fn commit_action(&mut self, action: CommitAction) {
+        self.carry_out_commit_action(action);
+        if let Some(git) = self.git.as_ref().filter(|_| self.is_commit_shown) {
+            self.commit.refresh_preview(git.root(), false);
+        }
+    }
+
+    fn carry_out_commit_action(&mut self, action: CommitAction) {
+        let panel = &mut self.commit;
+        match action {
+            CommitAction::Down => panel.move_by(1),
+            CommitAction::Up => panel.move_by(-1),
+            CommitAction::Toggle => panel.toggle_selected(),
+            CommitAction::EditMessage => panel.edit_message(true),
+            CommitAction::LeaveMessage => panel.edit_message(false),
+            CommitAction::Open => {
+                let Some(path) = panel.selected_change().map(|change| change.path.clone()) else {
+                    return;
+                };
+                if path.is_file() {
+                    self.editor.open_file(&path);
+                    self.close_commit();
+                    self.focus = Focus::Editor;
+                }
+            }
+            CommitAction::ToggleAmend => {
+                let root = self.git.as_ref().map(|git| git.root().to_path_buf());
+                panel.toggle_amend(|| git::last_message(&root?));
+            }
+            CommitAction::Commit => {
+                let Some(root) = self.git.as_ref().map(|git| git.root().to_path_buf()) else {
+                    return;
+                };
+                match panel.commit(&root) {
+                    Ok(summary) => {
+                        self.close_commit();
+                        self.editor.show_message(summary);
+                    }
+                    Err(problem) => self.editor.show_message(problem),
+                }
+            }
+            CommitAction::Close => self.close_commit(),
+            CommitAction::Chunk { forward } => panel.move_chunk(forward),
+            CommitAction::ToggleChunk => panel.toggle_chunk(),
+            CommitAction::ShowDiff => {
+                let (Some(git), Some(change)) = (&self.git, panel.selected_change()) else {
+                    return;
+                };
+                let root = git.root();
+                match git::change_texts(root, change) {
+                    Ok((base, current)) => {
+                        let title = relative_name(root, &change.path);
+                        let view = DiffView::new(&change.path, title, false, &base, &current);
+                        self.open_diff(view);
+                    }
+                    Err(reason) => self.editor.show_message(format!("Diff: {reason}")),
+                }
+            }
+            CommitAction::ScrollPreview { down } => {
+                let half_page = PREVIEW_SCROLL as isize;
+                panel.scroll_preview(if down { half_page } else { -half_page });
+            }
+        }
+    }
+
+    /// The file being edited against the last commit: its full path, its title and its
+    /// text at HEAD (empty when not committed yet). None, with the reason shown, otherwise.
+    fn edited_file_at_head(&mut self, what: &str) -> Option<(PathBuf, String, String)> {
+        let Some(root) = self.git_root().map(Path::to_path_buf) else {
+            self.editor
+                .show_message(format!("{what}: not in a git repository"));
+            return None;
+        };
+        let Some(path) = self
+            .editor
+            .buffer()
+            .path()
+            .and_then(|path| path.canonicalize().ok())
+        else {
+            self.editor
+                .show_message(format!("{what}: the file isn't saved yet"));
+            return None;
+        };
+        let Ok(relative) = path.strip_prefix(&root) else {
+            self.editor
+                .show_message(format!("{what}: the file is outside the repository"));
+            return None;
+        };
+        let spec = format!("HEAD:{}", relative.to_string_lossy());
+        let base = git::run(&root, &["show", &spec]).unwrap_or_default();
+        let Ok(base) = String::from_utf8(base) else {
+            self.editor
+                .show_message(format!("{what}: Binary file: no text to compare"));
+            return None;
+        };
+        let title = relative_name(&root, &path);
+        Some((path, title, base))
+    }
+
+    /// The editor's text as git has files: with its final line break, which it keeps aside.
+    fn edited_text(&self) -> String {
+        format!("{}\n", self.editor.buffer().text())
+    }
+
+    /// `<Space>gd`: the file being edited, unsaved edits and all, against the last commit.
+    fn open_file_diff(&mut self) {
+        let Some((path, title, base)) = self.edited_file_at_head("Diff") else {
+            return;
+        };
+        let view = DiffView::new(&path, title, true, &base, &self.edited_text());
+        self.open_diff(view);
+    }
+
+    /// `<Space>ghr` / `<Space>ghR`: the change under the cursor, or every change in the file,
+    /// goes back to the last commit's text, as one edit that `u` undoes.
+    fn roll_back(&mut self, whole_file: bool) {
+        let Some((_, _, base)) = self.edited_file_at_head("Roll back") else {
+            return;
+        };
+        let current = self.edited_text();
+        let rows = git::side_by_side(&base, &current);
+        let blocks = git::change_blocks(&rows);
+        let old: Vec<String> = base.lines().map(str::to_string).collect();
+        if whole_file {
+            if blocks.is_empty() {
+                self.editor
+                    .show_message("No changes since the last commit".to_string());
+                return;
+            }
+            let line_count = self.editor.buffer().line_count();
+            self.editor.replace_line_range(0..line_count, &old);
+            return;
+        }
+        let line = self.editor.cursor().pos.line;
+        // a deletion shows on the line before it (or on the first line)
+        let under_cursor = blocks.iter().find(|block| {
+            block.new.contains(&line)
+                || (block.new.is_empty()
+                    && (block.new.start == line + 1 || block.new.start == line))
+        });
+        match under_cursor {
+            Some(block) => self
+                .editor
+                .replace_line_range(block.new.clone(), &old[block.old.clone()]),
+            None => self
+                .editor
+                .show_message("No change at the cursor".to_string()),
+        }
+    }
+
+    fn open_diff(&mut self, view: DiffView) {
+        self.diff_view = Some(view);
+        self.focus_before_diff = self.focus;
+        self.focus = Focus::Diff;
+    }
+
+    fn diff_action(&mut self, action: DiffAction) {
+        let Some(view) = &mut self.diff_view else {
+            return;
+        };
+        match action {
+            DiffAction::Scroll { down } => view.scroll_by(if down { 1 } else { -1 }),
+            DiffAction::HalfPage { down } => {
+                let half_page = PREVIEW_SCROLL as isize;
+                view.scroll_by(if down { half_page } else { -half_page });
+            }
+            DiffAction::ToEnd { bottom } => view.scroll_to_end(bottom),
+            DiffAction::Change { forward } => {
+                if !view.jump_to_change(forward) {
+                    self.editor
+                        .show_message("No changes since the last commit".to_string());
+                }
+            }
+            DiffAction::RollBack => self.roll_back_in_diff(),
+            DiffAction::Close => {
+                self.diff_view = None;
+                self.focus = self.focus_before_diff;
+            }
+        }
+    }
+
+    /// `>>` in the diff viewer: the current change goes back to the last commit's text in the
+    /// editor, and the view shows the result.
+    fn roll_back_in_diff(&mut self) {
+        let Some(view) = &self.diff_view else {
+            return;
+        };
+        if !view.is_editor {
+            self.editor.show_message(
+                "Roll back: open the file (l) and use <Space>gd to roll back from the editor"
+                    .to_string(),
+            );
+            return;
+        }
+        let Some(block) = view.current_block() else {
+            self.editor
+                .show_message("Roll back: jump to a change first (]c)".to_string());
+            return;
+        };
+        let lines = view.old_lines(block.old.clone()).to_vec();
+        self.editor.replace_line_range(block.new.clone(), &lines);
+        let current = self.edited_text();
+        if let Some(view) = &mut self.diff_view {
+            *view = view.with_current(&current);
+        }
+    }
+
+    /// Update Project, Push or Fetch, in the background; one at a time.
+    fn start_remote(&mut self, operation: Operation) {
+        let Some(root) = self.git_root().map(Path::to_path_buf) else {
+            self.editor
+                .show_message(format!("{}: not in a git repository", operation.label()));
+            return;
+        };
+        if let Some(running) = &self.remote {
+            let message = format!("{} is still running", running.operation.label());
+            self.editor.show_message(message);
+            return;
+        }
+        // git works on files, so unsaved edits are saved first
+        if operation == Operation::Update {
+            self.editor.save_all();
+        }
+        self.remote = Some(Task::start(&root, operation));
+    }
+
+    /// `<Space>gm`, or when an operation stops at conflicts: the Conflicts dialog.
+    fn open_conflicts(&mut self) {
+        let Some(root) = self.git_root().map(Path::to_path_buf) else {
+            self.editor
+                .show_message("Conflicts: not in a git repository".to_string());
+            return;
+        };
+        let files = git::conflicted_files(&root);
+        let operation = merge::operation(&root);
+        if files.is_empty() && operation == merge::Operation::Other {
+            self.editor.show_message("No conflicts".to_string());
+            return;
+        }
+        self.open_popup(Popup::Conflicts(Conflicts::new(&root, files, operation)));
+    }
+
+    /// The Conflicts dialog's letters: `y` / `t` accept a side, `m` merges, `a` aborts,
+    /// `c` continues a rebase once nothing is left.
+    fn conflicts_key(&mut self, key: char) {
+        let Some(root) = self.git_root().map(Path::to_path_buf) else {
+            return;
+        };
+        let Some(Popup::Conflicts(conflicts)) = &self.popup else {
+            return;
+        };
+        let file = conflicts.selected_file().map(Path::to_path_buf);
+        let result = match (key, file) {
+            ('y' | 't', Some(file)) => merge::accept(&root, &file, key == 'y'),
+            ('m', Some(file)) => {
+                self.open_merge(&file);
+                return;
+            }
+            ('a', _) => match merge::abort(&root) {
+                Ok(()) => {
+                    self.close_popup();
+                    self.editor.reload_changed_files();
+                    self.editor
+                        .show_message("Aborted: back to before it started".to_string());
+                    return;
+                }
+                Err(error) => Err(error),
+            },
+            ('c', None) if conflicts.operation == merge::Operation::Rebase => {
+                merge::continue_rebase(&root)
+            }
+            _ => return,
+        };
+        if let Err(error) = result {
+            // a rebase that stops at the next commit's conflicts just shows them
+            if git::conflicted_files(&root).is_empty() {
+                self.editor.show_message(error);
+            }
+        }
+        self.refresh_conflicts();
+    }
+
+    /// After a file was resolved: the files left; with none, how to finish: a merge
+    /// goes on to the Commit dialog, its message ready.
+    fn refresh_conflicts(&mut self) {
+        let Some(root) = self.git_root().map(Path::to_path_buf) else {
+            return;
+        };
+        self.editor.reload_changed_files();
+        let files = git::conflicted_files(&root);
+        let operation = merge::operation(&root);
+        let is_done = files.is_empty() && operation != merge::Operation::Rebase;
+        if let Some(Popup::Conflicts(conflicts)) = &mut self.popup {
+            conflicts.refresh(files, operation);
+        }
+        if !is_done {
+            return;
+        }
+        self.close_popup();
+        if operation == merge::Operation::Merge {
+            if let Some(message) = merge::merge_message(&root) {
+                self.commit.suggest_message(message);
+            }
+            self.editor
+                .show_message("All conflicts are resolved: commit to finish the merge".to_string());
+            self.toggle_commit();
+        } else {
+            self.editor
+                .show_message("All conflicts are resolved".to_string());
+        }
+    }
+
+    /// The merge window for `file`, over the Conflicts dialog.
+    fn open_merge(&mut self, file: &Path) {
+        let Some(root) = self.git_root().map(Path::to_path_buf) else {
+            return;
+        };
+        match merge::versions(&root, file) {
+            Ok(versions) => {
+                let title = relative_name(&root, file);
+                self.merge_view = Some(MergeView::new(file, title, &versions));
+                self.focus = Focus::Merge;
+            }
+            Err(reason) => self.editor.show_message(format!("Merge: {reason}")),
+        }
+    }
+
+    fn merge_action(&mut self, action: MergeAction) {
+        let root = self.git_root().map(Path::to_path_buf);
+        let Some(view) = &mut self.merge_view else {
+            return;
+        };
+        match action {
+            MergeAction::Take { yours } => view.take(yours),
+            MergeAction::Ignore => view.ignore(),
+            MergeAction::Change { forward } => {
+                view.jump(forward);
+            }
+            MergeAction::Scroll { down } => view.scroll_by(if down { 1 } else { -1 }),
+            MergeAction::HalfPage { down } => {
+                let half_page = PREVIEW_SCROLL as isize;
+                view.scroll_by(if down { half_page } else { -half_page });
+            }
+            MergeAction::ToEnd { bottom } => view.scroll_to_end(bottom),
+            MergeAction::Close => {
+                self.merge_view = None;
+                self.focus = Focus::Popup;
+            }
+            MergeAction::Save => {
+                let left = view.unresolved_count();
+                if left > 0 {
+                    let message =
+                        format!("{left} conflicts left: take a side (>> <<) or neither (x) first");
+                    self.editor.show_message(message);
+                    return;
+                }
+                let Some(root) = root else {
+                    return;
+                };
+                let (path, text) = (view.path.clone(), view.result_text());
+                match merge::resolve(&root, &path, &text) {
+                    Ok(()) => {
+                        self.merge_view = None;
+                        self.focus = Focus::Popup;
+                        self.editor
+                            .show_message(format!("Resolved {}", relative_name(&root, &path)));
+                        self.refresh_conflicts();
+                    }
+                    Err(error) => self.editor.show_message(format!("Merge: {error}")),
+                }
+            }
+        }
+    }
+
+    /// `<Space>gb`: the Git Branches popup.
+    fn open_branches(&mut self) {
+        let Some(root) = self.git_root().map(Path::to_path_buf) else {
+            self.editor
+                .show_message("Branches: not in a git repository".to_string());
+            return;
+        };
+        match branch::branches(&root) {
+            Ok(list) => self.open_popup(Popup::Branches(Branches::new(list))),
+            Err(error) => self.editor.show_message(format!("Branches: {error}")),
+        }
+    }
+
+    /// `<Space>gg`: the Git panel; `<Space>gf`: the current file's history in it.
+    fn open_git(&mut self, is_file_history: bool) {
+        let Some(root) = self.git_root().map(Path::to_path_buf) else {
+            self.editor
+                .show_message("Git: not in a git repository".to_string());
+            return;
+        };
+        let path = self
+            .editor
+            .buffer()
+            .path()
+            .and_then(|path| path.canonicalize().ok());
+        if is_file_history && path.is_none() {
+            self.editor
+                .show_message("History: the file isn't saved yet".to_string());
+            return;
+        }
+        let path = path.filter(|_| is_file_history);
+        match GitPanel::open(&root, path.as_deref()) {
+            Ok(mut panel) => {
+                panel.read_at = self.head();
+                self.git_panel = Some(panel);
+                self.focus = Focus::Git;
+            }
+            Err(error) => self.editor.show_message(format!("Git: {error}")),
+        }
+    }
+
+    /// The checked-out branch and commit and how far from its upstream, to tell when the log
+    /// changed.
+    fn head(&self) -> String {
+        self.git_status().map_or_else(String::new, |status| {
+            let GitStatus {
+                branch,
+                commit,
+                behind,
+                ahead,
+                ..
+            } = status;
+            format!("{branch} {commit} {behind} {ahead}")
+        })
+    }
+
+    fn reload_git_panel(&mut self) {
+        let head = self.head();
+        let Some(panel) = &mut self.git_panel else {
+            return;
+        };
+        panel.read_at = head;
+        if let Err(error) = panel.reload() {
+            self.editor.show_message(format!("Git: {error}"));
+        }
+    }
+
+    /// The panel stays open under what it opened (a diff, the Commit dialog, a popup), and
+    /// closes once the editor or the tree has focus again.
+    fn drop_git_panel_behind_editor(&mut self) {
+        if matches!(self.focus, Focus::Editor | Focus::Project) {
+            self.git_panel = None;
+        }
+    }
+
+    fn git_action(&mut self, action: GitAction) {
+        let Some(panel) = &mut self.git_panel else {
+            return;
+        };
+        let half_page = PREVIEW_SCROLL as isize;
+        match action {
+            GitAction::Move { down } => panel.move_by(if down { 1 } else { -1 }),
+            GitAction::HalfPage { down } => {
+                panel.move_by(if down { half_page } else { -half_page })
+            }
+            GitAction::ToEnd { bottom } => {
+                panel.move_by(if bottom { isize::MAX } else { isize::MIN })
+            }
+            GitAction::NextPane => panel.next_pane(),
+            GitAction::Filter => panel.start_filter(),
+            GitAction::StopFilter { is_kept } => panel.stop_filter(is_kept),
+            GitAction::Backspace => panel.backspace(),
+            GitAction::Close => self.focus = Focus::Editor,
+            GitAction::Open => match panel.pane {
+                Pane::Branches => self.open_branch_actions(),
+                Pane::Log => panel.pane = Pane::Files,
+                Pane::Files => self.open_commit_file_diff(),
+            },
+        }
+    }
+
+    /// `<CR>` on a branch in the Git panel: its actions in the Git Branches popup.
+    fn open_branch_actions(&mut self) {
+        let (Some(root), Some(panel)) = (self.git_root(), &self.git_panel) else {
+            return;
+        };
+        let Some(row) = panel.branches.selected_row().and_then(|selected| {
+            panel
+                .branches
+                .rows()
+                .iter()
+                .position(|&row| row == selected)
+        }) else {
+            return;
+        };
+        match branch::branches(root) {
+            Ok(list) => {
+                let mut popup = Branches::new(list);
+                popup.select(row);
+                let request = popup.open();
+                self.open_popup(Popup::Branches(popup));
+                if let Some(request) = request {
+                    self.run_branch_request(request);
+                }
+            }
+            Err(error) => self.editor.show_message(format!("Branches: {error}")),
+        }
+    }
+
+    /// `<CR>` on a file of a commit in the Git panel: what the commit changed in it.
+    fn open_commit_file_diff(&mut self) {
+        let (Some(root), Some(panel)) = (self.git_root(), &self.git_panel) else {
+            return;
+        };
+        let (Some(commit), Some(change)) = (panel.selected_commit(), panel.selected_file()) else {
+            return;
+        };
+        match log::file_texts(root, commit, change) {
+            Ok((base, current)) => {
+                let before = match commit.parents.first() {
+                    Some(parent) => parent[..parent.len().min(8)].to_string(),
+                    None => "(nothing before)".to_string(),
+                };
+                let title = relative_name(root, &change.path);
+                let view = DiffView::new(&change.path, title, false, &base, &current)
+                    .with_titles(before, commit.short_hash().to_string());
+                self.open_diff(view);
+            }
+            Err(reason) => self.editor.show_message(format!("Diff: {reason}")),
+        }
+    }
+
+    /// Carries out what the Git Branches popup asks; where git refuses with a way out
+    /// (local changes, an unmerged branch), the popup asks about it.
+    fn run_branch_request(&mut self, request: Request) {
+        let Some(root) = self.git_root().map(Path::to_path_buf) else {
+            return;
+        };
+        if let Request::Remote(operation) = request {
+            self.close_popup();
+            self.start_remote(operation);
+            return;
+        }
+        // git works on files, so unsaved edits are saved first
+        self.editor.save_all();
+        let result = match &request {
+            Request::Checkout(target) => branch::checkout(&root, target),
+            Request::SmartCheckout(target) => branch::smart_checkout(&root, target),
+            Request::NewBranch { name, from } => branch::new_branch(&root, name, from),
+            Request::Rename { from, to } => branch::rename(&root, from, to),
+            Request::Delete { name, force } => branch::delete(&root, name, *force),
+            Request::Merge(name) => branch::merge(&root, name),
+            Request::Rebase(name) => branch::rebase(&root, name),
+            Request::Remote(_) => unreachable!("started above"),
+        };
+        self.editor.reload_changed_files();
+        self.reload_git_panel();
+        let current = match &self.popup {
+            Some(Popup::Branches(branches)) => branches.current().to_string(),
+            _ => String::new(),
+        };
+        let message = match (result, request) {
+            (Err(BranchError::LocalChanges), Request::Checkout(target)) => {
+                let question = format!(
+                    "Local changes are in the way of '{}'. Smart Checkout: stash, check out, unstash?",
+                    target.name
+                );
+                if let Some(Popup::Branches(branches)) = &mut self.popup {
+                    branches.confirm(question, Request::SmartCheckout(target));
+                }
+                return;
+            }
+            (Err(BranchError::NotMerged), Request::Delete { name, .. }) => {
+                let question = format!("'{name}' is not fully merged. Delete it anyway?");
+                if let Some(Popup::Branches(branches)) = &mut self.popup {
+                    branches.confirm(question, Request::Delete { name, force: true });
+                }
+                return;
+            }
+            (Err(BranchError::Conflicts), _) => {
+                self.close_popup();
+                self.open_conflicts();
+                return;
+            }
+            (Err(error), _) => error.to_string(),
+            (Ok(()), request) => done_message(&request, &current),
+        };
+        self.close_popup();
+        self.editor.show_message(message);
+    }
+
+    fn toggle_project(&mut self) {
+        self.is_commit_shown = false;
+        if self.is_project_shown && self.focus == Focus::Project {
+            self.is_project_shown = false;
+            self.focus = Focus::Editor;
+            return;
+        }
+        if self.project.is_none() {
+            match ProjectTree::open(Path::new(".")) {
+                Ok(tree) => self.project = Some(tree),
+                Err(error) => {
+                    self.editor.show_message(format!("project: {error}"));
+                    return;
+                }
+            }
+        }
+        self.is_project_shown = true;
+        self.focus = Focus::Project;
+    }
+
+    fn project_action(&mut self, action: ProjectAction) {
+        let Some(tree) = self.project.as_mut().filter(|_| self.is_project_shown) else {
+            return;
+        };
+        let opened = match action {
+            ProjectAction::Open | ProjectAction::OpenInSplit { .. } => tree.open_selected(),
+            ProjectAction::Toggle => tree.toggle_selected(),
+            ProjectAction::Down => return tree.move_by(1),
+            ProjectAction::Up => return tree.move_by(-1),
+            ProjectAction::First => return tree.select_first(),
+            ProjectAction::Last => return tree.select_last(),
+            ProjectAction::Close => return tree.close_selected(),
+            ProjectAction::Hide => {
+                self.is_project_shown = false;
+                self.focus = Focus::Editor;
+                return;
+            }
+        };
+        match opened {
+            Ok(Some(path)) => {
+                match action {
+                    ProjectAction::OpenInSplit { vertical } => {
+                        self.editor.split_open(vertical, &path)
+                    }
+                    _ => self.editor.open_file(&path),
+                }
+                self.focus = Focus::Editor;
+            }
+            Ok(None) => {}
+            Err(error) => self.editor.show_message(format!("project: {error}")),
+        }
+    }
+
+    fn is_idle(&self) -> bool {
+        self.editor.mode() == Mode::Normal && self.dispatcher.pending().is_empty()
+    }
+
+    /// Replays the last change; a count given to `.` replaces the change's own.
+    fn repeat_change(&mut self, count: Option<usize>) {
+        let count = count.or(self.last_change.count);
+        let digits = count.map(|count| count.to_string()).unwrap_or_default();
+        let keys: Vec<Key> = digits
+            .chars()
+            .map(Key::char)
+            .chain(self.last_change.keys.clone())
+            .collect();
+        for key in keys {
+            for action in self.dispatcher.feed(self.editor.mode(), key) {
+                self.editor.apply(&action);
+            }
+        }
+    }
+}
+
+/// Separates count digits from the other keys; separate counts multiply, as they do in vim.
+fn split_counts(recording: &[(Key, bool)]) -> Change {
+    let mut change = Change::default();
+    let mut number: Option<usize> = None;
+    for &(key, is_count) in recording {
+        if is_count {
+            let KeyCode::Char(c) = key.code else { continue };
+            let digit = c.to_digit(10).unwrap_or(0) as usize;
+            number = Some(number.unwrap_or(0).saturating_mul(10).saturating_add(digit));
+            continue;
+        }
+        if let Some(number) = number.take() {
+            change.count = Some(change.count.unwrap_or(1).saturating_mul(number));
+        }
+        change.keys.push(key);
+    }
+    change
+}
+
+/// What a branch request did, for the message line.
+fn done_message(request: &Request, current: &str) -> String {
+    match request {
+        Request::Checkout(target) => format!("Checked out '{}'", target.name),
+        Request::SmartCheckout(target) => {
+            format!("Checked out '{}', local changes kept", target.name)
+        }
+        Request::NewBranch { name, .. } => format!("Created and checked out '{name}'"),
+        Request::Rename { from, to } => format!("Renamed '{from}' to '{to}'"),
+        Request::Delete { name, .. } => format!("Deleted branch '{name}'"),
+        Request::Merge(name) => format!("Merged '{name}' into '{current}'"),
+        Request::Rebase(name) => format!("Rebased '{current}' onto '{name}'"),
+        Request::Remote(operation) => format!("{} started", operation.label()),
+    }
+}
+
+/// `path` as shown in titles: from the repository's top folder.
+/// `path` in full, as git's paths are; as it is if it can't be resolved.
+fn canonical(path: &Path) -> PathBuf {
+    path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
+}
+
+fn relative_name(root: &Path, path: &Path) -> String {
+    path.strip_prefix(root)
+        .unwrap_or(path)
+        .display()
+        .to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::editor::Layout;
+    use crate::input::Key;
+    use crate::testing::{assert_normal, keys};
+    use crate::text::{Buffer, Position};
+
+    /// A session on a folder holding `docs/guide.md` and `notes.txt`, as `yked folder` starts,
+    /// after typing `notation`.
+    fn on_folder(name: &str, notation: &str) -> (Session, std::path::PathBuf) {
+        let root = std::env::temp_dir().join(format!("yked-session-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("docs")).unwrap();
+        std::fs::write(root.join("docs/guide.md"), "# Guide\n").unwrap();
+        std::fs::write(root.join("notes.txt"), "note\n").unwrap();
+        let editor = Editor::for_test(Buffer::default());
+        let mut session = Session::new(editor).with_project(ProjectTree::open(&root).unwrap());
+        for key in keys(notation) {
+            session.handle_key(key);
+        }
+        (session, root)
+    }
+
+    fn open_file(session: &Session) -> Option<String> {
+        let path = session.editor().buffer().path()?;
+        Some(path.file_name()?.to_string_lossy().into_owned())
+    }
+
+    #[test]
+    fn the_leader_shows_its_guide_after_a_pause() {
+        let (mut session, root) = on_folder("which-key", "<Esc> ");
+        let later = Instant::now() + which_key::DELAY;
+        assert_eq!(session.which_key(Instant::now()), None, "not at once");
+        let wait = session.which_key_wait(Instant::now()).unwrap();
+        assert!(wait <= which_key::DELAY);
+        let guide = session.which_key(later).expect("after the pause");
+        assert_eq!(guide.typed, "<Space>");
+        assert_eq!(
+            session.which_key_wait(later),
+            None,
+            "nothing left to wait for"
+        );
+
+        // a group shows what follows it; <Esc> drops the keys and the guide
+        session.handle_key(Key::char('g'));
+        assert_eq!(session.which_key(later).unwrap().typed, "<Space>g");
+        session.handle_key(Key::plain(KeyCode::Esc));
+        assert_eq!(session.which_key(later), None);
+        assert_eq!(session.which_key_wait(Instant::now()), None);
+
+        // other keys have no guide
+        session.handle_key(Key::char('g'));
+        assert_eq!(session.which_key(later), None);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_click_in_the_leaders_guide_types_its_key() {
+        let (mut session, root) = on_folder("which-key-click", "<Esc> ");
+        assert_eq!(session.focus(), Focus::Editor);
+        let later = Instant::now() + which_key::DELAY;
+        let guide = session.which_key(later).unwrap();
+        let project = guide
+            .items
+            .iter()
+            .position(|item| item.label == "Project Tree")
+            .unwrap();
+        session.handle_mouse(MouseKind::Press, MouseTarget::WhichKey(project), later, 10);
+        assert_eq!(session.focus(), Focus::Project, "<Space>e focuses the tree");
+        assert!(session.pending().is_empty());
+
+        // a click anywhere else drops the keys
+        session.handle_key(Key::char(' '));
+        let later = Instant::now() + which_key::DELAY;
+        assert!(session.which_key(later).is_some());
+        session.handle_mouse(MouseKind::Press, MouseTarget::Nothing, later, 10);
+        assert!(session.pending().is_empty());
+        assert_eq!(session.which_key(later), None);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn files_added_outside_show_up_in_the_tree() {
+        let (mut session, root) = on_folder("tree-watch", "");
+        assert!(
+            session.is_watching(),
+            "the event loop wakes up for the tree"
+        );
+        std::fs::create_dir_all(root.join(".github/workflows")).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let has_it = |session: &Session| {
+            let tree = session.project().unwrap();
+            tree.entries().iter().any(|entry| entry.name == ".github")
+        };
+        while !has_it(&session) && Instant::now() < deadline {
+            session.tick();
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(has_it(&session));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_folder_opens_with_the_tree_focused() {
+        let (session, root) = on_folder("start", "");
+        assert_eq!(session.focus(), Focus::Project);
+        assert_eq!(session.input_mode(), Mode::ProjectTree);
+        assert_eq!(session.project().unwrap().entries().len(), 2);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn opening_a_file_from_the_tree_focuses_the_editor() {
+        let (session, root) = on_folder("open", "jl");
+        assert_eq!(open_file(&session).as_deref(), Some("notes.txt"));
+        assert_eq!(session.focus(), Focus::Editor);
+        assert_eq!(session.editor().tabs().0.len(), 1);
+
+        // into a folder and to the file inside it, which opens in a second tab
+        let (session, _) = on_folder("open", "jl<C-h>kll<CR>");
+        assert_eq!(open_file(&session).as_deref(), Some("guide.md"));
+        assert_eq!(session.editor().tabs().0.len(), 2);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn tree_keys_do_not_reach_the_editor() {
+        let (session, root) = on_folder("keys", "jlx<C-h>dd");
+        // `x` deleted in the editor; `dd` in the tree did nothing
+        assert_eq!(session.editor().buffer().line(0).to_string(), "ote");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn leader_e_and_alt_1_show_hide_and_focus_the_tree() {
+        let (session, root) = on_folder("toggle", " e");
+        assert!(session.project().is_none());
+        assert_eq!(session.focus(), Focus::Editor);
+
+        let (session, _) = on_folder("toggle", " e e");
+        assert!(session.project().is_some());
+        assert_eq!(session.focus(), Focus::Project);
+
+        // shown but unfocused: the toggle focuses it rather than hiding it
+        let (session, _) = on_folder("toggle", "<Esc> e");
+        assert!(session.project().is_some());
+        assert_eq!(session.focus(), Focus::Project);
+
+        // Alt-1 is not a key for it any more
+        let (session, _) = on_folder("toggle", "<Esc><M-1>");
+        assert_eq!(session.focus(), Focus::Editor);
+
+        let (session, _) = on_folder("toggle", "q");
+        assert!(session.project().is_none());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn ctrl_h_moves_left_through_windows_then_into_the_tree() {
+        let (session, root) = on_folder("windows", "jl<C-w>v<C-h>");
+        assert_eq!(session.focus(), Focus::Editor);
+        let left = session.editor().layout().windows()[0];
+        assert_eq!(session.editor().active_window(), left);
+
+        let (session, _) = on_folder("windows", "jl<C-w>v<C-h><C-h>");
+        assert_eq!(session.focus(), Focus::Project);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn ctrl_v_and_ctrl_s_open_the_tree_file_in_a_split() {
+        let (session, root) = on_folder("split-open", "j<C-v>");
+        let editor = session.editor();
+        assert_eq!(open_file(&session).as_deref(), Some("notes.txt"));
+        assert_eq!(session.focus(), Focus::Editor);
+        assert!(matches!(
+            editor.layout(),
+            Layout::Split { vertical: true, .. }
+        ));
+        assert_eq!(editor.active_window(), editor.layout().windows()[1]);
+        // only the opened file, not the tabs of the window it split from
+        assert_eq!(editor.tabs().0.len(), 1);
+
+        let (session, _) = on_folder("split-open", "j<C-s>");
+        let editor = session.editor();
+        assert!(matches!(
+            editor.layout(),
+            Layout::Split {
+                vertical: false,
+                ..
+            }
+        ));
+
+        // a folder just expands
+        let (session, _) = on_folder("split-open", "<C-v>");
+        assert_eq!(session.editor().layout().windows().len(), 1);
+        assert_eq!(session.project().unwrap().entries().len(), 3);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn the_gutter_follows_edits_and_bracket_h_jumps_between_changes() {
+        let committed = "a\nb\nc\nd\ne\nf\n";
+        let dir = crate::testing::git_repository("hunks", &[("f.txt", committed)]);
+        let editor = Editor::for_test(Buffer::open(&dir.join("f.txt")).unwrap());
+        let mut session = Session::new(editor)
+            .with_project(ProjectTree::open(&dir).unwrap())
+            .with_git();
+        session.wait_for_background();
+        let type_keys = |session: &mut Session, notation: &str| {
+            for key in keys(notation) {
+                session.handle_key(key);
+            }
+        };
+        // the first line changed, a line added after the fourth, the last one deleted
+        type_keys(&mut session, "<Esc>ccA<Esc>jjjoNEW<Esc>jjdd");
+        session.update_line_changes();
+        let path = dir.join("f.txt");
+        let kinds: Vec<_> = session
+            .line_changes()
+            .unwrap()
+            .of(&path)
+            .iter()
+            .map(|hunk| (hunk.lines.clone(), hunk.kind))
+            .collect();
+        use crate::git::HunkKind::*;
+        assert_eq!(kinds, [(0..1, Modified), (4..5, Added), (6..6, Deleted)]);
+
+        let line = |session: &Session| session.editor().cursor().pos.line;
+        type_keys(&mut session, "gg]h");
+        assert_eq!(line(&session), 4);
+        type_keys(&mut session, "]h");
+        assert_eq!(
+            line(&session),
+            5,
+            "a deletion at the end lands on the last line"
+        );
+        type_keys(&mut session, "[h[h");
+        assert_eq!(line(&session), 0);
+        type_keys(&mut session, "[h");
+        assert_eq!(line(&session), 5, "wraps around to the last change");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn the_commit_window_commits_ticked_files_with_the_typed_message() {
+        let dir = crate::testing::git_repository("commit-window", &[("a.txt", "a\n")]);
+        std::fs::write(dir.join("a.txt"), "a2\n").unwrap();
+        std::fs::write(dir.join("new.txt"), "n\n").unwrap();
+        let editor = Editor::for_test(Buffer::default());
+        let mut session = Session::new(editor)
+            .with_project(ProjectTree::open(&dir).unwrap())
+            .with_git();
+        session.wait_for_background();
+        let type_keys = |session: &mut Session, notation: &str| {
+            for key in keys(notation) {
+                session.handle_key(key);
+            }
+        };
+
+        type_keys(&mut session, " gc");
+        assert_eq!(session.input_mode(), Mode::CommitFiles);
+        assert!(
+            session.project().is_some(),
+            "a dialog over the tree, which stays"
+        );
+        // Esc: the message's Normal mode, then the file list; Esc again closes the dialog,
+        // keeping what was typed; focus goes back to the tree
+        type_keys(&mut session, "<Tab>Add new<Esc><Esc><Esc>");
+        assert!(session.commit_panel().is_none());
+        assert_eq!(session.focus(), Focus::Project);
+        // tick the unversioned file too, finish the message and commit with `c`
+        type_keys(&mut session, " gcj <Tab><CR><CR>With a body<C-c>");
+        assert_eq!(
+            session.editor().status(),
+            Some("Committed 2 files: Add new")
+        );
+        assert!(session.commit_panel().is_none(), "committing closes it");
+        assert_eq!(git::status(&dir).unwrap().changes(), []);
+        assert_eq!(
+            git::last_message(&dir).as_deref(),
+            Some("Add new\n\nWith a body")
+        );
+
+        // a click outside closes it
+        type_keys(&mut session, " gc");
+        session.handle_mouse(MouseKind::Press, MouseTarget::Nothing, Instant::now(), 10);
+        assert!(session.commit_panel().is_none());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn the_diff_viewer_opens_from_the_editor_and_the_commit_dialog() {
+        let dir = crate::testing::git_repository("diff-view", &[("a.txt", "one\ntwo\n")]);
+        std::fs::write(dir.join("b.txt"), "new\n").unwrap();
+        let editor = Editor::for_test(Buffer::open(&dir.join("a.txt")).unwrap());
+        let mut session = Session::new(editor)
+            .with_project(ProjectTree::open(&dir).unwrap())
+            .with_git();
+        session.wait_for_background();
+        let type_keys = |session: &mut Session, notation: &str| {
+            for key in keys(notation) {
+                session.handle_key(key);
+            }
+        };
+        let sides = |session: &Session| -> Vec<(Option<String>, Option<String>)> {
+            let view = session.diff_view().unwrap();
+            (0..view.rows().len())
+                .map(|index| {
+                    let text =
+                        |side: Option<crate::diff_view::Side>| side.map(|s| s.text.to_string());
+                    (text(view.old_side(index)), text(view.new_side(index)))
+                })
+                .collect()
+        };
+
+        // the editor's unsaved text against the last commit
+        type_keys(&mut session, "<Esc>jccTWO<Esc> gd");
+        assert_eq!(session.input_mode(), Mode::DiffView);
+        assert_eq!(session.diff_view().unwrap().title, "a.txt");
+        assert_eq!(
+            sides(&session),
+            [
+                (Some("one".into()), Some("one".into())),
+                (Some("two".into()), Some("TWO".into()))
+            ]
+        );
+        type_keys(&mut session, "q");
+        assert!(session.diff_view().is_none());
+        assert_eq!(session.focus(), Focus::Editor);
+
+        // <CR> on a file in the Commit dialog; q goes back to the dialog
+        type_keys(&mut session, " gc<CR>");
+        assert_eq!(sides(&session), [(None, Some("new".into()))]);
+        type_keys(&mut session, "q");
+        assert_eq!(session.focus(), Focus::Commit);
+        assert!(session.commit_panel().is_some());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn the_git_panel_shows_the_log_and_opens_commits_branches_and_the_commit_dialog() {
+        let dir = crate::testing::git_repository("git-panel", &[("a.txt", "one\n")]);
+        std::fs::write(dir.join("a.txt"), "two\n").unwrap();
+        crate::testing::commit_all(&dir, "second");
+        let editor = Editor::for_test(Buffer::open(&dir.join("a.txt")).unwrap());
+        let mut session = Session::new(editor)
+            .with_project(ProjectTree::open(&dir).unwrap())
+            .with_git();
+        session.wait_for_background();
+        let type_keys = |session: &mut Session, notation: &str| {
+            for key in keys(notation) {
+                session.handle_key(key);
+            }
+        };
+        let selected = |session: &Session| {
+            let panel = session.git_panel().unwrap();
+            panel.selected_commit().unwrap().subject.clone()
+        };
+
+        type_keys(&mut session, "<Esc> gg");
+        assert_eq!(session.input_mode(), Mode::GitPanel);
+        assert_eq!(selected(&session), "second");
+
+        // a commit's file, then its diff in that commit; q comes back to the panel
+        type_keys(&mut session, "<CR><CR>");
+        let view = session.diff_view().unwrap();
+        assert_eq!(view.title, "a.txt");
+        assert_eq!(view.old_side(0).unwrap().text, "one");
+        assert_eq!(view.new_side(0).unwrap().text, "two");
+        type_keys(&mut session, "q");
+        assert_eq!(session.input_mode(), Mode::GitPanel);
+
+        // the filter types; <Esc> clears it
+        type_keys(&mut session, "/sta");
+        assert_eq!(session.input_mode(), Mode::GitFilter);
+        assert_eq!(selected(&session), "start");
+        type_keys(&mut session, "<Esc>");
+        assert_eq!(session.git_panel().unwrap().shown().count(), 2);
+
+        // the Commit dialog over the panel, and back
+        type_keys(&mut session, "c");
+        assert_eq!(session.focus(), Focus::Commit);
+        type_keys(&mut session, "<Esc>");
+        assert_eq!(session.focus(), Focus::Git);
+
+        // <CR> on a branch: its actions in the Git Branches popup; checking out a new
+        // branch reads the panel again
+        type_keys(&mut session, "<Tab><Tab>");
+        let branches = &session.git_panel().unwrap().branches;
+        let main = branches
+            .rows()
+            .iter()
+            .position(|row| matches!(row, crate::branches::Row::Branch(_)))
+            .unwrap();
+        let pickable_before = branches
+            .rows()
+            .iter()
+            .take(main)
+            .filter(|row| !matches!(row, crate::branches::Row::Title(_)))
+            .count();
+        type_keys(&mut session, &"j".repeat(pickable_before));
+        type_keys(&mut session, "<CR>");
+        assert!(matches!(session.popup(), Some(Popup::Branches(_))));
+        // the current branch's first action: New Branch from it
+        type_keys(&mut session, "<CR>topic<CR>");
+        assert!(session.popup().is_none());
+        assert_eq!(session.focus(), Focus::Git);
+        let panel = session.git_panel().unwrap();
+        let (newest, _) = panel.shown().next().unwrap();
+        assert_eq!(newest.refs, ["topic", "main"]);
+
+        type_keys(&mut session, "q");
+        assert!(session.git_panel().is_none());
+        assert_eq!(session.focus(), Focus::Editor);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn blame_shows_each_lines_commit_and_follows_edits() {
+        let dir = crate::testing::git_repository("blame-keys", &[("a.txt", "one\ntwo\n")]);
+        std::fs::write(dir.join("a.txt"), "one\nTWO\n").unwrap();
+        crate::testing::commit_all(&dir, "change two");
+        let editor = Editor::for_test(Buffer::open(&dir.join("a.txt")).unwrap());
+        let mut session = Session::new(editor)
+            .with_project(ProjectTree::open(&dir).unwrap())
+            .with_git();
+        session.wait_for_background();
+        let type_keys = |session: &mut Session, notation: &str| {
+            for key in keys(notation) {
+                session.handle_key(key);
+            }
+        };
+
+        type_keys(&mut session, "<Esc>j ghb");
+        let message = session.editor().status().unwrap_or_default().to_string();
+        assert!(
+            message.contains("t, ") && message.ends_with(": change two"),
+            "{message}"
+        );
+
+        // the column: each line's date and author, none for a line typed since
+        type_keys(&mut session, " ghBOnew<Esc>");
+        session.update_line_changes();
+        let backend = ratatui::backend::TestBackend::new(60, 6);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| {
+                let screen = crate::ui::Screen {
+                    annotations: Some(session.annotations()),
+                    ..crate::ui::Screen::of(session.editor())
+                };
+                crate::ui::render(frame, &screen);
+            })
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        let row = |y: u16| -> String { (0..60).map(|x| buffer[(x, y)].symbol()).collect() };
+        let date = |y| row(y).chars().take(10).collect::<String>();
+        assert!(
+            row(1).starts_with(&format!("{} yked ", date(1))),
+            "{}",
+            row(1)
+        );
+        assert!(date(1).starts_with("20"), "{}", row(1));
+        assert!(
+            row(2).trim_start().starts_with("2"),
+            "the typed line: {}",
+            row(2)
+        );
+        assert!(
+            row(3).contains(" t ") && row(3).contains("TWO"),
+            "{}",
+            row(3)
+        );
+
+        type_keys(&mut session, " ghB");
+        assert!(session.annotations().is_empty(), "again: hidden");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn changes_roll_back_from_the_editor_and_the_diff_viewer() {
+        let committed = "a\nb\nc\nd\ne\n";
+        let dir = crate::testing::git_repository("roll-back", &[("f.txt", committed)]);
+        let session_on = |keys_typed: &str| {
+            let editor = Editor::for_test(Buffer::open(&dir.join("f.txt")).unwrap());
+            let mut session = Session::new(editor)
+                .with_project(ProjectTree::open(&dir).unwrap())
+                .with_git();
+            session.wait_for_background();
+            for key in keys(&format!("<Esc>{keys_typed}")) {
+                session.handle_key(key);
+            }
+            session
+        };
+        let text = |session: &Session| session.editor().buffer().text();
+        // B on line 2, a new line after d, e deleted
+        let edits = "jccB<Esc>jjoNEW<Esc>jdd";
+        assert_eq!(text(&session_on(edits)), "a\nB\nc\nd\nNEW");
+
+        // the change under the cursor only, as one undo step
+        let session = session_on(&format!("{edits}ggj ghr"));
+        assert_eq!(text(&session), "a\nb\nc\nd\nNEW");
+        let session = session_on(&format!("{edits}ggj ghru"));
+        assert_eq!(text(&session), "a\nB\nc\nd\nNEW");
+        // every change
+        assert_eq!(text(&session_on(&format!("{edits} ghR"))), "a\nb\nc\nd\ne");
+        let session = session_on("gg ghr");
+        assert_eq!(session.editor().status(), Some("No change at the cursor"));
+
+        // in the viewer: jump to the second change, roll it back, and the view follows
+        let mut session = session_on(&format!("{edits} gd]c]c>>"));
+        assert_eq!(text(&session), "a\nB\nc\nd\ne");
+        assert_eq!(session.diff_view().unwrap().change_count(), 1);
+        for key in keys("q") {
+            session.handle_key(key);
+        }
+        assert_eq!(session.focus(), Focus::Editor);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn only_the_ticked_changes_of_a_file_are_committed() {
+        let committed = "1\n2\n3\n4\n5\n6\n7\n8\n9\n";
+        let dir = crate::testing::git_repository("partial-commit", &[("f.txt", committed)]);
+        let edited = "ONE\n2\n3\n4\n5\n6\n7\n8\nNINE\n";
+        std::fs::write(dir.join("f.txt"), edited).unwrap();
+        let editor = Editor::for_test(Buffer::default());
+        let mut session = Session::new(editor)
+            .with_project(ProjectTree::open(&dir).unwrap())
+            .with_git();
+        session.wait_for_background();
+        // second change out, then commit
+        for key in keys(" gc]c]cx<Tab>Change one<Esc><Esc>c") {
+            session.handle_key(key);
+        }
+        assert_eq!(
+            session.editor().status(),
+            Some("Committed 1 file: Change one")
+        );
+        let at_head = git::run(&dir, &["show", "HEAD:f.txt"]).unwrap();
+        assert_eq!(
+            String::from_utf8(at_head).unwrap(),
+            "ONE\n2\n3\n4\n5\n6\n7\n8\n9\n"
+        );
+        assert_eq!(std::fs::read_to_string(dir.join("f.txt")).unwrap(), edited);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn branches_are_made_and_checked_out_from_the_popup() {
+        let dir = crate::testing::git_repository("branch-popup", &[("a.txt", "main\n")]);
+        let editor = Editor::for_test(Buffer::open(&dir.join("a.txt")).unwrap());
+        let mut session = Session::new(editor)
+            .with_project(ProjectTree::open(&dir).unwrap())
+            .with_git();
+        session.wait_for_background();
+        let type_keys = |session: &mut Session, notation: &str| {
+            for key in keys(notation) {
+                session.handle_key(key);
+            }
+        };
+        let current = |dir: &std::path::Path| {
+            let head = git::run(dir, &["branch", "--show-current"]).unwrap();
+            String::from_utf8(head).unwrap().trim().to_string()
+        };
+
+        // New Branch comes after Update Project, Push and Fetch
+        type_keys(&mut session, "<Esc> gb<C-n><C-n><C-n><CR>topic<CR>");
+        assert_eq!(current(&dir), "topic");
+        assert_eq!(
+            session.editor().status(),
+            Some("Created and checked out 'topic'")
+        );
+        assert!(session.popup().is_none());
+
+        // topic changes a.txt; the open file follows checkouts
+        std::fs::write(dir.join("a.txt"), "topic\n").unwrap();
+        git::run(
+            &dir,
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@example.com",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-qam",
+                "topic",
+            ],
+        )
+        .unwrap();
+        session.editor_mut().reload_changed_files();
+        // filter to main, its actions, Checkout
+        type_keys(&mut session, " gbmain<CR><CR>");
+        assert_eq!(current(&dir), "main");
+        assert_eq!(
+            session.editor().buffer().text(),
+            "main",
+            "the open file reloaded"
+        );
+
+        // local changes in the way: Smart Checkout is offered and carries them across
+        std::fs::write(dir.join("a.txt"), "mine\n").unwrap();
+        std::fs::write(dir.join("b.txt"), "new\n").unwrap();
+        git::run(&dir, &["add", "b.txt"]).unwrap();
+        type_keys(&mut session, " gbtopic<CR><CR>");
+        let Some(Popup::Branches(popup)) = session.popup() else {
+            panic!("the popup asks");
+        };
+        assert!(matches!(
+            popup.stage(),
+            crate::branches::Stage::Confirm { .. }
+        ));
+        type_keys(&mut session, "<Esc>");
+        assert_eq!(current(&dir), "main", "Esc says no");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn an_unmerged_branch_is_deleted_only_when_confirmed() {
+        let dir = crate::testing::git_repository("branch-delete", &[("a.txt", "a\n")]);
+        git::branch::new_branch(&dir, "work", "main").unwrap();
+        std::fs::write(dir.join("a.txt"), "work\n").unwrap();
+        git::run(
+            &dir,
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@example.com",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-qam",
+                "work",
+            ],
+        )
+        .unwrap();
+        git::run(&dir, &["checkout", "-q", "main"]).unwrap();
+        let editor = Editor::for_test(Buffer::default());
+        let mut session = Session::new(editor)
+            .with_project(ProjectTree::open(&dir).unwrap())
+            .with_git();
+        session.wait_for_background();
+        // the work branch's actions: Delete is the last
+        for key in keys("<Esc> gbwork<CR><C-n><C-n><C-n><C-n><C-n><CR>") {
+            session.handle_key(key);
+        }
+        let Some(Popup::Branches(popup)) = session.popup() else {
+            panic!("the popup asks");
+        };
+        assert!(matches!(
+            popup.stage(),
+            crate::branches::Stage::Confirm { .. }
+        ));
+        for key in keys("<CR>") {
+            session.handle_key(key);
+        }
+        assert_eq!(session.editor().status(), Some("Deleted branch 'work'"));
+        let left = git::run(&dir, &["branch", "--list", "work"]).unwrap();
+        assert!(left.is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn update_project_brings_in_their_commits_and_reloads_the_file() {
+        let (mine, theirs) = crate::testing::git_repository_with_remote("session-update");
+        std::fs::write(theirs.join("a.txt"), "ONE\n2\n3\n").unwrap();
+        let identity = [
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@example.com",
+            "-c",
+            "commit.gpgsign=false",
+        ];
+        let mut commit = identity.to_vec();
+        commit.extend(["commit", "-qam", "theirs"]);
+        git::run(&theirs, &commit).unwrap();
+        git::run(&theirs, &["push", "-q"]).unwrap();
+
+        let editor = Editor::for_test(Buffer::open(&mine.join("a.txt")).unwrap());
+        let mut session = Session::new(editor)
+            .with_project(ProjectTree::open(&mine).unwrap())
+            .with_git();
+        session.wait_for_background();
+        for key in keys("<Esc> gu") {
+            session.handle_key(key);
+        }
+        assert_eq!(
+            session.progress().map(|(name, _)| name),
+            Some("Update Project")
+        );
+        session.wait_for_background();
+        assert_eq!(
+            session.editor().status(),
+            Some("Updated: 1 commit from origin/main")
+        );
+        assert_eq!(session.editor().buffer().line(0).to_string(), "ONE");
+        crate::testing::clean_up_remote(&mine);
+    }
+
+    #[test]
+    fn a_merge_stops_at_conflicts_which_are_resolved_and_committed() {
+        let dir = crate::testing::git_repository("resolve", &[("a.txt", "a\nb\nc\n")]);
+        let identity = [
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@example.com",
+            "-c",
+            "commit.gpgsign=false",
+        ];
+        let commit_all = |message: &str| {
+            let mut args = identity.to_vec();
+            args.extend(["commit", "-qam", message]);
+            git::run(&dir, &args).unwrap();
+        };
+        git::branch::new_branch(&dir, "other", "main").unwrap();
+        std::fs::write(dir.join("a.txt"), "a\nTHEIRS\nc\n").unwrap();
+        commit_all("theirs");
+        git::run(&dir, &["checkout", "-q", "main"]).unwrap();
+        std::fs::write(dir.join("a.txt"), "a\nYOURS\nc\n").unwrap();
+        commit_all("yours");
+
+        let editor = Editor::for_test(Buffer::open(&dir.join("a.txt")).unwrap());
+        let mut session = Session::new(editor)
+            .with_project(ProjectTree::open(&dir).unwrap())
+            .with_git();
+        session.wait_for_background();
+        let type_keys = |session: &mut Session, notation: &str| {
+            for key in keys(notation) {
+                session.handle_key(key);
+            }
+        };
+        // the other branch's actions: Merge is the third
+        type_keys(&mut session, "<Esc> gbother<CR><C-n><C-n><CR>");
+        let Some(Popup::Conflicts(conflicts)) = session.popup() else {
+            panic!("the Conflicts dialog opens by itself");
+        };
+        assert_eq!(conflicts.files(), [dir.join("a.txt")]);
+
+        // merge window: the conflict is current; take yours, then theirs too, and save
+        type_keys(&mut session, "<CR>");
+        assert_eq!(session.input_mode(), Mode::MergeView);
+        assert_eq!(session.merge_view().unwrap().unresolved_count(), 1);
+        type_keys(&mut session, "<C-s>");
+        assert!(
+            session.merge_view().is_some(),
+            "not saved while a conflict is left"
+        );
+        type_keys(&mut session, ">><lt><lt><C-s>");
+        assert!(session.merge_view().is_none());
+        assert_eq!(
+            std::fs::read_to_string(dir.join("a.txt")).unwrap(),
+            "a\nYOURS\nTHEIRS\nc\n"
+        );
+        assert_eq!(
+            session.editor().buffer().line(2).to_string(),
+            "THEIRS",
+            "reloaded"
+        );
+
+        // nothing left: the Commit dialog, its message the merge's
+        let panel = session.commit_panel().expect("the Commit dialog opens");
+        assert!(
+            panel
+                .message_box()
+                .text()
+                .starts_with("Merge branch 'other'")
+        );
+        type_keys(&mut session, "c");
+        let parents = git::run(&dir, &["rev-list", "--parents", "-n1", "HEAD"]).unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&parents).split_whitespace().count(),
+            3
+        );
+        assert_eq!(git::merge::operation(&dir), git::merge::Operation::Other);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn text_copied_in_the_commit_message_pastes_in_the_editor() {
+        let dir = crate::testing::git_repository("message-copy", &[("a.txt", "a\n")]);
+        std::fs::write(dir.join("a.txt"), "b\n").unwrap();
+        let editor = Editor::for_test(Buffer::default());
+        let mut session = Session::new(editor).with_git();
+        session.wait_for_background();
+        for key in keys(" gc<Tab>Fix parser<Esc>") {
+            session.handle_key(key);
+        }
+        assert_eq!(session.cursor_mode(), Mode::Normal, "a block cursor");
+        assert_eq!(session.input_mode(), Mode::CommitMessage);
+        // copy "parser", leave the message and the dialog, paste in the editor
+        for key in keys("bvey<Esc><Esc>P") {
+            session.handle_key(key);
+        }
+        assert!(session.commit_panel().is_none());
+        assert_eq!(session.editor().buffer().text(), "parser");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn the_commit_window_needs_a_repository() {
+        let mut session = Session::new(Editor::for_test(Buffer::default()));
+        for key in keys(" gc") {
+            session.handle_key(key);
+        }
+        assert!(session.commit_panel().is_none());
+        assert_eq!(
+            session.editor().status(),
+            Some("Commit: not in a git repository")
+        );
+    }
+
+    #[test]
+    fn clicking_in_another_window_focuses_it() {
+        let mut session = Session::new(Editor::for_test(Buffer::from_text("ab\ncd")));
+        session.handle_key(Key::ctrl('w'));
+        session.handle_key(Key::char('v'));
+        let left = session.editor().layout().windows()[0];
+        let at = MouseTarget::Text(left, crate::text::Position::new(1, 1));
+        session.handle_mouse(MouseKind::Press, at, Instant::now(), 10);
+        assert_eq!(session.editor().active_window(), left);
+        assert_eq!(
+            session.editor().cursor().pos,
+            crate::text::Position::new(1, 1)
+        );
+    }
+
+    #[test]
+    fn the_tree_keeps_its_state_while_hidden() {
+        let (session, root) = on_folder("keep", "l e e");
+        assert_eq!(session.project().unwrap().entries().len(), 3);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    fn text(line: usize, col: usize) -> MouseTarget {
+        MouseTarget::Text(1, crate::text::Position::new(line, col))
+    }
+
+    /// A session on `text` after the mouse events, each `ms` milliseconds after the first.
+    fn after_mouse(text: &str, events: &[(MouseKind, MouseTarget, u64)]) -> Session {
+        let mut session = Session::new(Editor::for_test(Buffer::from_text(text)));
+        let start = Instant::now();
+        for &(kind, target, ms) in events {
+            session.handle_mouse(kind, target, start + Duration::from_millis(ms), 10);
+        }
+        session
+    }
+
+    #[test]
+    fn dragging_the_trees_edge_resizes_it() {
+        use MouseKind::*;
+        let (mut session, root) = on_folder("resize", "");
+        let width = |session: &Session| session.project().unwrap().width();
+        let start = Instant::now();
+        let mut mouse = |kind, target| session.handle_mouse(kind, target, start, 10);
+        mouse(Press, MouseTarget::TreeEdge(31));
+        mouse(Drag, MouseTarget::TreeEdge(44));
+        mouse(Release, MouseTarget::TreeEdge(44));
+        assert_eq!(width(&session), 45, "the edge follows the mouse");
+        let mut mouse = |kind, target| session.handle_mouse(kind, target, start, 10);
+        mouse(Press, MouseTarget::TreeEdge(44));
+        mouse(Drag, MouseTarget::TreeEdge(2));
+        mouse(Release, MouseTarget::TreeEdge(2));
+        assert_eq!(width(&session), 16, "never narrower than that");
+        let mut mouse = |kind, target| session.handle_mouse(kind, target, start, 10);
+        mouse(Drag, MouseTarget::TreeEdge(30));
+        assert_eq!(width(&session), 16, "a drag that didn't start on the edge");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn dragging_selects_text_in_visual_mode() {
+        use MouseKind::*;
+        let session = after_mouse(
+            "hello world\nsecond",
+            &[
+                (Press, text(0, 2), 0),
+                (Drag, text(0, 5), 10),
+                (Drag, text(1, 3), 20),
+                (Release, text(1, 3), 30),
+            ],
+        );
+        assert_eq!(session.editor().mode(), Mode::Visual);
+        assert_eq!(
+            session.editor().selection(),
+            Some(crate::vim::Range::Chars {
+                start: crate::text::Position::new(0, 2),
+                end: crate::text::Position::new(1, 4),
+            })
+        );
+    }
+
+    #[test]
+    fn a_click_moves_the_cursor_and_ends_a_selection() {
+        use MouseKind::*;
+        let session = after_mouse(
+            "hello world",
+            &[
+                (Press, text(0, 0), 0),
+                (Drag, text(0, 4), 10),
+                (Release, text(0, 4), 20),
+                (Press, text(0, 8), 1000),
+            ],
+        );
+        assert_eq!(session.editor().mode(), Mode::Normal);
+        assert_eq!(session.editor().cursor().pos.col, 8);
+        // a press without a drag selects nothing
+        assert!(
+            after_mouse("ab", &[(Press, text(0, 1), 0), (Release, text(0, 1), 10)])
+                .editor()
+                .selection()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn a_double_click_selects_the_word() {
+        use MouseKind::*;
+        let events = [
+            (Press, text(0, 7), 0),
+            (Release, text(0, 7), 50),
+            (Press, text(0, 7), 150),
+        ];
+        let session = after_mouse("hello world", &events);
+        assert_eq!(
+            session.editor().selection(),
+            Some(crate::vim::Range::Chars {
+                start: crate::text::Position::new(0, 6),
+                end: crate::text::Position::new(0, 11),
+            })
+        );
+        // too slow, or somewhere else: just two clicks
+        let slow = [(Press, text(0, 7), 0), (Press, text(0, 7), 900)];
+        assert!(
+            after_mouse("hello world", &slow)
+                .editor()
+                .selection()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn the_wheel_scrolls_and_keeps_the_cursor_in_view() {
+        let text: String = (0..30).map(|n| format!("line {n}\n")).collect();
+        let session = after_mouse(&text, &[(MouseKind::ScrollDown, text_target(), 0); 2]);
+        assert_eq!(session.editor().view().viewport.get().top, 6);
+        assert_eq!(session.editor().cursor().pos.line, 6);
+        let session = after_mouse(&text, &[(MouseKind::ScrollUp, text_target(), 0)]);
+        assert_eq!(session.editor().view().viewport.get().top, 0);
+    }
+
+    fn text_target() -> MouseTarget {
+        text(0, 0)
+    }
+
+    #[test]
+    fn a_click_cancels_a_half_typed_command() {
+        let mut session = Session::new(Editor::for_test(Buffer::from_text("abc")));
+        session.handle_key(Key::char('d'));
+        session.handle_mouse(MouseKind::Press, text(0, 2), Instant::now(), 10);
+        session.handle_key(Key::char('l'));
+        assert_eq!(session.editor().buffer().line(0).to_string(), "abc");
+        assert_eq!(session.editor().cursor().pos.col, 2);
+    }
+
+    #[test]
+    fn clicking_the_tree_selects_and_double_clicking_opens() {
+        let (mut session, root) = on_folder("click", "<Esc>");
+        let start = Instant::now();
+        session.handle_mouse(MouseKind::Press, MouseTarget::TreeRow(1), start, 10);
+        assert_eq!(session.focus(), Focus::Project);
+        assert_eq!(session.project().unwrap().selected(), 1);
+        assert!(session.editor().buffer().path().is_none());
+
+        session.handle_mouse(
+            MouseKind::Press,
+            MouseTarget::TreeRow(1),
+            start + Duration::from_millis(100),
+            10,
+        );
+        assert_eq!(open_file(&session).as_deref(), Some("notes.txt"));
+        assert_eq!(session.focus(), Focus::Editor);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn clicking_a_tab_switches_to_it() {
+        let (mut session, root) = on_folder("tabs", "jl<C-h>kll<CR>");
+        assert_eq!(open_file(&session).as_deref(), Some("guide.md"));
+        session.handle_mouse(MouseKind::Press, MouseTarget::Tab(1, 0), Instant::now(), 10);
+        assert_eq!(open_file(&session).as_deref(), Some("notes.txt"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    fn files_popup(session: &Session) -> &crate::search::FileSearch {
+        match session.popup() {
+            Some(Popup::Everywhere(everywhere)) => &everywhere.files,
+            _ => panic!("Search Everywhere is not open"),
+        }
+    }
+
+    #[test]
+    fn leader_space_finds_and_opens_a_file() {
+        let (session, root) = on_folder("search", "<Esc>  guide<CR>");
+        assert!(session.popup().is_none());
+        assert_eq!(open_file(&session).as_deref(), Some("guide.md"));
+        assert_eq!(session.focus(), Focus::Editor);
+
+        let (session, _) = on_folder("search", " ff");
+        assert_eq!(session.focus(), Focus::Popup);
+        assert_eq!(session.input_mode(), Mode::Popup);
+        assert_eq!(files_popup(&session).results().len(), 2);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn typing_in_the_popup_edits_the_query_not_the_text() {
+        let (session, root) = on_folder("query", "jl  notes<BS><BS>tq<C-n><C-p>");
+        assert_eq!(files_popup(&session).query(), "nottq");
+        assert_eq!(session.editor().buffer().line(0).to_string(), "note");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn closing_the_popup_returns_focus_where_it_was() {
+        let (session, root) = on_folder("close", "  x<Esc>");
+        assert!(session.popup().is_none());
+        assert_eq!(session.focus(), Focus::Project);
+        let (session, _) = on_folder("close", "<Esc>  x<C-c>");
+        assert_eq!(session.focus(), Focus::Editor);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn the_mouse_picks_results_and_a_click_outside_closes_the_popup() {
+        let (mut session, root) = on_folder("search-mouse", "  ");
+        let start = Instant::now();
+        session.handle_mouse(MouseKind::Press, MouseTarget::PopupRow(1), start, 10);
+        assert_eq!(files_popup(&session).selected(), 1);
+        session.handle_mouse(
+            MouseKind::Press,
+            MouseTarget::PopupRow(1),
+            start + Duration::from_millis(100),
+            10,
+        );
+        assert_eq!(open_file(&session).as_deref(), Some("notes.txt"));
+
+        let (mut session, _) = on_folder("search-mouse", "  ");
+        session.handle_mouse(MouseKind::Press, MouseTarget::Nothing, start, 10);
+        assert!(session.popup().is_none());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    fn text_popup(session: &Session) -> &FindInFiles {
+        match session.popup() {
+            Some(Popup::Text(find)) => find,
+            _ => panic!("Find in Files is not open"),
+        }
+    }
+
+    /// Types `before`, lets the search finish, then types `after`.
+    fn find_then(session: &mut Session, before: &str, after: &str) {
+        for key in keys(before) {
+            session.handle_key(key);
+        }
+        session.wait_for_background();
+        for key in keys(after) {
+            session.handle_key(key);
+        }
+    }
+
+    #[test]
+    fn find_in_files_jumps_to_the_match() {
+        let (mut session, root) = on_folder("find", "<Esc>");
+        find_then(&mut session, " /guide", "");
+        let find = text_popup(&session);
+        assert_eq!(find.matches().len(), 1);
+        assert_eq!(find.matches()[0].relative, "docs/guide.md");
+
+        find_then(&mut session, "", "<CR>");
+        assert!(session.popup().is_none());
+        assert_eq!(open_file(&session).as_deref(), Some("guide.md"));
+        assert_eq!(session.editor().cursor().pos, Position::new(0, 2));
+        assert!(session.editor().view().center_cursor.get());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn find_in_files_options_and_closing() {
+        let (mut session, root) = on_folder("find-options", "<Esc>");
+        find_then(&mut session, " sgGUIDE", "");
+        assert_eq!(text_popup(&session).matches().len(), 0);
+        find_then(&mut session, "<C-u>guide<M-c>", "");
+        assert!(
+            !text_popup(&session).options().match_case,
+            "Alt is not a key"
+        );
+        find_then(&mut session, "<C-t>", "");
+        assert!(text_popup(&session).options().match_case);
+        assert_eq!(text_popup(&session).matches().len(), 0);
+        find_then(&mut session, "<C-t>", "");
+        assert_eq!(text_popup(&session).matches().len(), 1);
+        find_then(&mut session, "<C-e>", "");
+        assert!(text_popup(&session).options().whole_words);
+        find_then(&mut session, "<C-g>", "");
+        assert!(text_popup(&session).options().regex);
+
+        find_then(&mut session, "", "<Esc>");
+        assert!(session.popup().is_none());
+        assert_eq!(session.focus(), Focus::Editor);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn find_in_files_typing_goes_to_the_query_not_the_text() {
+        let (mut session, root) = on_folder("find-typing", "jl");
+        find_then(&mut session, " /xyz<BS>", "");
+        assert_eq!(text_popup(&session).query(), "xy");
+        assert_eq!(session.editor().buffer().line(0).to_string(), "note");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn replace_all_changes_open_tabs_and_files_on_disk() {
+        let (mut session, root) = on_folder("replace-all", "jl");
+        // notes.txt is open in a tab; docs/guide.md is only on disk
+        std::fs::write(root.join("docs/guide.md"), "note one\nnote two\n").unwrap();
+        find_then(&mut session, " srnote<Tab>memo", "<C-a>");
+        session.wait_for_background();
+        assert_eq!(
+            std::fs::read_to_string(root.join("docs/guide.md")).unwrap(),
+            "memo one\nmemo two\n"
+        );
+        let editor = session.editor();
+        assert_eq!(editor.buffer().line(0).to_string(), "memo");
+        assert!(editor.buffer().is_dirty());
+        assert_eq!(editor.status(), Some("Replaced 3 occurrences in 2 files"));
+        assert!(text_popup(&session).matches().is_empty());
+
+        // the open tab's change is one undo step
+        find_then(&mut session, "<Esc>u", "");
+        assert_eq!(session.editor().buffer().line(0).to_string(), "note");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn replace_changes_only_the_selected_match() {
+        let (mut session, root) = on_folder("replace-one", "<Esc>");
+        std::fs::write(root.join("notes.txt"), "a a a\n").unwrap();
+        find_then(&mut session, " sra<Tab>b", "<C-n><C-r>");
+        session.wait_for_background();
+        assert_eq!(
+            std::fs::read_to_string(root.join("notes.txt")).unwrap(),
+            "a b a\n"
+        );
+        assert_eq!(text_popup(&session).matches().len(), 2);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn search_everywheres_text_tab_finds_and_opens_lines() {
+        let (mut session, root) = on_folder("everywhere-text", "<Esc>");
+        find_then(&mut session, "  guide<Tab>", "");
+        let Some(Popup::Everywhere(everywhere)) = session.popup() else {
+            panic!("Search Everywhere is not open");
+        };
+        assert_eq!(everywhere.tab, crate::popup::EverywhereTab::Text);
+        assert_eq!(everywhere.text.query(), "guide");
+        assert_eq!(everywhere.text.matches().len(), 1);
+
+        find_then(&mut session, "", "<CR>");
+        assert_eq!(open_file(&session).as_deref(), Some("guide.md"));
+        assert_eq!(session.editor().cursor().pos, Position::new(0, 2));
+
+        // and back to Files with the query kept
+        find_then(&mut session, "  guide<Tab><Tab>", "");
+        assert_eq!(files_popup(&session).query(), "guide");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    fn help_popup(session: &Session) -> &Help {
+        match session.popup() {
+            Some(Popup::Help(help)) => help,
+            _ => panic!("the help is not open"),
+        }
+    }
+
+    #[test]
+    fn help_opens_from_the_command_line_and_keys() {
+        for keys in [":help<CR>", ":h<CR>", "<F1>", " sk"] {
+            let mut session = Session::new(Editor::for_test(Buffer::from_text("text")));
+            for key in crate::testing::keys(keys) {
+                session.handle_key(key);
+            }
+            assert_eq!(session.focus(), Focus::Popup, "{keys}");
+            assert_eq!(session.editor().mode(), Mode::Normal, "{keys}");
+            assert!(help_popup(&session).rows().len() > 100, "{keys}");
+        }
+        let (session, root) = on_folder("help", "<F1>");
+        assert!(matches!(session.popup(), Some(Popup::Help(_))));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn typing_in_the_help_filters_it_and_esc_goes_back() {
+        let (mut session, root) = on_folder("help-filter", "<F1>undo");
+        assert_eq!(help_popup(&session).query(), "undo");
+        assert!(help_popup(&session).rows().len() < 20);
+        for key in keys("<Esc>") {
+            session.handle_key(key);
+        }
+        assert!(session.popup().is_none());
+        assert_eq!(session.focus(), Focus::Project);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn quitting_works_from_the_tree() {
+        let (session, root) = on_folder("quit", ":q<CR>");
+        assert!(session.editor().should_quit());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn dot_repeats_the_last_change() {
+        assert_normal(&[
+            ("|a b c d", "dw.", "|c d"),
+            ("|abcd", "x..", "|d"),
+            ("|a\nb\nc", "dd.", "|c"),
+            ("|foo bar", "ciwX<Esc>w.", "X |X"),
+            ("|a\nb", "Ax<Esc>j.", "ax\nb|x"),
+            ("|a\nb", ">>j.", "  a\n|  b"),
+            ("|a\nb", "ox<Esc>.", "a\nx\n|x\nb"),
+            ("|a b c d e f", "d2w.", "|e f"),
+            ("|a b c d e f g h", "d2w3.", "|f g h"),
+            ("|a b c d e f g h", "2d2w.", "|"),
+            ("|a b c", "dwu.", "|b c"),
+            ("|abc", ".", "|abc"),
+            ("|abcdef", "xl.", "b|def"),
+            ("|a\nb\nc\nd", "dd2.", "|d"),
+            ("|a b c", "xwyw.", " | c"),
+            ("|ab\ncd", "vldj.", "\n|"),
+            ("|a1b1c", "df1.", "|c"),
+        ]);
+    }
+
+    #[test]
+    fn counts_are_separated_from_the_keys() {
+        let record = |notation: &str, counts: &[bool]| -> Vec<(Key, bool)> {
+            keys(notation)
+                .into_iter()
+                .zip(counts.iter().copied())
+                .collect()
+        };
+        assert_eq!(
+            split_counts(&record("2d3w", &[true, false, true, false])),
+            Change {
+                keys: keys("dw"),
+                count: Some(6)
+            }
+        );
+        assert_eq!(
+            split_counts(&record("\"a12x", &[false, false, true, true, false])),
+            Change {
+                keys: keys("\"ax"),
+                count: Some(12)
+            }
+        );
+        assert_eq!(
+            split_counts(&record("x", &[false])),
+            Change {
+                keys: keys("x"),
+                count: None
+            }
+        );
+    }
+}

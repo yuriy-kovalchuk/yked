@@ -1,0 +1,328 @@
+# AGENTS.md: working on yked
+
+Read this whole file before changing anything. Follow the steps in order. When a step says
+"run", run it and read the output before going on.
+
+## 1. What yked is
+
+yked is a terminal code editor written in Rust, shipped as one binary.
+
+- **Vim keys.** Normal, Insert, Visual, Visual Line and Command (`:`) modes. Behaviour is copied
+  from **LazyVim** (Neovim with the LazyVim config). Where LazyVim and plain Neovim differ,
+  LazyVim wins.
+- **IDE-style UI.** Project tree on the left, editor tabs on top, split windows, Search
+  Everywhere, Find/Replace in Files, Darcula colours, Nerd Font icons.
+- **Syntax highlighting** with tree-sitter. Every language is a Cargo feature (`lang-*`).
+- **Targets:** macOS arm64, Linux x86_64 and arm64. No Windows, no x86_64 macOS.
+- Git through the installed `git`. Planned (see `PLAN.md`): LSP, DAP.
+
+Other documents:
+
+| File | What it holds |
+|---|---|
+| `README.md` | Supported platforms, prerequisites, build and install. Keep it that short. |
+| `PLAN.md` | What is left: open items per milestone. Remove an item when you finish it. |
+| `COMPLETED.md` | What is built, per milestone. Describe a feature there when you finish it. |
+| `CHANGELOG.md` | What each release changed; its section is the release's notes. |
+| `RULES.md` | The `:help` rule (summarised in section 4 below). |
+| `AGENTS.md` | This file. |
+
+## 2. Hard rules (never break these)
+
+1. **Never commit or push** unless the user asks you to in this conversation. Leave changes in
+   the working tree and tell the user what changed.
+2. **Commit format** (only when asked): `type: short description`, max 72 chars, no scope.
+   Types: `feat fix refactor test docs build ci chore perf style`. Body: bullet points.
+3. **Every behaviour change needs a test.** Bug fix: first write a test that fails, then fix.
+   Never delete, skip or weaken a test to make it pass.
+4. **Every key binding and every `:` command must be in `:help`** (`src/help.rs`). Tests fail
+   if you forget. See section 4.
+5. **`make check` must pass** before you say you are done. It runs `cargo fmt --check`,
+   `cargo clippy -D warnings` and all tests.
+6. **Minimal changes.** Only touch what the task needs. Do not reformat or "improve" other
+   code. Do not add options nobody asked for. Remove code your change made unused.
+7. **No new dependencies** unless the user agrees. Exception: a `tree-sitter-*` grammar crate
+   when adding a language (section 6.4).
+8. **Never touch the user's real clipboard, files or Neovim data** in experiments. Tests use
+   `FakeClipboard` and temp folders (`std::env::temp_dir()`), and delete those folders at the end.
+
+## 3. Commands
+
+If `cargo` is not found, run `source ~/.cargo/env` first.
+
+| Command | Use it to |
+|---|---|
+| `make check` | Lint + all tests. **Run before saying "done".** |
+| `cargo fmt` | Fix formatting (then run `make check` again). |
+| `cargo test NAME` | Run tests whose name contains `NAME`. |
+| `make check-features` | Build each `lang-*` feature alone. Run after touching languages or `#[cfg(feature)]`. |
+| `make build` | Release build into `bin/yked`. |
+| `make run ARGS=path` | Build and open yked on `path`. |
+| `FEATURES=lang-rust,lang-go make build` | Build with only some languages. |
+
+### Releasing
+
+CI (`.github/workflows/ci.yml`) runs `make check`, `make check-features` and builds the three
+binaries on every push to `main` and every PR. A `vX.Y.Z` tag (`v0.1.0-alpha.1` for a
+pre-release) runs `cd.yml`: the same checks, then a signed GitHub Release. Before tagging, move
+`CHANGELOG.md`'s `[Unreleased]` entries under `## [X.Y.Z] - YYYY-MM-DD`: that section is the
+release notes, and a tag without one fails. Only tag or push when the user asks.
+
+## 4. Keep `:help` up to date (most important rule)
+
+`:help` (also `F1`, `<Space>sk`) lists every key and `:` command. It lives in
+`src/help.rs` as the `SECTIONS` table. Each section has a `title`, `intro` lines and `entries`.
+
+**Every time you add, change or remove a key binding or a `:` command, do all of this in the
+same change:**
+
+1. Open `src/help.rs`. Find the section a user would look in (titles: "Start here", "Moving
+   the cursor (motions)", "Changing text", "Files and tabs", "Split windows", "Project tool
+   window", "Commands (type : first)", ...). If none fits, add a new `Section`.
+2. Add or edit an `entry(&["keys", "other keys"], "what it does")`:
+   - Write Ctrl keys spelled out: `Ctrl+R`; a key after one gets a space: `Ctrl+W v`
+     (`Key::sequence_notation` writes them so). Alt likewise: `Alt+X`. Other keys in vim
+     notation: `<Space>`, `<CR>` (Enter), `<Esc>`, `<Tab>`, `<BS>`, `<F1>`. Leader keys start
+     with `<Space>`. (Tests still type keys as `<C-r>`: section 7.)
+   - For a typed argument use `{char}`, `{reg}` or `{path}`: `f{char}`, `:e {path}<CR>`.
+   - In "Commands (type : first)" write commands without `<CR>`: `:close`. Elsewhere add it:
+     `:close<CR>`.
+   - Describe the effect in plain words for someone who never used vim. Keep it short: the
+     help popup must fit in 110 columns (the test `the_help_lists_sections_keys_and_descriptions`
+     draws it).
+3. **New `:` command:** also add its usual short name to `ex::NAMES` in `src/vim/ex.rs`, and
+   increase the array length in its type (`[&str; N]`).
+4. If you changed what a key does, update its old description too. Search for the key:
+   `grep -n '"Ctrl+W v"' src/help.rs`.
+5. Run `cargo test help`. These tests must pass:
+   - `help::tests::every_key_binding_is_in_the_help`: prints every bound key that is missing,
+     as `Mode: keys`. Add each one to the help.
+   - `help::tests::every_command_is_in_the_help_and_every_listed_one_exists`: a name in
+     `ex::NAMES` is missing from the help, or the help names a command that does not exist.
+   - `ex::tests::every_listed_name_is_a_command`.
+
+## 5. How the code is organised
+
+### 5.1 How a key press flows
+
+```
+terminal event (src/app.rs)
+  -> Key                          src/input/key.rs
+  -> Dispatcher                   src/input/mod.rs   counts, registers, operator + motion, f{char}
+  -> Keymap lookup by Mode        src/input/keymap.rs, bindings in src/vim/bindings.rs
+  -> Action(s)                    src/action.rs
+  -> Session::handle_key          src/session.rs     handles focus, tree, popups, `.` repeat
+  -> Editor::apply                src/editor.rs      changes text, cursor, mode, tabs, windows
+  -> ui::render                   src/ui/mod.rs      draws the Editor, never changes it
+```
+
+Rule: **the session handles actions about the project tree, popups and focus; everything
+else goes to `Editor::apply`.** `Editor::apply` has one arm that ignores session-only actions;
+a new session-only action goes in that arm.
+
+### 5.2 Files
+
+| Path | What it does |
+|---|---|
+| `src/main.rs` | Arguments (`yked [FILE | FOLDER...]`), starts `app::run`. |
+| `src/app.rs` | Terminal setup, event loop, mouse event to `MouseTarget`. |
+| `src/session.rs` | Focus (editor / tree / popup), mouse handling, popups, `.` repeat, `:help`. |
+| `src/action.rs` | `Action`, `ProjectAction`, `PopupAction`: everything a key can do. |
+| `src/input/` | `Key`, `Keymap`, `Binding`, `Dispatcher`. |
+| `src/vim/bindings.rs` | **All default key bindings.** One `bind_*` function per area. |
+| `src/vim/ex.rs` | `:` commands: `ExCommand`, `parse`, `NAMES`. |
+| `src/vim/motion/`, `text_object/`, `operator.rs`, `search.rs`, `register.rs`, `indent.rs` | Vim logic. |
+| `src/editor.rs` | `Editor`: mode, registers, search, `apply`, `:` command arms (`fn run`). |
+| `src/editor/document.rs` | `Document` (buffer + syntax) and `View` (cursor, scroll) of one tab. |
+| `src/editor/windows.rs` | Tabs, split windows, opening/closing files, quitting. |
+| `src/editor/preview.rs` | A Markdown tab's preview (`View.preview`): its cursor, selection and copying; drawn by `src/ui/mod.rs` with pages from `src/ui/markdown.rs`. |
+| `src/editor/layout.rs` | The split tree and window rectangles. |
+| `src/editor/edit.rs`, `operate.rs`, `viewport.rs` | Editing, operators, scrolling. |
+| `src/text/` | `Buffer` (rope, undo history, save), `Position`. |
+| `src/syntax/` | Tree-sitter highlighting; `language.rs` is the language list. |
+| `src/project.rs` | Project tree model. |
+| `src/commit.rs` | Commit dialog model (ticks, message, Amend, commit); drawn as a popup by `src/ui/commit.rs`. Its message box (`src/message_box.rs`) is a small `Editor` with its own `Dispatcher`, borrowing the main editor's registers for each key. |
+| `src/branches.rs` | Git Branches popup model (list, a branch's actions, name prompt, confirmations); hands a `Request` to the session, which runs it with `src/git/branch.rs`; drawn by `src/ui/branches.rs`. |
+| `src/conflicts.rs`, `src/merge_view.rs` | Conflicts dialog and three-pane merge window models (with `src/git/merge.rs`: regions, versions, accept, resolve, continue / abort); drawn by `src/ui/conflicts.rs` and `src/ui/merge.rs`. |
+| `src/git_panel.rs` | Git panel model (Branches / Log / Files panes, filter, the selected commit's details; `reload` keeps the selection), with `src/git/log.rs` (log, a commit's files and texts) and `src/git/graph.rs` (lane graph); drawn by `src/ui/git.rs`. Open over the editor while it or what it opened (diff, Commit dialog, popup) has focus. |
+| `src/diff_view.rs` | Side-by-side diff viewer model (rows, scrolling, `]c` jumps); drawn by `src/ui/diff.rs`, which also holds `code_line` (code in syntax colours over a background) and the diff colours. |
+| `src/git/` | Git through the installed `git` command: `run`, `status.rs` (porcelain v2 parser), `diff.rs` (gutter hunks, unified and side-by-side diffs, change blocks, `apply_blocks` for partial commits, all with `similar`), `commit` (through a temporary index), `blame.rs` (git blame at the last commit, following edits with a line diff), `branch.rs` (branch operations), `remote.rs` (Update Project / Push / Fetch as a background `Task`), `GitWatch` (file watcher + worker thread). Tests use `testing::git_repository` and `testing::git_repository_with_remote` (a bare remote and a second clone). |
+| `src/search.rs`, `find_in_files.rs`, `popup.rs` | Search Everywhere, Find/Replace in Files. |
+| `src/which_key.rs` | The leader's guide (which-key): short names for leader keys and groups (`LABELS`, `GROUPS`; name a new leader key there), the keys that can follow; drawn by `src/ui/which_key.rs`. |
+| `src/help.rs` | `:help` content and its tests. |
+| `src/ui/` | Drawing: `mod.rs` (windows, text, status), `tabs.rs`, `project.rs`, `search.rs`, `find.rs`, `help.rs`, `theme.rs` (colours), `icons.rs`, `markdown.rs` (the Markdown preview's page, cached per text and width), `start.rs` (the keys an empty window shows; update `HINTS` and its test if those keys change). |
+| `src/clipboard.rs` | System clipboard (pbcopy / wl-copy / xclip). |
+| `src/testing.rs` | Test helpers (section 7). |
+
+### 5.3 Editor state you must know
+
+- **Checked-out document.** The focused tab's document and view live in `Editor.doc` and
+  `Editor.view`. All other documents are in `Editor.docs`, other views in `Editor.windows`.
+  Code in `editor.rs`, `edit.rs` and `operate.rs` only uses `self.doc` / `self.view`.
+  To switch tabs or windows, only use the functions in `windows.rs` (`activate`,
+  `switch_tab`, `focus_window_id`, ...); they keep this consistent. Never swap `doc` by hand.
+- **Modes:** `Mode::Normal, Insert, Command, Visual, VisualLine`. Ten more are keymap layers
+  only: `OperatorPending` (keys after `d`, `c`, `y`), `ProjectTree`, `Popup`, `CommitFiles`, `CommitMessage`, `DiffView`, `MergeView`, `GitPanel`, `GitFilter`, `MarkdownPreview` (Normal mode on a tab showing its Markdown preview).
+- **Clipboard:** the unnamed register is the system clipboard (LazyVim's `unnamedplus`).
+
+## 6. Recipes
+
+Do the steps in order. After the last step, run `make check`.
+
+### 6.1 Bind a key to something that already exists
+
+1. Find the `Action` in `src/action.rs` (or a `Motion` / `TextObject` in `src/vim/`).
+2. **Check that the key is free in that mode:** `grep -n "ctrl('x')" src/vim/bindings.rs`
+   (use your key). Binding the same keys again silently replaces the old binding.
+3. In `src/vim/bindings.rs`, add it in the right `bind_*` function:
+   ```rust
+   keymap.bind(Mode::Normal, &[Key::ctrl('x')], actions([Action::Something]));
+   keymap.bind(Mode::Normal, &chars("gx"), actions([Action::Something]));
+   keymap.bind(Mode::Normal, &[Key::char(LEADER), Key::char('x')], actions([Action::Something]));
+   ```
+   `Key::char('a')`, `Key::ctrl('a')`, `Key::plain(KeyCode::Enter)`.
+   Use `Binding::Repeat(action)` instead of `actions([...])` if a count should repeat it (`3L`).
+4. Add a test (section 7) that types the key and checks the result.
+5. Add it to `:help` (section 4).
+
+### 6.2 Add a new action (new behaviour on a key)
+
+1. Add a variant to `Action` in `src/action.rs` with a `///` comment naming its keys.
+2. Implement it:
+   - Editor behaviour (text, cursor, tabs, windows): add an arm in `Editor::apply`
+     (`src/editor.rs`) that calls a method. Put the method in the file that matches its topic
+     (`edit.rs`, `operate.rs`, `windows.rs`, ...).
+   - Tree, popup or focus behaviour: add an arm in `Session::handle_key` (`src/session.rs`)
+     and add the variant to the "session owns these" arm in `Editor::apply`.
+3. Bind it (section 6.1, steps 2 and 3).
+4. Tests: editor behaviour in the `tests` module of the file you changed; session behaviour in
+   `src/session.rs` tests.
+5. `:help` (section 4). `COMPLETED.md`: describe it under the right milestone; remove it from `PLAN.md` if listed there.
+
+### 6.3 Add a `:` command
+
+1. `src/vim/ex.rs`: add an `ExCommand` variant with a `///` comment.
+2. In `parse`, add its spellings: `"clo" | "close" => ExCommand::Close,`. If it takes an
+   argument, `return Ok(...)` early like `"e" | "edit"` does; otherwise trailing text is an error.
+3. Add its short name to `NAMES` and increase the array length.
+4. Add a parse test in `ex.rs` tests.
+5. Carry it out in `Editor::run` (`src/editor.rs`). If the session must handle it (it opens a
+   popup, like `:help`), catch it in `Session::handle_key` the way `ExCommand::Help` is caught,
+   and leave an empty arm with a comment in `Editor::run`.
+6. Test the behaviour: `editor_after(Buffer::from_text("a"), ":close<CR>")`.
+7. `:help` (section 4): an entry in "Commands (type : first)".
+
+### 6.4 Add syntax highlighting for a language
+
+Example: adding Lua. Replace `lua` / `Lua` with your language.
+
+1. Find the grammar crate on crates.io: usually `tree-sitter-lua`. It must work with the
+   `tree-sitter` version in `Cargo.toml` (0.27). Check its dependencies on crates.io.
+2. `Cargo.toml`:
+   - In `[dependencies]` (keep alphabetical order):
+     `tree-sitter-lua = { version = "X.Y.Z", optional = true }`
+   - In `[features]`: `lang-lua = ["dep:tree-sitter-lua"]`
+   - Add `"lang-lua"` to the `default` list.
+3. Run `cargo build`. Then find the names the crate exports:
+   `grep -n "pub const" ~/.cargo/registry/src/*/tree-sitter-lua-*/bindings/rust/lib.rs`
+   You need the language (usually `LANGUAGE`) and the highlight query (usually
+   `HIGHLIGHTS_QUERY`, sometimes `HIGHLIGHT_QUERY`). Note an injections query if there is one.
+4. `src/syntax/language.rs`, in `all()`, add (alphabetical order is not required; put it at
+   the end):
+   ```rust
+   #[cfg(feature = "lang-lua")]
+   Language {
+       name: "Lua",
+       aliases: &[],
+       extensions: &["lua"],
+       grammar: || tree_sitter_lua::LANGUAGE.into(),
+       highlights: &[tree_sitter_lua::HIGHLIGHTS_QUERY],
+       injections: "",
+       later_rules_win: false,
+   },
+   ```
+   - `aliases`: other names used after a Markdown code fence (```` ```sh ````).
+   - `injections`: the crate's injections query, or `""`.
+   - `later_rules_win`: `true` only if the crate's queries were written for Neovim
+     (nvim-treesitter style, where the last matching rule wins). If highlighting looks wrong
+     (e.g. everything is one colour), try flipping it.
+   - If the crate has no highlight query, stop and ask the user.
+5. Highlight names: `src/ui/theme.rs` `STYLES` maps names (`keyword`, `string`, `function`,
+   `property`, ...) to colours; the longest prefix wins. Only add a new name there if the
+   language uses a name that is not covered and the user wants it coloured. Increase the array
+   length if you do.
+6. Icon: `src/ui/icons.rs`, add `("lua", Icon("\u{e620}", Color::Rgb(0x51, 0xa0, 0xcf)))` to
+   `BY_EXTENSION` (Nerd Font glyph code, colour of the language logo) and increase the array
+   length.
+7. Test in `src/syntax/mod.rs` tests, like `yaml_keys_are_properties_and_values_strings`:
+   ```rust
+   #[test]
+   fn lua_keywords_and_strings() {
+       let (buffer, syntax) = highlighted("x.lua", "local s = \"hi\"");
+       let spans = syntax.highlights(&buffer, 0..1);
+       assert_eq!(name_at(&spans, 0, 0), Some("keyword"));
+       assert_eq!(name_at(&spans, 0, 10), Some("string"));
+   }
+   ```
+   `name_at(&spans, line, col)` gives the highlight name at a char (0-based). If you are not
+   sure what name a rule gives, print `spans` once with `dbg!` and then write the assertion.
+   `every_language_parses_and_its_rules_compile` already checks that the queries compile.
+8. Run `make check` and `make check-features` (must build with only `lang-lua` too).
+9. `COMPLETED.md`: note the language.
+
+### 6.5 Add a file icon only
+
+`src/ui/icons.rs`: exact file names go in `BY_NAME`, extensions (lowercase) in
+`BY_EXTENSION`. Increase the array length. Glyphs are Nerd Font code points.
+
+### 6.6 Add a motion, text object or operator
+
+- Motion: a variant in `Motion` (`src/vim/motion/mod.rs`), its logic in the matching file
+  there, a binding in `bind_motions` (it then works alone, after operators and in Visual mode).
+- Text object: `src/vim/text_object/`, bound in `bind_operator_pending` and Visual mode.
+- Test with `assert_normal` (section 7). Compare with LazyVim behaviour, including the cursor
+  position after the command, and counts (`3w`, `d2w`).
+
+### 6.7 UI changes
+
+- Drawing code only reads state. The one exception: `View.viewport` and `center_cursor`
+  are `Cell`s that drawing updates to keep the cursor visible.
+- Colours are constants at the top of each `src/ui/*.rs` file; Darcula palette.
+- Mouse: `ScreenLayout` records where things were drawn; `target_at` turns a click into a
+  `MouseTarget`. If you draw something clickable, record it there.
+- Test drawing with ratatui's `TestBackend`: see `screen()` and `layout_of()` in
+  `src/ui/mod.rs` tests.
+
+## 7. Writing tests
+
+Test helpers are in `src/testing.rs`. Keys are written in vim notation:
+`<Esc> <CR> <BS> <Del> <Tab> <lt> <F1> <C-x> <M-x>`. **A space is a literal `' '`**
+(there is no `<Space>` in tests): `" e"` is `<Space>e`.
+
+```rust
+// text with | as the cursor, keys, expected text and cursor; must end in Normal mode
+assert_normal(&[("a|bc", "x", "a|c"), ("|ab cd", "dw", "|cd")]);
+
+// any mode: returns (marked text, mode)
+assert_eq!(type_keys("|ab", "ix"), ("x|ab".to_string(), Mode::Insert));
+
+// full editor state after keys
+let editor = editor_after(Buffer::from_text("a\nb"), "<C-w>vjx");
+assert_eq!(editor.layout().windows().len(), 2);
+```
+
+- Session tests (tree, popups, focus, mouse) are in `src/session.rs`: `on_folder(name, keys)`
+  creates a temp project; `after_mouse(text, events)` replays mouse events.
+- Files on disk: create a folder under `std::env::temp_dir()` with the process id in its
+  name, and `remove_dir_all` it at the end.
+- Name tests after the behaviour: `closing_a_tab_activates_its_neighbour`.
+
+## 8. Before you say "done"
+
+1. `make check` passes (if formatting fails, run `cargo fmt`, then `make check` again).
+2. If you touched languages or features: `make check-features` passes.
+3. New/changed keys and `:` commands are in `src/help.rs`; new commands in `ex::NAMES`.
+4. `COMPLETED.md` (and `PLAN.md`) updated if a feature was finished.
+5. Read your own diff (`git diff`): no debug prints, no unused code, no unrelated changes.
+6. Tell the user: what changed, which keys/commands, what you tested, anything skipped or
+   uncertain. **Do not commit** unless they asked.

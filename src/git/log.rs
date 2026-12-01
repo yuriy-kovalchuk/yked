@@ -43,6 +43,7 @@ pub fn log(
     limit: usize,
 ) -> io::Result<Vec<Commit>> {
     let max_count = format!("--max-count={limit}");
+    let branch = branch.map(super::revision).transpose()?;
     let format = format!("--format=%H{FIELD}%P{FIELD}%an{FIELD}%ad{FIELD}%D{FIELD}%s");
     let mut args = vec![
         "log",
@@ -179,6 +180,17 @@ mod tests {
     use super::*;
     use crate::git::branch;
     use crate::testing::{commit_all, git_repository};
+
+    #[test]
+    fn a_branch_named_like_an_option_writes_no_file() {
+        let dir = git_repository("log-option", &[("a.txt", "1\n")]);
+        let written = dir.join("written.log");
+        let name = format!("--output={}", written.display());
+        crate::git::run(&dir, &["update-ref", &format!("refs/heads/{name}"), "HEAD"]).unwrap();
+        assert!(log(&dir, None, Some(&name), PAGE).is_err());
+        assert!(!written.exists(), "git wrote the file");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn the_log_lists_every_branch_with_parents_refs_and_files() {

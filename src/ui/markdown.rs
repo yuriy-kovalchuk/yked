@@ -859,7 +859,7 @@ fn decode_entities(text: &str) -> String {
 }
 
 /// The columns of a table too wide for `room`: narrow columns keep their width, the others
-/// share what is left equally.
+/// share what is left equally, each at least 2 columns.
 fn share_out(widths: &[usize], room: usize) -> Vec<usize> {
     let mut order: Vec<usize> = (0..widths.len()).collect();
     order.sort_by_key(|&column| widths[column]);
@@ -867,7 +867,8 @@ fn share_out(widths: &[usize], room: usize) -> Vec<usize> {
     let mut left = room;
     for (taken, &column) in order.iter().enumerate() {
         let share = left / (widths.len() - taken);
-        shared[column] = widths[column].min(share).max(1);
+        // never below 2 columns, so a wide char (日) still fits
+        shared[column] = widths[column].min(share.max(2));
         left = left.saturating_sub(shared[column]);
     }
     shared
@@ -1293,6 +1294,10 @@ mod tests {
                 "long │ wide │ 12345"
             ]
         );
+        // squeezed hard, a column still has room for one wide char
+        let text = "| 日本 | x |\n|---|---|\n";
+        let lines = rendered(text, 4);
+        assert!(lines[0].contains('日'), "{lines:?}");
         // too wide: narrow columns keep their width, the others wrap in what is left
         let text = "| id | text |\n|---|---|\n| 1 | one two three four |\n";
         assert_eq!(

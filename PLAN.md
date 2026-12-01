@@ -48,6 +48,25 @@ start the next one until `make check` is green. What is already built is in `COM
 - Gutter breakpoints, Debug tool window (Frames, Variables, Watches), step toolbar, inline values.
 - → verify: fake-adapter integration test; manual sessions with codelldb and delve.
 
+## Security and robustness (from the 2026-12-01 review)
+
+- Bracketed paste: enable it on start and after `Ctrl+Z`, disable it on exit, and handle
+  `Event::Paste` so a paste is text, not keystrokes (`dd:wq<CR>` pasted in Normal mode now
+  edits and saves). Insert it literally in Insert mode, the command line, popups and the
+  commit message; decide what Normal / Visual do (refuse, or put it as `p` would).
+- Ask before a click on a web link opens the browser ("Open https://…?"), as lazygit and
+  VS Code do; `gx` / `<CR>` could open without asking.
+- Trusted folders: user-started git actions (Commit, Roll Back, Update Project, Smart
+  Checkout, Fetch / Push) still run the repository's hooks (`core.hooksPath`), `.gitattributes`
+  filters (`filter.*.smudge`) and `core.sshCommand`. Ask once per folder before git runs
+  there, or warn when the local config sets any of these.
+- The git watcher watches the whole repository recursively and status lists every untracked
+  file: narrow it (skip ignored folders such as `target/`), and measure on a big repository.
+- The Markdown preview rebuilds a rope of the whole page on each motion key: cache it until
+  the page is drawn again.
+- Crash recovery: `panic = "abort"` loses unsaved work; keep a swap / recovery file per
+  modified buffer and offer it on the next start.
+
 ## Working rules
 
 - Tests come with every behavior change; the vim test table is the safety net.

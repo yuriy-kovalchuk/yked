@@ -453,6 +453,24 @@ impl Editor {
         });
     }
 
+    /// Saves the open file `path` if it has unsaved changes, before git works on it; other
+    /// files are left as they are.
+    pub fn save_file(&mut self, path: &Path) {
+        if self.doc.is_file(path) {
+            self.doc.buffer.commit_change(self.view.change_start);
+        }
+        let mut failures = Vec::new();
+        let documents = std::iter::once(&mut self.doc).chain(self.docs.values_mut());
+        for doc in documents.filter(|doc| doc.buffer.is_dirty() && doc.is_file(path)) {
+            if let Err(error) = doc.buffer.save() {
+                failures.push(format!("{}: {error}", doc.name()));
+            }
+        }
+        if !failures.is_empty() {
+            self.status = Some(format!("save failed: {}", failures.join(", ")));
+        }
+    }
+
     /// `:q`: closes this window while there are others (its tabs move on), else closes this
     /// file, so the editor stays open; only an empty editor quits. `force` drops changes.
     pub(super) fn quit(&mut self, force: bool) {

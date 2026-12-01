@@ -75,6 +75,8 @@ fn git(dir: &Path, args: &[&str]) -> Command {
     command.env("GIT_TERMINAL_PROMPT", "0");
     command
         .arg("--no-optional-locks")
+        // an opened repository's own config must not run a program on every status read
+        .args(["-c", "core.fsmonitor=false"])
         .arg("-C")
         .arg(dir)
         .args(args);
@@ -94,6 +96,17 @@ fn output(output: Output) -> io::Result<Vec<u8>> {
         };
         Err(io::Error::other(message))
     }
+}
+
+/// A branch or revision name taken from the repository, refused when git would read it as an
+/// option (`--exec=…`, `--output=…`): such a branch can come with an ordinary clone.
+pub fn revision(name: &str) -> io::Result<&str> {
+    if name.starts_with('-') {
+        return Err(io::Error::other(format!(
+            "'{name}' starts with '-', which git would read as an option"
+        )));
+    }
+    Ok(name)
 }
 
 /// The top folder of the repository holding `dir`, if it is in one.
@@ -386,6 +399,21 @@ mod tests {
     fn committed_text(dir: &Path, name: &str) -> String {
         let text = run(dir, &["show", &format!("HEAD:{name}")]).unwrap();
         String::from_utf8(text).unwrap()
+    }
+
+    #[test]
+    fn an_opened_repositorys_config_cannot_run_a_program_on_status() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = repository("fsmonitor", &[("a.txt", "a\n")]);
+        let marker = dir.join(".git/ran");
+        let hook = dir.join(".git/monitor.sh");
+        let script = format!("#!/bin/sh\ntouch '{}'\n", marker.display());
+        std::fs::write(&hook, script).unwrap();
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        run(&dir, &["config", "core.fsmonitor", hook.to_str().unwrap()]).unwrap();
+        status(&dir).unwrap();
+        assert!(!marker.exists(), "core.fsmonitor ran");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

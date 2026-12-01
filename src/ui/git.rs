@@ -7,6 +7,8 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Clear, Paragraph};
 
+use unicode_width::UnicodeWidthStr;
+
 use super::{SELECTION_STYLE, branches, theme};
 use crate::git::graph::Cell as GraphCell;
 use crate::git::log::Commit;
@@ -147,8 +149,8 @@ fn render_log(frame: &mut Frame, panel: &GitPanel, area: Rect) {
     };
     let rows = header(frame, area, &title, has_focus);
     if panel.is_filtering {
-        let column =
-            (format!(" {log}  / ").chars().count() + panel.filter().chars().count()) as u16;
+        // in screen columns: a wide char (日) takes two
+        let column = format!(" {log}  / {}", panel.filter()).width() as u16;
         frame.set_cursor_position((area.x + column.min(area.width - 1), area.y));
     }
     // keep the selection in view, moving as little as possible
@@ -301,6 +303,34 @@ mod tests {
         assert!(row(2).contains("a.txt"), "the merge's file");
         assert!(row(height - 4).contains("u Update"), "{}", row(height - 4));
         assert!(row(height - 4).contains("Space this branch only"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn the_filter_cursor_follows_a_wide_branch_name() {
+        let dir = git_repository("git-panel-wide", &[("a.txt", "1\n")]);
+        crate::git::branch::new_branch(&dir, "日本", "main").unwrap();
+        let mut panel = GitPanel::open(&dir, None).unwrap();
+        let rows = panel.branches.rows();
+        let at = rows
+            .iter()
+            .position(|row| {
+                matches!(row, crate::branches::Row::Branch(index)
+                    if panel.branches.branch(*index).name == "日本")
+            })
+            .unwrap();
+        panel.branches.select(at);
+        panel.toggle_branch_filter().unwrap();
+        panel.start_filter();
+        panel.type_char('x');
+        let mut terminal = Terminal::new(TestBackend::new(140, 12)).unwrap();
+        terminal
+            .draw(|frame| render(frame, &panel, frame.area()))
+            .unwrap();
+        let cursor = terminal.get_cursor_position().unwrap();
+        let screen = terminal.backend().buffer();
+        // the typed x is just left of the cursor
+        assert_eq!(screen[(cursor.x - 1, cursor.y)].symbol(), "x");
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

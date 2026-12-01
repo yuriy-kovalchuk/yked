@@ -46,6 +46,23 @@ refuses a tag with no section or an empty one rather than publishing notes nobod
 - **Commits run in the background**: a slow pre-commit hook no longer freezes the screen; the
   status line shows the commit running, and a refused commit keeps the dialog open.
 
+### Security
+
+- Opening a folder no longer runs the program a repository's `core.fsmonitor` names: git runs
+  with `-c core.fsmonitor=false`.
+- A branch named like a git option (`--exec=…`, `--output=…`, which a clone can bring) is
+  refused before rebase, merge, checkout, rename, delete, the Log filter or Update Project.
+- Markdown links open in the browser only for `http`, `https` and `mailto`; file links open
+  only inside the project.
+- The Project tree's New and Rename can't create or move files outside the project.
+
+### Fixed
+
+- Rolling back one file no longer saves every other unsaved file.
+- The Git Log filter's cursor lines up after a branch name with wide characters.
+- A table column squeezed narrow keeps room for a wide character.
+- An unreadable blame time no longer skews the annotations' age colours.
+
 ## [0.1.0-alpha.1] - 2026-11-28
 
 The first alpha: a terminal code editor with vim keys (LazyVim style) and an IDE-style UI, in

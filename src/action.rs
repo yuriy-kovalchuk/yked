@@ -52,12 +52,20 @@ pub enum CommitAction {
     CommitAndPush,
     /// `<CR>`: the selected file in the side-by-side diff viewer.
     ShowDiff,
+    /// `d`: the selected file back to the last commit, once confirmed.
+    RollBack,
     /// `]c` / `[c`: the next or previous change of the previewed file becomes current.
     Chunk {
         forward: bool,
     },
     /// `x`: the current change in or out of the commit (a partial commit of the file).
     ToggleChunk,
+    /// `J` / `K`: the next or previous changed line of the previewed file becomes current.
+    Line {
+        forward: bool,
+    },
+    /// `X`: just the current line in or out of the commit.
+    ToggleLine,
     /// `<C-d>` / `<C-u>`: scrolls the diff preview half a page down or up.
     ScrollPreview {
         down: bool,
@@ -81,6 +89,8 @@ pub enum GitAction {
     Open,
     /// `/`: typing filters the log.
     Filter,
+    /// `<Space>` on a branch: the log shows only it (again: every branch).
+    FilterBranch,
     /// `<CR>` / `<Esc>` while filtering: keep the filter, or clear it.
     StopFilter { is_kept: bool },
     /// `<BS>` while filtering.
@@ -300,6 +310,9 @@ pub enum Action {
     Merge(MergeAction),
     /// Keys in the diff viewer; the session carries these out.
     Diff(DiffAction),
+    /// `gx` / `<CR>` on a Markdown preview: follows the link at the cursor (the session
+    /// carries it out: it opens files and the browser).
+    FollowLink,
     /// `<Space>ghr` / `<Space>ghR`: the change under the cursor, or the whole file, goes back
     /// to the last commit's text (the session carries it out).
     RollBack {

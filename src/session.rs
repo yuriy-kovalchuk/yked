@@ -15,7 +15,7 @@ use crate::action::{
 use crate::branches::{Branches, Request};
 use crate::commit::{self, CommitPanel};
 use crate::conflicts::Conflicts;
-use crate::diff_view::DiffView;
+use crate::diff_view::{DiffView, Right};
 use crate::editor::{Direction, Editor, WindowId};
 use crate::file_dialog::{FileDialog, Request as FileRequest};
 use crate::find_in_files::{self, FindInFiles};
@@ -23,7 +23,7 @@ use crate::git::blame::Blame;
 use crate::git::branch::{self, BranchError};
 use crate::git::merge;
 use crate::git::remote::{Operation, Outcome, Task};
-use crate::git::{self, GitWatch, LineChanges, Status as GitStatus, log};
+use crate::git::{self, FileStatus, GitWatch, LineChanges, Status as GitStatus, log};
 use crate::git_panel::{GitPanel, Pane};
 use crate::help::Help;
 use crate::input::{Dispatcher, Key, Lookup};
@@ -78,6 +78,8 @@ pub enum MouseTarget {
     TreeEdge(u16),
     /// A key in the leader's guide.
     WhichKey(usize),
+    /// The git blame column of a window, beside line `usize`.
+    Annotation(WindowId, usize),
     /// The edge before a window (the divider on its left when `vertical`, otherwise its tab
     /// bar past the tabs), or the column or row `at` a drag of it has reached.
     WindowEdge {
@@ -90,6 +92,8 @@ pub enum MouseTarget {
         row: usize,
         on_tick: bool,
     },
+    /// The tick column of a line (an index into its lines) of the Commit dialog's diff.
+    CommitDiffLine(usize),
     Nothing,
 }
 
@@ -120,6 +124,8 @@ pub struct Session {
     drag_anchor: Option<crate::text::Position>,
     /// Whether the Project tool window's edge is being dragged.
     is_resizing_tree: bool,
+    /// Opens a web link in the browser; tests put in one that only records it.
+    open_url: fn(&str) -> std::io::Result<()>,
     /// The file the Project tool window last showed as current, while it is shown.
     followed: Option<PathBuf>,
     /// The window whose edge (left when true, otherwise top) is being dragged.
@@ -174,6 +180,7 @@ impl Session {
             sequence_started: Instant::now(),
             drag_anchor: None,
             is_resizing_tree: false,
+            open_url: open_in_browser,
             followed: None,
             resizing_window: None,
             last_press: None,
@@ -281,6 +288,10 @@ impl Session {
         blame.follow(buffer.revision(), || format!("{}\n", buffer.text()));
         if is_whole_file {
             self.annotations.insert(path, blame);
+            self.editor.show_message(
+                "Annotations: a click on one shows its commit; newer changes are brighter"
+                    .to_string(),
+            );
             return;
         }
         let message = match blame.line(self.editor.cursor().pos.line) {
@@ -632,6 +643,7 @@ impl Session {
                 Action::OpenConflicts => self.open_conflicts(),
                 Action::Merge(action) => self.merge_action(action),
                 Action::RollBack { whole_file } => self.roll_back(whole_file),
+                Action::FollowLink => self.follow_link(true),
                 Action::Diff(action) => self.diff_action(action),
                 Action::ToggleProject => self.toggle_project(),
                 Action::NextHunk { forward } => self.next_hunk(forward),
@@ -799,6 +811,10 @@ impl Session {
             ) if self.resizing_window == Some((window, vertical)) => {
                 self.editor.drag_window_edge(window, vertical, at);
             }
+            (MouseKind::Press, MouseTarget::Annotation(window, line)) => {
+                self.dispatcher.cancel();
+                self.show_annotated_commit(window, line);
+            }
             (MouseKind::Press, MouseTarget::Branch) => {
                 self.dispatcher.cancel();
                 self.open_branches();
@@ -820,6 +836,14 @@ impl Session {
                 self.move_tree_selection(SCROLL_LINES)
             }
             _ => {}
+        }
+        // a click (not a drag) on a link in a Markdown preview follows it
+        if kind == MouseKind::Release
+            && let MouseTarget::Text(_, pos) = target
+            && self.drag_anchor == Some(pos)
+            && self.editor.is_previewing()
+        {
+            self.follow_link(false);
         }
         if kind == MouseKind::Release {
             self.drag_anchor = None;
@@ -849,6 +873,9 @@ impl Session {
                 } else if is_double_click {
                     self.commit_action(CommitAction::ShowDiff);
                 }
+            }
+            (MouseKind::Press, MouseTarget::CommitDiffLine(index)) => {
+                self.commit.toggle_line_at(index)
             }
             (MouseKind::Press, MouseTarget::Nothing) => self.close_commit(),
             (MouseKind::ScrollUp | MouseKind::ScrollDown, MouseTarget::CommitFile { .. }) => {
@@ -1105,6 +1132,11 @@ impl Session {
                 self.editor.open_files_under(path)
             }
             FileRequest::Create { .. } => Vec::new(),
+            FileRequest::RollBack { .. } => {
+                // git works on files: unsaved edits are saved first, then rolled back too
+                self.editor.save_all();
+                Vec::new()
+            }
         };
         if let Err(error) = request.run() {
             self.editor.show_message(format!("project: {error}"));
@@ -1133,6 +1165,14 @@ impl Session {
                     self.editor.close_open_file(opened);
                 }
                 (format!("Deleted {}", name(path)), None)
+            }
+            FileRequest::RollBack { root, change } => {
+                self.editor.reload_changed_files();
+                if let Ok(status) = git::status(root) {
+                    self.commit.update(&status);
+                }
+                self.commit.refresh_preview(root, true);
+                (format!("Rolled back {}", name(&change.path)), None)
             }
         };
         if let Some(tree) = &mut self.project {
@@ -1224,11 +1264,32 @@ impl Session {
                 let root = self.git.as_ref().map(|git| git.root().to_path_buf());
                 panel.toggle_amend(|| git::last_message(&root?));
             }
+            CommitAction::RollBack => {
+                let (Some(git), Some(change)) = (&self.git, panel.selected_change()) else {
+                    return;
+                };
+                let refusal = match change.status {
+                    FileStatus::Untracked => {
+                        Some("Roll back: an unversioned file has no commit to go back to")
+                    }
+                    FileStatus::Conflict => Some("Roll back: resolve the conflicts first"),
+                    _ => None,
+                };
+                match refusal {
+                    Some(refusal) => self.editor.show_message(refusal.to_string()),
+                    None => {
+                        let dialog = FileDialog::roll_back(change, git.root());
+                        self.open_popup(Popup::File(dialog));
+                    }
+                }
+            }
             CommitAction::Commit => self.start_commit(false),
             CommitAction::CommitAndPush => self.start_commit(true),
             CommitAction::Close => self.close_commit(),
             CommitAction::Chunk { forward } => panel.move_chunk(forward),
             CommitAction::ToggleChunk => panel.toggle_chunk(),
+            CommitAction::Line { forward } => panel.move_line(forward),
+            CommitAction::ToggleLine => panel.toggle_line(),
             CommitAction::ShowDiff => {
                 let (Some(git), Some(change)) = (&self.git, panel.selected_change()) else {
                     return;
@@ -1237,7 +1298,8 @@ impl Session {
                 match git::change_texts(root, change) {
                     Ok((base, current)) => {
                         let title = relative_name(root, &change.path);
-                        let view = DiffView::new(&change.path, title, false, &base, &current);
+                        let right = Right::WorkingTree;
+                        let view = DiffView::new(&change.path, title, right, &base, &current);
                         self.open_diff(view);
                     }
                     Err(reason) => self.editor.show_message(format!("Diff: {reason}")),
@@ -1294,7 +1356,7 @@ impl Session {
         let Some((path, title, base)) = self.edited_file_at_head("Diff") else {
             return;
         };
-        let view = DiffView::new(&path, title, true, &base, &self.edited_text());
+        let view = DiffView::new(&path, title, Right::Editor, &base, &self.edited_text());
         self.open_diff(view);
     }
 
@@ -1372,11 +1434,9 @@ impl Session {
         let Some(view) = &self.diff_view else {
             return;
         };
-        if !view.is_editor {
-            self.editor.show_message(
-                "Roll back: open the file (l) and use <Space>gd to roll back from the editor"
-                    .to_string(),
-            );
+        if view.right == Right::Commit {
+            self.editor
+                .show_message("Roll back: this is a commit; history stays as it is".to_string());
             return;
         }
         let Some(block) = view.current_block() else {
@@ -1384,11 +1444,59 @@ impl Session {
                 .show_message("Roll back: jump to a change first (]c)".to_string());
             return;
         };
+        if view.right == Right::WorkingTree {
+            self.roll_back_on_disk();
+            return;
+        }
         let lines = view.old_lines(block.old.clone()).to_vec();
         self.editor.replace_line_range(block.new.clone(), &lines);
         let current = self.edited_text();
         if let Some(view) = &mut self.diff_view {
             *view = view.with_current(&current);
+        }
+    }
+
+    /// `>>` in the diff viewer opened from the Commit dialog: the current change goes back to
+    /// the last commit's text in the file on disk; open tabs reload and the view follows.
+    fn roll_back_on_disk(&mut self) {
+        let Some(view) = &self.diff_view else {
+            return;
+        };
+        let Some(block) = view.current_block().cloned() else {
+            return;
+        };
+        let lines = view.old_lines(block.old.clone()).to_vec();
+        let path = view.path.clone();
+        // git works on files: unsaved edits are saved first
+        self.editor.save_all();
+        let current = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(error) => {
+                self.editor.show_message(format!("Roll back: {error}"));
+                return;
+            }
+        };
+        if !view_shows(&self.diff_view, &current) {
+            // saving (or another program) changed the file: show it as it is now
+            if let Some(view) = &mut self.diff_view {
+                *view = view.with_current(&current);
+            }
+            self.editor.show_message(
+                "Roll back: the file changed; check the diff and press >> again".to_string(),
+            );
+            return;
+        }
+        let rolled_back = replace_lines(&current, block.new.clone(), &lines);
+        if let Err(error) = std::fs::write(&path, &rolled_back) {
+            self.editor.show_message(format!("Roll back: {error}"));
+            return;
+        }
+        self.editor.reload_changed_files();
+        if let Some(view) = &mut self.diff_view {
+            *view = view.with_current(&rolled_back);
+        }
+        if let Some(root) = self.git_root().map(Path::to_path_buf) {
+            self.commit.refresh_preview(&root, true);
         }
     }
 
@@ -1641,6 +1749,79 @@ impl Session {
         }
     }
 
+    /// The link at a Markdown preview's cursor: a heading on the page (`#usage`), a web
+    /// page (opened in the browser), or a file beside this one (opened in a tab). `is_asked`:
+    /// typed as `gx`, so having no link there is worth saying.
+    fn follow_link(&mut self, is_asked: bool) {
+        let Some(target) = self.editor.preview_link() else {
+            if is_asked {
+                self.editor
+                    .show_message("No link at the cursor".to_string());
+            }
+            return;
+        };
+        if let Some(anchor) = target.strip_prefix('#') {
+            if !self.editor.preview_go_to_anchor(anchor) {
+                self.editor
+                    .show_message(format!("No heading #{anchor} on this page"));
+            }
+            return;
+        }
+        if target.contains("://") || target.starts_with("mailto:") {
+            let message = match (self.open_url)(&target) {
+                Ok(()) => format!("Opened {target}"),
+                Err(error) => format!("Can't open {target}: {error}"),
+            };
+            self.editor.show_message(message);
+            return;
+        }
+        // a file, from this one's folder; what follows # is a heading in it; a wikilink
+        // (`[[Other Page]]`) names a Markdown file without its extension
+        let (file, heading) = match target.split_once('#') {
+            Some((file, heading)) => (file, Some(heading)),
+            None => (target.as_str(), None),
+        };
+        let folder = self
+            .editor
+            .buffer()
+            .path()
+            .and_then(Path::parent)
+            .map(Path::to_path_buf)
+            .unwrap_or_default();
+        let mut path = folder.join(file);
+        if !path.is_file() && path.extension().is_none() {
+            path.as_mut_os_string().push(".md");
+        }
+        if !path.is_file() {
+            self.editor.show_message(format!("No file {file}"));
+            return;
+        }
+        self.editor.open_file(&path);
+        if let Some(heading) = heading {
+            self.editor.preview_at_anchor(heading);
+        }
+    }
+
+    /// A click on an annotation: its commit, selected in the Git panel.
+    fn show_annotated_commit(&mut self, window: WindowId, line: usize) {
+        let buffer = self.editor.window(window).document.buffer();
+        let commit = buffer
+            .path()
+            .and_then(|path| self.annotations.get(path)?.line(line));
+        let Some(hash) = commit.map(|commit| commit.hash.clone()) else {
+            return;
+        };
+        self.open_git(false);
+        let Some(panel) = &mut self.git_panel else {
+            return;
+        };
+        if !panel.select_commit(&hash) {
+            let short = &hash[..hash.len().min(8)];
+            self.editor
+                .show_message(format!("Git: commit {short} isn't in the log"));
+        }
+    }
+
     /// The checked-out branch and commit and how far from its upstream, to tell when the log
     /// changed.
     fn head(&self) -> String {
@@ -1690,6 +1871,11 @@ impl Session {
             }
             GitAction::NextPane => panel.next_pane(),
             GitAction::Filter => panel.start_filter(),
+            GitAction::FilterBranch => {
+                if let Err(error) = panel.toggle_branch_filter() {
+                    self.editor.show_message(format!("Git: {error}"));
+                }
+            }
             GitAction::StopFilter { is_kept } => panel.stop_filter(is_kept),
             GitAction::Backspace => panel.backspace(),
             GitAction::Close => self.focus = Focus::Editor,
@@ -1744,7 +1930,7 @@ impl Session {
                     None => "(nothing before)".to_string(),
                 };
                 let title = relative_name(root, &change.path);
-                let view = DiffView::new(&change.path, title, false, &base, &current)
+                let view = DiffView::new(&change.path, title, Right::Commit, &base, &current)
                     .with_titles(before, commit.short_hash().to_string());
                 self.open_diff(view);
             }
@@ -1921,6 +2107,43 @@ impl Session {
             }
         }
     }
+}
+
+/// Opens `url` with the system's opener (`open` on macOS, `xdg-open` elsewhere), without
+/// waiting for it.
+fn open_in_browser(url: &str) -> std::io::Result<()> {
+    let program = if cfg!(target_os = "macos") {
+        "open"
+    } else {
+        "xdg-open"
+    };
+    let mut child = std::process::Command::new(program)
+        .arg(url)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()?;
+    // reaped when it ends, so it doesn't linger
+    std::thread::spawn(move || child.wait());
+    Ok(())
+}
+
+/// Whether the diff viewer shows `text` on its right side.
+fn view_shows(view: &Option<DiffView>, text: &str) -> bool {
+    view.as_ref().is_some_and(|view| view.shows(text))
+}
+
+/// `text` with lines `range` replaced by `lines`, keeping its line endings (`\r\n` or `\n`)
+/// and whether it ends with one.
+fn replace_lines(text: &str, range: std::ops::Range<usize>, lines: &[String]) -> String {
+    let ending = if text.contains("\r\n") { "\r\n" } else { "\n" };
+    let mut all: Vec<&str> = text.lines().collect();
+    all.splice(range, lines.iter().map(String::as_str));
+    let mut joined = all.join(ending);
+    if !joined.is_empty() && (text.ends_with('\n') || text.is_empty()) {
+        joined.push_str(ending);
+    }
+    joined
 }
 
 /// Separates count digits from the other keys; separate counts multiply, as they do in vim.
@@ -2621,6 +2844,93 @@ mod tests {
     }
 
     #[test]
+    fn double_greater_in_the_commit_dialogs_diff_rolls_back_on_disk() {
+        let committed = "1\n2\n3\n4\n5\n6\n7\n8\n9\n";
+        let dir = crate::testing::git_repository("disk-roll-back", &[("f.txt", committed)]);
+        std::fs::write(dir.join("f.txt"), "ONE\n2\n3\n4\n5\n6\n7\n8\nNINE\n").unwrap();
+        let editor = Editor::for_test(Buffer::open(&dir.join("f.txt")).unwrap());
+        let mut session = Session::new(editor)
+            .with_project(ProjectTree::open(&dir).unwrap())
+            .with_git();
+        session.wait_for_background();
+        // the file's diff from the Commit dialog: the file on disk, not the editor's text
+        for key in keys("<Esc> gc<CR>]c>>") {
+            session.handle_key(key);
+        }
+        let on_disk = std::fs::read_to_string(dir.join("f.txt")).unwrap();
+        assert_eq!(on_disk, "1\n2\n3\n4\n5\n6\n7\n8\nNINE\n");
+        assert_eq!(
+            session.editor().buffer().line(0).to_string(),
+            "1",
+            "the tab reloaded"
+        );
+        assert!(
+            session.diff_view().unwrap().shows(&on_disk),
+            "the view follows"
+        );
+        // back in the dialog, one change is left
+        session.handle_key(Key::char('q'));
+        assert_eq!(
+            session
+                .commit_panel()
+                .unwrap()
+                .preview()
+                .unwrap()
+                .block_count,
+            1
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn replacing_lines_keeps_the_line_endings() {
+        let old = ["a".to_string()];
+        assert_eq!(replace_lines("x\r\ny\r\n", 1..2, &old), "x\r\na\r\n");
+        assert_eq!(
+            replace_lines("x\ny", 1..2, &old),
+            "x\na",
+            "no final line break"
+        );
+        assert_eq!(
+            replace_lines("x\n", 1..1, &old),
+            "x\na\n",
+            "a line put back"
+        );
+    }
+
+    #[test]
+    fn single_lines_of_a_change_are_committed() {
+        let dir = crate::testing::git_repository("line-commit", &[("f.txt", "1\n2\n3\n")]);
+        let edited = "1\nTWO\nnew\n3\n";
+        std::fs::write(dir.join("f.txt"), edited).unwrap();
+        let editor = Editor::for_test(Buffer::default());
+        let mut session = Session::new(editor)
+            .with_project(ProjectTree::open(&dir).unwrap())
+            .with_git();
+        session.wait_for_background();
+        // the change: 2 removed, TWO and new added; »on the removed 2, then down to "new"
+        for key in keys(" gc]cJJX") {
+            session.handle_key(key);
+        }
+        let panel = session.commit_panel().unwrap();
+        assert_eq!(panel.block_tick(0), crate::commit::Tick::Some);
+        // a click on a line's tick column ticks it too: "new" in and out again
+        let line = panel.current_line().unwrap();
+        let click = MouseTarget::CommitDiffLine(line);
+        for _ in 0..2 {
+            session.handle_mouse(MouseKind::Press, click, Instant::now(), 10);
+        }
+        for key in keys("<Tab>Just TWO<Esc><Esc>c") {
+            session.handle_key(key);
+        }
+        session.wait_for_background();
+        let at_head = git::run(&dir, &["show", "HEAD:f.txt"]).unwrap();
+        assert_eq!(String::from_utf8(at_head).unwrap(), "1\nTWO\n3\n");
+        assert_eq!(std::fs::read_to_string(dir.join("f.txt")).unwrap(), edited);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn branches_are_made_and_checked_out_from_the_popup() {
         let dir = crate::testing::git_repository("branch-popup", &[("a.txt", "main\n")]);
         let editor = Editor::for_test(Buffer::open(&dir.join("a.txt")).unwrap());
@@ -2905,6 +3215,191 @@ mod tests {
         assert_eq!(session.editor().status(), Some("Committed 1 file: Fix"));
         assert!(session.commit_panel().is_none(), "committing closes it");
         assert_eq!(git::last_message(&dir).as_deref(), Some("Fix"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn d_in_the_commit_dialog_rolls_a_file_back_once_confirmed() {
+        let dir = crate::testing::git_repository("commit-roll-back", &[("a.txt", "a\n")]);
+        std::fs::write(dir.join("a.txt"), "a2\n").unwrap();
+        std::fs::write(dir.join("new.txt"), "n\n").unwrap();
+        let editor = Editor::for_test(Buffer::open(&dir.join("a.txt")).unwrap());
+        let mut session = Session::new(editor)
+            .with_project(ProjectTree::open(&dir).unwrap())
+            .with_git();
+        session.wait_for_background();
+        let type_keys = |session: &mut Session, notation: &str| {
+            for key in keys(notation) {
+                session.handle_key(key);
+            }
+        };
+        // an unsaved edit in the editor goes too
+        type_keys(&mut session, "<Esc>Ax<Esc> gc");
+        // Esc keeps the changes
+        type_keys(&mut session, "d");
+        assert!(matches!(session.popup(), Some(Popup::File(_))));
+        type_keys(&mut session, "<Esc>");
+        assert_eq!(session.focus(), Focus::Commit);
+        assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "a2\n");
+
+        type_keys(&mut session, "d<CR>");
+        assert_eq!(session.editor().status(), Some("Rolled back a.txt"));
+        assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "a\n");
+        assert_eq!(session.editor().buffer().line(0).to_string(), "a");
+        assert!(!session.editor().buffer().is_dirty());
+        assert_eq!(session.focus(), Focus::Commit, "back in the dialog");
+        let panel = session.commit_panel().unwrap();
+        let names: Vec<_> = panel
+            .rows()
+            .iter()
+            .map(|change| change.path.clone())
+            .collect();
+        assert_eq!(names, [dir.join("new.txt")]);
+
+        // an unversioned file has nothing to go back to
+        type_keys(&mut session, "d");
+        assert!(session.popup().is_none());
+        let status = session.editor().status().unwrap_or_default();
+        assert!(status.contains("unversioned"), "{status}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn clicking_an_annotation_shows_its_commit_in_the_git_panel() {
+        let dir = crate::testing::git_repository("annotation-click", &[("a.txt", "one\n")]);
+        std::fs::write(dir.join("a.txt"), "one\ntwo\n").unwrap();
+        crate::testing::commit_all(&dir, "add two");
+        let editor = Editor::for_test(Buffer::open(&dir.join("a.txt")).unwrap());
+        let mut session = Session::new(editor)
+            .with_project(ProjectTree::open(&dir).unwrap())
+            .with_git();
+        session.wait_for_background();
+        for key in keys("<Esc> ghB") {
+            session.handle_key(key);
+        }
+        let tip = session.editor().status().unwrap_or_default();
+        assert!(tip.contains("a click on one shows its commit"), "{tip}");
+        let window = session.editor().active_window();
+        let target = MouseTarget::Annotation(window, 0);
+        session.handle_mouse(MouseKind::Press, target, Instant::now(), 10);
+        assert_eq!(session.focus(), Focus::Git);
+        let panel = session.git_panel().unwrap();
+        assert_eq!(panel.selected_commit().unwrap().subject, "start");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn space_on_a_branch_limits_the_git_log_to_it() {
+        let dir = crate::testing::git_repository("log-branch", &[("a.txt", "a\n")]);
+        let editor = Editor::for_test(Buffer::default());
+        let mut session = Session::new(editor)
+            .with_project(ProjectTree::open(&dir).unwrap())
+            .with_git();
+        session.wait_for_background();
+        for key in keys("<Esc> gg<Tab><Tab>") {
+            session.handle_key(key);
+        }
+        // down the Branches pane to the first branch
+        while !matches!(
+            session.git_panel().unwrap().branches.selected_row(),
+            Some(crate::branches::Row::Branch(_))
+        ) {
+            session.handle_key(Key::char('j'));
+        }
+        session.handle_key(Key::char(' '));
+        assert_eq!(session.git_panel().unwrap().branch(), Some("main"));
+        session.handle_key(Key::char(' '));
+        assert_eq!(session.git_panel().unwrap().branch(), None);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    thread_local! {
+        static OPENED: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    /// Stands in for the browser: notes what it was asked to open.
+    fn record_url(url: &str) -> std::io::Result<()> {
+        OPENED.with_borrow_mut(|opened| opened.push(url.to_string()));
+        Ok(())
+    }
+
+    #[test]
+    fn links_on_a_markdown_preview_open_pages_headings_and_files() {
+        let dir = std::env::temp_dir().join(format!("yked-links-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let page = "[site](https://x.dev) [b](b.md) [down](#usage)\n\n## Usage\n\ntext\n";
+        std::fs::write(dir.join("a.md"), page).unwrap();
+        std::fs::write(dir.join("b.md"), "# B\n").unwrap();
+        let editor = Editor::for_test(Buffer::open(&dir.join("a.md")).unwrap());
+        let mut session = Session::new(editor);
+        session.open_url = record_url;
+        let type_keys = |session: &mut Session, notation: &str| {
+            for key in keys(notation) {
+                session.handle_key(key);
+            }
+        };
+        // drawing lays the page out and notes where its links are
+        let draw = |session: &Session| {
+            let backend = ratatui::backend::TestBackend::new(60, 12);
+            let mut terminal = ratatui::Terminal::new(backend).unwrap();
+            terminal
+                .draw(|frame| {
+                    crate::ui::render(frame, &crate::ui::Screen::of(session.editor()));
+                })
+                .unwrap();
+        };
+        let page_cursor = |session: &Session| {
+            let editor = session.editor();
+            let content = editor.window(editor.active_window());
+            content.view.preview.as_ref().unwrap().cursor.get()
+        };
+        type_keys(&mut session, "<Tab>");
+        draw(&session);
+
+        type_keys(&mut session, "gx");
+        assert_eq!(OPENED.with_borrow(Vec::clone), ["https://x.dev"]);
+        assert_eq!(session.editor().status(), Some("Opened https://x.dev"));
+        // a heading on the page
+        type_keys(&mut session, "ww<CR>");
+        assert_eq!(page_cursor(&session).line, 2, "at 'Usage'");
+        type_keys(&mut session, "gx");
+        assert_eq!(session.editor().status(), Some("No link at the cursor"));
+        // a click (no drag) on a link follows it
+        let window = session.editor().active_window();
+        let on_site = MouseTarget::Text(window, Position::new(0, 1));
+        let now = Instant::now();
+        session.handle_mouse(MouseKind::Press, on_site, now, 10);
+        session.handle_mouse(MouseKind::Release, on_site, now, 10);
+        assert_eq!(OPENED.with_borrow(Vec::len), 2);
+        // a file beside this one opens in a tab
+        type_keys(&mut session, "wgx");
+        assert_eq!(
+            session.editor().buffer().path(),
+            Some(dir.join("b.md").as_path())
+        );
+
+        // a heading in another file: its page opens there; a wikilink names a .md file
+        let page = "[part](c.md#second-part) [[c]]\n";
+        std::fs::write(dir.join("d.md"), page).unwrap();
+        std::fs::write(dir.join("c.md"), "# C\n\ntext\n\n## Second part\n").unwrap();
+        let open_d = format!(":e {}<CR><Tab>", dir.join("d.md").display());
+        type_keys(&mut session, &open_d);
+        draw(&session);
+        type_keys(&mut session, "gx");
+        let c = dir.join("c.md");
+        assert_eq!(session.editor().buffer().path(), Some(c.as_path()));
+        assert!(session.editor().is_previewing());
+        draw(&session);
+        assert_eq!(page_cursor(&session).line, 5, "at 'Second part'");
+        // back to d.md's tab, which still shows its page: the wikilink at the end
+        type_keys(
+            &mut session,
+            &format!("<Tab>:e {}<CR>", dir.join("d.md").display()),
+        );
+        assert!(session.editor().is_previewing());
+        draw(&session);
+        type_keys(&mut session, "$gx");
+        assert_eq!(session.editor().buffer().path(), Some(c.as_path()));
         std::fs::remove_dir_all(dir).unwrap();
     }
 

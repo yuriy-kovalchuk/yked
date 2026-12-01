@@ -13,9 +13,13 @@ start the next one until `make check` is green. What is already built is in `COM
 
 - Double-Shift for Search Everywhere (needs the kitty keyboard protocol).
 - A Symbols tab in Search Everywhere (with LSP in M8).
-- Markdown preview: images (kitty / iTerm2 graphics), clickable links, table column
-  alignment, more vim motions on the page (`w b gg G`, `/` search), a double click selecting a
-  word, opening the page where the text was.
+- Markdown preview: images (kitty / iTerm2 graphics).
+- Markdown preview: Mermaid diagrams (` ```mermaid ` blocks) drawn as text, behind a `mermaid`
+  feature; a block that can't be drawn stays a code block. Candidates (new dependency: ask
+  first): `mermansi` (MIT/Apache, a library, broad; pins `merman` alphas; check whether it gives
+  plain text or ANSI), `meraid` (MIT, 6 diagram types, but pulls in clap); not `graphs-tui`
+  (AGPL). Or our own renderer: sequence diagrams first, then flowcharts (layered layout).
+  → verify: a set of typical diagrams by eye; `make bloat` for the size it adds.
 - → verify: a manual pass in Ghostty and one other terminal.
 
 ## M5: Git, part 1
@@ -24,18 +28,12 @@ start the next one until `make check` is green. What is already built is in `COM
 
 ## M6: Git, part 2
 
-- Line-level ticking in partial commits.
-- Rolling back from the Commit dialog.
-- `>>` in the diff viewer on the working tree (not only the editor's text).
+- Nothing left.
 
 ## M7: Git, part 3
 
 - Editing the result by hand in the merge window.
 - A three-way view for binary files.
-- A branch filter in the Log.
-- Loading more than 10,000 commits in the Log.
-- Clicking an annotation to show its commit in the Git panel.
-- Colouring annotations by age.
 
 ## M8: LSP (`feature = "lsp"`)
 

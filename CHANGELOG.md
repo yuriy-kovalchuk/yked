@@ -22,6 +22,25 @@ refuses a tag with no section or an empty one rather than publishing notes nobod
   asking), `u` refreshes; open tabs follow a rename and close on a delete.
 - **The Project tree follows the current file**, opening its folders, as LazyVim's explorer.
 
+- **Roll back from the Commit dialog**: `d` restores the selected file to the last commit,
+  after asking.
+- **Annotations**: coloured by age; a click shows the commit in the Git panel.
+- **Log branch filter**: `<Space>` on a branch in the Git panel shows only its commits.
+- **Markdown preview**: vim motions and `/` search on the page, a double click selects a
+  word, links follow with `gx`, `<CR>` or a click, table columns honour their alignment, and
+  the page opens where the text's cursor was.
+
+- **Markdown preview rendering**: GitHub alerts, footnotes, definition lists, superscript and
+  subscript, wikilinks, math, common HTML tags, web addresses as links, wrapped table cells
+  and code lines, a code block's language, distinct heading levels; a link's target shows in
+  the message line, `<Tab>` back to the text follows the page, and `file.md#heading` opens
+  that file's page at the heading.
+
+- **Line-level partial commits**: `J` / `K` and `X` in the Commit dialog tick single lines.
+- **`>>` on disk**: in the diff viewer opened from the Commit dialog, it rolls the change back
+  in the file.
+- **Long histories**: the Git Log reads more than 10,000 commits as you scroll.
+
 ### Changed
 
 - **Commits run in the background**: a slow pre-commit hook no longer freezes the screen; the

@@ -53,7 +53,16 @@ const GUTTER_PADDING: usize = 2;
 const MIN_EDITOR_WIDTH: u16 = 20;
 /// The git blame column: a date and the start of a name.
 const ANNOTATION_WIDTH: usize = 22;
-const ANNOTATION_STYLE: Style = Style::new().fg(Color::Rgb(0x80, 0x80, 0x80));
+/// Where the link at a Markdown preview's cursor goes, in the message line.
+const LINK_HINT_STYLE: Style = Style::new().fg(Color::Rgb(0x80, 0x80, 0x80));
+/// Annotations from a file's newest change to its oldest: warm and bright, then greyer.
+const ANNOTATION_AGES: [Color; 5] = [
+    Color::Rgb(0xe0, 0xc0, 0x7a),
+    Color::Rgb(0xc8, 0xb2, 0x82),
+    Color::Rgb(0xa8, 0x9e, 0x8a),
+    Color::Rgb(0x8a, 0x8a, 0x8a),
+    Color::Rgb(0x6a, 0x6a, 0x6a),
+];
 const UNPRINTABLE: char = '\u{fffd}';
 const GUTTER_STYLE: Style = Style::new().fg(Color::DarkGray);
 const CURRENT_LINE_NUMBER_STYLE: Style = Style::new().fg(Color::Gray);
@@ -94,6 +103,8 @@ pub struct ScreenLayout {
     popup_rows: Option<(Rect, usize)>,
     /// The Commit dialog's file list and the file row each line shows, while nothing covers it.
     commit_rows: Option<(Rect, Vec<Option<usize>>)>,
+    /// The Commit dialog's diff and its first line shown, while nothing covers it.
+    commit_diff: Option<(Rect, usize)>,
     /// The leader's guide's rows, one per key, while it shows.
     which_key: Option<Rect>,
 }
@@ -108,6 +119,8 @@ struct WindowLayout {
     text: Rect,
     /// The text alone.
     body: Rect,
+    /// The git blame column, while the file is annotated.
+    annotations: Option<Rect>,
 }
 
 impl ScreenLayout {
@@ -120,6 +133,12 @@ impl ScreenLayout {
         if let Some((rows, top)) = self.popup_rows {
             if !rows.contains(point) {
                 return MouseTarget::Nothing;
+            }
+            if let Some((diff, top)) = self.commit_diff
+                && diff.contains(point)
+                && x - diff.x < commit::TICK_END
+            {
+                return MouseTarget::CommitDiffLine(top + usize::from(y - diff.y));
             }
             if let Some((list, files)) = self.commit_rows.as_ref() {
                 let file = list
@@ -172,6 +191,13 @@ impl ScreenLayout {
                     .iter()
                     .find(|(columns, _)| columns.contains(&x))
                     .map_or(edge, |&(_, index)| MouseTarget::Tab(window.id, index));
+            }
+            if window
+                .annotations
+                .is_some_and(|column| column.contains(point))
+            {
+                let line = self.text_position(editor, window.id, x, y).line;
+                return MouseTarget::Annotation(window.id, line);
             }
             if window.text.contains(point) {
                 let pos = self.text_position(editor, window.id, x, y);
@@ -382,7 +408,13 @@ pub fn render(frame: &mut Frame, screen: &Screen) -> ScreenLayout {
                 message_area,
             ),
             None => {
-                let message = editor.status().unwrap_or_default();
+                // on a link in a Markdown preview, where it goes, as a browser's status bar
+                let message = match editor.status() {
+                    Some(status) => Line::raw(status.to_string()),
+                    None => editor.preview_link().map_or_else(Line::default, |target| {
+                        Line::styled(format!("↗ {target}"), LINK_HINT_STYLE)
+                    }),
+                };
                 frame.render_widget(Paragraph::new(message), message_area);
             }
         }
@@ -404,6 +436,7 @@ pub fn render(frame: &mut Frame, screen: &Screen) -> ScreenLayout {
         layout.popup_rows = Some((drawn.area, 0));
         if diff.is_none() && popup.is_none() && merge.is_none() {
             layout.commit_rows = Some((drawn.rows, drawn.files));
+            layout.commit_diff = drawn.diff;
         }
     }
     if let Some(view) = diff {
@@ -428,15 +461,18 @@ pub fn render(frame: &mut Frame, screen: &Screen) -> ScreenLayout {
     layout
 }
 
-/// Who last changed `line` and when; blank for a line
-/// not committed yet.
+/// Who last changed `line` and when, coloured by how old the change is among the file's;
+/// blank for a line not committed yet.
 fn annotation(blame: Option<&Blame>, line: usize, width: usize) -> Span<'static> {
-    let text = blame
-        .and_then(|blame| blame.line(line))
-        .map(|commit| format!("{} {}", commit.date, commit.author))
-        .unwrap_or_default();
+    let Some((blame, commit)) = blame.and_then(|blame| Some((blame, blame.line(line)?))) else {
+        return Span::raw(" ".repeat(width));
+    };
+    let text = format!("{} {}", commit.date, commit.author);
     let text: String = text.chars().take(width.saturating_sub(1)).collect();
-    Span::styled(format!("{text:<width$}"), ANNOTATION_STYLE)
+    let last = ANNOTATION_AGES.len() - 1;
+    let step = (blame.age(commit) * last as f32).round() as usize;
+    let style = Style::new().fg(ANNOTATION_AGES[step.min(last)]);
+    Span::styled(format!("{text:<width$}"), style)
 }
 
 /// The gutter mark beside `line` for the changes since the last commit:
@@ -508,6 +544,7 @@ fn render_window(
             tab_bar: tabs_area,
             text: text_area,
             body,
+            annotations: None,
         };
         return (window, Some(cursor));
     }
@@ -519,6 +556,7 @@ fn render_window(
             tab_bar: tabs_area,
             text: text_area,
             body: text_area,
+            annotations: None,
         };
         return (window, None);
     }
@@ -619,12 +657,25 @@ fn render_window(
         tab_bar: tabs_area,
         text: text_area,
         body: body_area,
+        annotations: blame.map(|_| Rect {
+            width: annotation_width as u16,
+            ..gutter_area
+        }),
     };
     let cursor_at = (
         body_area.x + (cursor_col - viewport.left) as u16,
         body_area.y + (cursor.line - viewport.top) as u16,
     );
     (window, Some(cursor_at))
+}
+
+/// The first line of the page drawn from the last block of the text that starts at or before
+/// `text_line`.
+fn page_line_of(sources: &[usize], text_line: usize) -> usize {
+    let block = sources.iter().filter(|&&source| source <= text_line).max();
+    block
+        .and_then(|block| sources.iter().position(|source| source == block))
+        .unwrap_or(0)
 }
 
 /// A Markdown tab's rendered page in `area`, scrolled to keep the preview's cursor in view,
@@ -642,11 +693,31 @@ fn render_preview(
     let drawn = (buffer.revision(), usize::from(body.width));
     if preview.drawn.get() != Some(drawn) {
         preview.drawn.set(Some(drawn));
-        *preview.lines.borrow_mut() = page.iter().map(Line::to_string).collect();
+        *preview.lines.borrow_mut() = page.lines.iter().map(Line::to_string).collect();
+        *preview.sources.borrow_mut() = page.sources.clone();
+        *preview.links.borrow_mut() = page.links.clone();
+        *preview.anchors.borrow_mut() = page.anchors.clone();
     }
     let height = usize::from(body.height);
-    let last = page.len().saturating_sub(1);
-    let cursor = Position::new(preview.cursor.line.min(last), preview.cursor.col);
+    // just opened: the page's line for the text's, near the top
+    // just opened: at the heading a link asked for, or the page's line for the text's
+    let heading = preview.going_to.take().map(|anchor| {
+        let found = page.anchors.iter().find(|(name, _)| *name == anchor);
+        found.map_or(0, |(_, line)| *line)
+    });
+    let opening = preview.opening_at.take();
+    let at = heading
+        .map(|line| (line, 0))
+        .or_else(|| opening.map(|text_line| (page_line_of(&page.sources, text_line), height / 4)));
+    if let Some((line, above)) = at {
+        let cursor = Position::new(line, 0);
+        preview.cursor.set(cursor);
+        preview.opened.set(Some(cursor));
+        preview.top.set(line.saturating_sub(above));
+    }
+    let last = page.lines.len().saturating_sub(1);
+    let cursor = preview.cursor.get();
+    let cursor = Position::new(cursor.line.min(last), cursor.col);
     let top = preview
         .top
         .get()
@@ -659,6 +730,7 @@ fn render_preview(
         _ => (preview.selected(), SELECTION_STYLE),
     };
     let lines: Vec<Line> = page
+        .lines
         .iter()
         .enumerate()
         .skip(top)
@@ -987,9 +1059,46 @@ mod tests {
     }
 
     #[test]
+    fn the_message_line_tells_where_the_link_at_the_cursor_goes() {
+        let buffer = Buffer::open(std::path::Path::new("/nowhere/notes.md")).unwrap();
+        let mut editor = editor_after(buffer, "i[site](https://x.dev) plain<Esc>gg<Tab>");
+        // opening the page tells its keys, until the next key clears the message line
+        let rows = screen(&editor, 40, 6);
+        assert!(rows[5].starts_with("Page: / search"), "{rows:#?}");
+        editor.clear_status();
+        let rows = screen(&editor, 40, 6);
+        assert!(rows[5].starts_with("↗ https://x.dev"), "{rows:#?}");
+    }
+
+    #[test]
+    fn the_preview_opens_where_the_text_was() {
+        let buffer = Buffer::open(std::path::Path::new("/nowhere/notes.md")).unwrap();
+        let typed = "i# Title<CR><CR>para one<CR><CR>## Second<CR><CR>last<Esc>kk<Tab>";
+        let editor = editor_after(buffer, typed);
+        let rows = screen(&editor, 30, 14);
+        let content = editor.window(editor.active_window());
+        let preview = content.view.preview.as_ref().unwrap();
+        // the text's cursor was on "## Second": so is the page's
+        let cursor = preview.cursor.get();
+        assert_eq!(cursor, Position::new(5, 0));
+        assert_eq!(preview.lines.borrow()[cursor.line], "Second");
+        assert!(rows.iter().any(|row| row.contains("Second")), "{rows:#?}");
+        assert_eq!(
+            page_line_of(&[0, 0, 2, 4, 4, 6], 5),
+            3,
+            "inside a block: its start"
+        );
+        assert_eq!(
+            page_line_of(&[2, 2], 0),
+            0,
+            "before the first block: the top"
+        );
+    }
+
+    #[test]
     fn a_markdown_tab_shows_its_page_with_a_cursor_and_a_selection() {
         let buffer = Buffer::open(std::path::Path::new("/nowhere/notes.md")).unwrap();
-        let mut editor = editor_after(buffer, "i# Title<CR><CR>- item<Esc><Tab>");
+        let mut editor = editor_after(buffer, "i# Title<CR><CR>- item<Esc>gg<Tab>");
         let draw = |editor: &Editor| {
             let mut terminal = Terminal::new(TestBackend::new(40, 7)).unwrap();
             let mut layout = ScreenLayout::default();
@@ -1464,6 +1573,14 @@ cd",
             MouseTarget::PopupRow(_)
         ));
         assert_eq!(layout.target_at(&editor, 0, 15), MouseTarget::Nothing);
+        // the diff's tick column: a click there is on that diff line
+        let removed = at(" 1   - a").unwrap();
+        let x = rows[removed].find(" 1   - a").unwrap();
+        let x = rows[removed][..x].chars().count() as u16 - 4;
+        assert_eq!(
+            layout.target_at(&editor, x, removed as u16),
+            MouseTarget::CommitDiffLine(0)
+        );
 
         // the selected file's diff on the right: a.txt's line 1 went from a to a2
         assert!(rows[1].contains("│ a.txt  +1 -1"), "{rows:#?}");
@@ -1509,6 +1626,12 @@ cd",
             row(0).starts_with(&format!(" Project: {folder}")),
             "{}",
             row(0)
+        );
+        // with focus, the tree's own keys at its foot
+        assert!(
+            row(3).starts_with(" a new  r rename  d delete"),
+            "{}",
+            row(3)
         );
         let folder_icon = icons::for_folder(false).0;
         let file_icon = icons::for_file("README.md").0;
@@ -1583,6 +1706,49 @@ cd",
             layout.target_at(&editor, 3, 1),
             MouseTarget::Text(1, Position::new(0, left))
         );
+    }
+
+    #[test]
+    fn annotations_are_coloured_by_age_and_clickable() {
+        let commit = |hash: char, line: usize, time: u32| {
+            let hash = hash.to_string().repeat(40);
+            format!(
+                "{hash} {line} {line} 1\nauthor ann\nauthor-time {time}\n\
+                 author-tz +0000\nsummary s\n\tx\n"
+            )
+        };
+        let output = [commit('a', 1, 1000), commit('b', 2, 2000)].concat();
+        let blame = crate::git::blame::from_porcelain(&output);
+        let old = annotation(Some(&blame), 0, ANNOTATION_WIDTH);
+        let new = annotation(Some(&blame), 1, ANNOTATION_WIDTH);
+        assert_eq!(old.style.fg, Some(ANNOTATION_AGES[4]), "the oldest: grey");
+        assert_eq!(new.style.fg, Some(ANNOTATION_AGES[0]), "the newest: bright");
+        assert!(old.content.starts_with("1970-01-01 ann"));
+
+        let path = std::path::Path::new("/nowhere/a.txt");
+        let editor = editor_after(Buffer::open(path).unwrap(), "ix<CR>x<Esc>");
+        let annotations = HashMap::from([(path.to_path_buf(), blame)]);
+        let mut terminal = Terminal::new(TestBackend::new(60, 6)).unwrap();
+        let mut layout = ScreenLayout::default();
+        terminal
+            .draw(|frame| {
+                let screen = Screen {
+                    annotations: Some(&annotations),
+                    ..Screen::of(&editor)
+                };
+                layout = render(frame, &screen);
+            })
+            .unwrap();
+        let window = editor.active_window();
+        // the annotation column comes first, then the line numbers and the text
+        assert_eq!(
+            layout.target_at(&editor, 3, 2),
+            MouseTarget::Annotation(window, 1)
+        );
+        assert!(matches!(
+            layout.target_at(&editor, 30, 1),
+            MouseTarget::Text(..)
+        ));
     }
 
     #[test]

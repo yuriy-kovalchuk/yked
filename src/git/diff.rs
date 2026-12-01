@@ -42,6 +42,25 @@ pub struct DiffLine {
     pub block: Option<usize>,
 }
 
+/// A changed line of a diff: a removed line by its number (from 1) in the old text, an added
+/// one by its number in the new.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum LineId {
+    Old(usize),
+    New(usize),
+}
+
+impl DiffLine {
+    /// Which changed line this is; None for context and gaps.
+    pub fn id(&self) -> Option<LineId> {
+        match self.kind {
+            DiffLineKind::Removed => self.old.map(LineId::Old),
+            DiffLineKind::Added => self.new.map(LineId::New),
+            DiffLineKind::Context | DiffLineKind::Gap => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DiffLineKind {
     Context,
@@ -173,31 +192,32 @@ pub fn change_blocks(rows: &[DiffRow]) -> Vec<ChangeBlock> {
     blocks
 }
 
-/// `base` with only the changed blocks `is_taken` says yes to (by number) turned into
-/// `current`'s lines: what a partial commit records.
-pub fn apply_blocks(base: &str, current: &str, is_taken: impl Fn(usize) -> bool) -> String {
-    let old: Vec<&str> = base.lines().collect();
-    let new: Vec<&str> = current.lines().collect();
-    let mut lines: Vec<&str> = Vec::new();
-    let mut old_next = 0;
-    for (number, block) in change_blocks(&side_by_side(base, current))
-        .iter()
-        .enumerate()
-    {
-        lines.extend(&old[old_next..block.old.start]);
-        if is_taken(number) {
-            lines.extend(&new[block.new.clone()]);
-        } else {
-            lines.extend(&old[block.old.clone()]);
+/// `base` with only the changed lines `is_taken` says yes to made as in `current` (a removed
+/// line taken goes, an added one taken comes in): what a partial commit records. The lines
+/// are those `unified` shows, so their ids match.
+pub fn apply_lines(base: &str, current: &str, is_taken: impl Fn(LineId) -> bool) -> String {
+    let diff = TextDiff::configure()
+        .timeout(DIFF_TIMEOUT)
+        .diff_lines(base, current);
+    let mut text = String::new();
+    for change in diff.iter_all_changes() {
+        let is_kept = match change.tag() {
+            ChangeTag::Equal => true,
+            ChangeTag::Delete => !change
+                .old_index()
+                .is_some_and(|at| is_taken(LineId::Old(at + 1))),
+            ChangeTag::Insert => change
+                .new_index()
+                .is_some_and(|at| is_taken(LineId::New(at + 1))),
+        };
+        if !is_kept {
+            continue;
         }
-        old_next = block.old.end;
-    }
-    lines.extend(&old[old_next..]);
-    let mut text = lines.join("\n");
-    // the last line keeps its line break if the file it ends with has one
-    let ends_with = if old_next < old.len() { base } else { current };
-    if !text.is_empty() && ends_with.ends_with('\n') {
-        text.push('\n');
+        // a last line without a line break gets one when another line follows it
+        if !text.is_empty() && !text.ends_with('\n') {
+            text.push('\n');
+        }
+        text.push_str(change.value());
     }
     text
 }
@@ -436,18 +456,43 @@ mod tests {
     }
 
     #[test]
-    fn only_taken_blocks_are_applied() {
+    fn only_taken_lines_are_applied() {
         let base = "a\nb\nc\nd\ne\n";
         let current = "A\nb\nc\nd\nE\nf\n";
-        assert_eq!(apply_blocks(base, current, |_| true), current);
-        assert_eq!(apply_blocks(base, current, |_| false), base);
+        let lines = unified(base, current);
+        let in_block = |id: LineId, block: usize| {
+            lines
+                .iter()
+                .any(|line| line.id() == Some(id) && line.block == Some(block))
+        };
+        assert_eq!(apply_lines(base, current, |_| true), current);
+        assert_eq!(apply_lines(base, current, |_| false), base);
+        // whole blocks, as `x` ticks them
         assert_eq!(
-            apply_blocks(base, current, |block| block == 0),
+            apply_lines(base, current, |id| in_block(id, 0)),
             "A\nb\nc\nd\ne\n"
         );
         assert_eq!(
-            apply_blocks(base, current, |block| block == 1),
+            apply_lines(base, current, |id| in_block(id, 1)),
             "a\nb\nc\nd\nE\nf\n"
+        );
+        // single lines: E replaces e, the added f stays out
+        assert_eq!(
+            apply_lines(base, current, |id| matches!(
+                id,
+                LineId::Old(5) | LineId::New(5)
+            )),
+            "a\nb\nc\nd\nE\n"
+        );
+        // only the removal: e goes, nothing comes in its place
+        assert_eq!(
+            apply_lines(base, current, |id| id == LineId::Old(5)),
+            "a\nb\nc\nd\n"
+        );
+        // an old last line without a line break, kept, before an added line
+        assert_eq!(
+            apply_lines("x\na", "x\nb\n", |id| id == LineId::New(2)),
+            "x\na\nb\n"
         );
         let numbered: Vec<Option<usize>> = unified(base, current)
             .iter()

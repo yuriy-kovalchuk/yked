@@ -1,5 +1,6 @@
-//! The leader key's guide, as LazyVim's which-key: after `<Space>` and a short pause, a small
-//! window lists the keys that can follow and what each does; a group (`g` git) opens more.
+//! The leader key's guide, as LazyVim's which-key: after `<Space>` (or `Ctrl+W`, the window
+//! keys) and a short pause, a small window lists the keys that can follow and what each does;
+//! a group (`g` git) opens more.
 
 use std::time::Duration;
 
@@ -19,8 +20,8 @@ const GROUPS: [(&str, &str); 5] = [
     ("<Space>w", "windows"),
 ];
 
-/// Short names for what each leader sequence does (the help says more).
-const LABELS: [(&str, &str); 22] = [
+/// Short names for what each leader and window sequence does (the help says more).
+const LABELS: [(&str, &str); 37] = [
     ("<Space><Space>", "Search Everywhere"),
     ("<Space>/", "Find in Files"),
     ("<Space>-", "Split Below"),
@@ -43,7 +44,27 @@ const LABELS: [(&str, &str); 22] = [
     ("<Space>sk", "Keys (help)"),
     ("<Space>sr", "Replace in Files"),
     ("<Space>wd", "Close Window"),
+    ("Ctrl+W h", "Window Left"),
+    ("Ctrl+W j", "Window Below"),
+    ("Ctrl+W k", "Window Above"),
+    ("Ctrl+W l", "Window Right"),
+    ("Ctrl+W v", "Split Right"),
+    ("Ctrl+W s", "Split Below"),
+    ("Ctrl+W c", "Close Window"),
+    ("Ctrl+W q", "Close Window"),
+    ("Ctrl+W o", "Close Others"),
+    ("Ctrl+W w", "Next Window"),
+    ("Ctrl+W +", "Taller"),
+    ("Ctrl+W -", "Shorter"),
+    ("Ctrl+W >", "Wider"),
+    ("Ctrl+W <lt>", "Narrower"),
+    ("Ctrl+W =", "Equal Sizes"),
 ];
+
+/// The keys a guide shows what follows: the leader, and vim's window key.
+fn has_guide(first: Key) -> bool {
+    first == Key::char(LEADER) || first == Key::ctrl('w')
+}
 
 /// One key that can come next, and what it does.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -61,9 +82,10 @@ pub struct Guide {
     pub items: Vec<Item>,
 }
 
-/// The guide for `typed` in `mode`: only once it starts with the leader and waits for more.
+/// The guide for `typed` in `mode`: only once it starts with the leader (or `Ctrl+W`) and
+/// waits for more.
 pub fn guide(keymap: &Keymap, mode: Mode, typed: &[Key]) -> Option<Guide> {
-    if typed.first() != Some(&Key::char(LEADER)) {
+    if !typed.first().is_some_and(|&first| has_guide(first)) {
         return None;
     }
     let typed_notation = notation(typed);
@@ -71,7 +93,7 @@ pub fn guide(keymap: &Keymap, mode: Mode, typed: &[Key]) -> Option<Guide> {
         .next_keys(mode, typed)
         .into_iter()
         .map(|(key, is_group)| {
-            let keys = format!("{typed_notation}{}", key.notation());
+            let keys = notation(&[typed, &[key]].concat());
             let names: &[(&str, &str)] = if is_group { &GROUPS } else { &LABELS };
             let label = names
                 .iter()
@@ -111,11 +133,11 @@ mod tests {
     use crate::vim::default_keymap;
 
     #[test]
-    fn every_leader_key_and_group_has_a_name() {
+    fn every_leader_and_window_key_and_group_has_a_name() {
         let keymap = default_keymap();
         let mut missing = Vec::new();
         for (mode, sequence) in keymap.sequences() {
-            if sequence.len() < 2 || sequence[0] != Key::char(LEADER) {
+            if sequence.len() < 2 || !has_guide(sequence[0]) {
                 continue;
             }
             for end in 1..sequence.len() {
@@ -166,8 +188,12 @@ mod tests {
     }
 
     #[test]
-    fn only_the_leader_has_a_guide() {
+    fn only_the_leader_and_the_window_key_have_a_guide() {
         let keymap = default_keymap();
+        let windows = guide(&keymap, Mode::Normal, &keys("<C-w>")).unwrap();
+        assert_eq!(windows.typed, "Ctrl+W");
+        let wider = windows.items.iter().find(|item| item.key == Key::char('>'));
+        assert_eq!(wider.map(|item| item.label), Some("Wider"));
         assert_eq!(guide(&keymap, Mode::Normal, &keys("g")), None);
         assert_eq!(guide(&keymap, Mode::Normal, &keys(" gg")), None, "finished");
         assert_eq!(guide(&keymap, Mode::Insert, &keys(" ")), None);

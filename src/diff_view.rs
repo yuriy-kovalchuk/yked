@@ -11,6 +11,17 @@ use crate::syntax::{self, LineHighlights};
 /// Rows kept above a change jumped to, so its context shows.
 const CONTEXT_ROWS: usize = 3;
 
+/// What the right side of the viewer shows, which says what `>>` can change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Right {
+    /// The editor's text, unsaved edits and all: `>>` changes it, as an undoable edit.
+    Editor,
+    /// The file on disk (from the Commit dialog): `>>` writes it.
+    WorkingTree,
+    /// A commit (from the Git panel): history, which `>>` leaves alone.
+    Commit,
+}
+
 pub struct DiffView {
     /// The file shown.
     pub path: PathBuf,
@@ -21,8 +32,8 @@ pub struct DiffView {
     /// What the right side is: the file on disk, the editor's text with unsaved edits, or a
     /// commit.
     pub right_title: String,
-    /// Whether the right side is the editor's text, which `>>` can change.
-    pub is_editor: bool,
+    /// What the right side is.
+    pub right: Right,
     /// The last commit's text, the left side.
     base: String,
     old: Vec<String>,
@@ -48,9 +59,9 @@ pub struct Side<'a> {
 }
 
 impl DiffView {
-    /// `base` against `current`, both coloured as the file at `path`; `is_editor` says the
-    /// right side is the editor's text.
-    pub fn new(path: &Path, title: String, is_editor: bool, base: &str, current: &str) -> Self {
+    /// `base` against `current`, both coloured as the file at `path`; `right` says what
+    /// `current` is.
+    pub fn new(path: &Path, title: String, right: Right, base: &str, current: &str) -> Self {
         let old: Vec<String> = base.lines().map(str::to_string).collect();
         let new: Vec<String> = current.lines().map(str::to_string).collect();
         let rows = git::side_by_side(base, current);
@@ -67,8 +78,12 @@ impl DiffView {
             path: path.to_path_buf(),
             title,
             left_title: "HEAD (last commit)".to_string(),
-            right_title: if is_editor { "Editor" } else { "Working tree" }.to_string(),
-            is_editor,
+            right_title: match right {
+                Right::Editor => "Editor",
+                Right::WorkingTree | Right::Commit => "Working tree",
+            }
+            .to_string(),
+            right,
             blocks: git::change_blocks(&rows),
             changed,
             old_highlights: syntax::highlight_text(path, base),
@@ -94,7 +109,7 @@ impl DiffView {
         let mut view = Self::new(
             &self.path,
             self.title.clone(),
-            self.is_editor,
+            self.right,
             &self.base,
             current,
         );
@@ -135,6 +150,11 @@ impl DiffView {
     /// The block `>>` acts on, once one was jumped to.
     pub fn current_block(&self) -> Option<&ChangeBlock> {
         self.blocks.get(self.current?)
+    }
+
+    /// Whether `text` is what the right side shows.
+    pub fn shows(&self, text: &str) -> bool {
+        text.lines().eq(self.new.iter().map(String::as_str))
     }
 
     /// The old text's lines in `lines`.
@@ -201,7 +221,13 @@ mod tests {
     use super::*;
 
     fn view(base: &str, current: &str) -> DiffView {
-        DiffView::new(Path::new("x.rs"), "x.rs".into(), true, base, current)
+        DiffView::new(
+            Path::new("x.rs"),
+            "x.rs".into(),
+            Right::Editor,
+            base,
+            current,
+        )
     }
 
     #[test]

@@ -1,10 +1,13 @@
-//! The Project tool window's file dialogs, as LazyVim's explorer has them: a name typed for
-//! a new file or folder (`a`), a new name (`r`), a question before deleting (`d`). They only
-//! ask: the session carries out the request handed back and updates the tree and the tabs.
+//! The file dialogs: the Project tool window's, as LazyVim's explorer has them (a name typed
+//! for a new file or folder (`a`), a new name (`r`), a question before deleting (`d`)), and the
+//! Commit dialog's question before rolling a file back (`d`). They only ask: the session
+//! carries out the request handed back and updates the tree, the dialog and the tabs.
 
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+
+use crate::git::{self, Change};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FileDialog {
@@ -20,6 +23,12 @@ pub enum FileDialog {
     Rename { path: PathBuf, text: String },
     /// Delete `path`? Enter says yes.
     Delete { path: PathBuf, shown: String },
+    /// Roll `change` back to the last commit, in the repository at `root`? Enter says yes.
+    RollBack {
+        root: PathBuf,
+        change: Change,
+        shown: String,
+    },
 }
 
 /// What the dialog asks the session to do.
@@ -28,6 +37,7 @@ pub enum Request {
     Create { path: PathBuf, is_folder: bool },
     Rename { from: PathBuf, to: PathBuf },
     Delete(PathBuf),
+    RollBack { root: PathBuf, change: Change },
 }
 
 impl FileDialog {
@@ -57,19 +67,29 @@ impl FileDialog {
         }
     }
 
+    /// `d` in the Commit dialog: asks before rolling `change` back, in the repository at
+    /// `root`.
+    pub fn roll_back(change: &Change, root: &Path) -> Self {
+        FileDialog::RollBack {
+            root: root.to_path_buf(),
+            change: change.clone(),
+            shown: shown(&change.path, root),
+        }
+    }
+
     /// What is typed, when the dialog takes a name.
     #[cfg(test)]
     pub fn text(&self) -> Option<&str> {
         match self {
             FileDialog::New { text, .. } | FileDialog::Rename { text, .. } => Some(text),
-            FileDialog::Delete { .. } => None,
+            FileDialog::Delete { .. } | FileDialog::RollBack { .. } => None,
         }
     }
 
     fn text_mut(&mut self) -> Option<&mut String> {
         match self {
             FileDialog::New { text, .. } | FileDialog::Rename { text, .. } => Some(text),
-            FileDialog::Delete { .. } => None,
+            FileDialog::Delete { .. } | FileDialog::RollBack { .. } => None,
         }
     }
 
@@ -121,6 +141,10 @@ impl FileDialog {
                 })
             }
             FileDialog::Delete { path, .. } => Some(Request::Delete(path.clone())),
+            FileDialog::RollBack { root, change, .. } => Some(Request::RollBack {
+                root: root.clone(),
+                change: change.clone(),
+            }),
         }
     }
 }
@@ -154,6 +178,9 @@ impl Request {
                 } else {
                     fs::remove_file(path)
                 }
+            }
+            Request::RollBack { root, change } => {
+                git::roll_back(root, std::slice::from_ref(change))
             }
         }
     }

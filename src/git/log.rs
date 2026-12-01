@@ -9,7 +9,8 @@ use std::path::Path;
 use super::{Change, FileStatus, run};
 
 /// How many commits the Log reads.
-const MAX_COMMITS: &str = "--max-count=10000";
+/// How many commits the Log reads at a time; more are read as the selection nears the end.
+pub const PAGE: usize = 10_000;
 /// Between a commit's fields in git's output.
 const FIELD: char = '\u{1f}';
 
@@ -32,9 +33,16 @@ impl Commit {
     }
 }
 
-/// Every branch's commits (local, remote and tags), children before parents; with `path`,
-/// only the commits that changed that file, on the current branch.
-pub fn log(root: &Path, path: Option<&Path>) -> io::Result<Vec<Commit>> {
+/// Every branch's commits (local, remote and tags), children before parents; with `branch`,
+/// only that branch's; with `path`, only the commits that changed that file, on the current
+/// branch (or on `branch`).
+pub fn log(
+    root: &Path,
+    path: Option<&Path>,
+    branch: Option<&str>,
+    limit: usize,
+) -> io::Result<Vec<Commit>> {
+    let max_count = format!("--max-count={limit}");
     let format = format!("--format=%H{FIELD}%P{FIELD}%an{FIELD}%ad{FIELD}%D{FIELD}%s");
     let mut args = vec![
         "log",
@@ -42,10 +50,10 @@ pub fn log(root: &Path, path: Option<&Path>) -> io::Result<Vec<Commit>> {
         "--topo-order",
         // with a path, the parents are those of the commits shown, so the graph joins up
         "--parents",
-        MAX_COMMITS,
+        &max_count,
         "--date=format-local:%Y-%m-%d %H:%M",
         &format,
-        "HEAD",
+        branch.unwrap_or("HEAD"),
     ];
     let relative;
     match path {
@@ -53,7 +61,8 @@ pub fn log(root: &Path, path: Option<&Path>) -> io::Result<Vec<Commit>> {
             relative = path.strip_prefix(root).unwrap_or(path).to_string_lossy();
             args.extend(["--", &relative]);
         }
-        None => args.extend(["--branches", "--remotes", "--tags"]),
+        None if branch.is_none() => args.extend(["--branches", "--remotes", "--tags"]),
+        None => {}
     }
     let output = run(root, &args)?;
     Ok(String::from_utf8_lossy(&output)
@@ -181,7 +190,7 @@ mod tests {
         std::fs::write(dir.join("a.txt"), "2\n").unwrap();
         commit_all(&dir, "on main");
 
-        let commits = log(&dir, None).unwrap();
+        let commits = log(&dir, None, None, PAGE).unwrap();
         let subjects: Vec<&str> = commits.iter().map(|c| c.subject.as_str()).collect();
         assert_eq!(subjects.len(), 3, "{subjects:?}");
         assert_eq!(subjects[2], "start", "parents come after their children");
@@ -208,7 +217,7 @@ mod tests {
         );
         assert_eq!(message(&dir, &start.hash).unwrap(), "start");
 
-        let history = log(&dir, Some(&dir.join("b.txt"))).unwrap();
+        let history = log(&dir, Some(&dir.join("b.txt")), None, PAGE).unwrap();
         let subjects: Vec<&str> = history.iter().map(|c| c.subject.as_str()).collect();
         assert_eq!(
             subjects,

@@ -37,8 +37,7 @@ const DETAILS_WIDTH: u16 = 44;
 const MAX_GRAPH_WIDTH: usize = 24;
 /// Author and date, right of the subject.
 const AUTHOR_WIDTH: usize = 14;
-const HINTS: &str =
-    " Tab pane   Enter open   / filter   u Update   p Push   f Fetch   c Commit…   q close";
+const HINTS: &str = " Tab pane   Enter open   / filter   Space this branch only   u Update   p Push   f Fetch   c Commit…   q close";
 
 /// Draws the panel over `screen` (all of it but the status and message lines).
 pub fn render(frame: &mut Frame, panel: &GitPanel, screen: Rect) {
@@ -132,14 +131,24 @@ fn render_branches(frame: &mut Frame, panel: &GitPanel, area: Rect) {
 
 fn render_log(frame: &mut Frame, panel: &GitPanel, area: Rect) {
     let has_focus = panel.pane == Pane::Log;
+    // the branch the log is limited to, then the filter
+    let mut log = match panel.branch() {
+        Some(branch) => format!("Log: {branch}"),
+        None => "Log".to_string(),
+    };
+    // older commits are read as the selection gets near the last one read
+    if !panel.is_complete() {
+        log.push_str(" (more below)");
+    }
     let title = if panel.is_filtering || !panel.filter().is_empty() {
-        format!("Log  / {}", panel.filter())
+        format!("{log}  / {}", panel.filter())
     } else {
-        "Log".to_string()
+        log.clone()
     };
     let rows = header(frame, area, &title, has_focus);
     if panel.is_filtering {
-        let column = (" Log  / ".len() + panel.filter().chars().count()) as u16;
+        let column =
+            (format!(" {log}  / ").chars().count() + panel.filter().chars().count()) as u16;
         frame.set_cursor_position((area.x + column.min(area.width - 1), area.y));
     }
     // keep the selection in view, moving as little as possible
@@ -291,6 +300,7 @@ mod tests {
         assert!(row(4).contains("●─╯ start"), "{}", row(4));
         assert!(row(2).contains("a.txt"), "the merge's file");
         assert!(row(height - 4).contains("u Update"), "{}", row(height - 4));
+        assert!(row(height - 4).contains("Space this branch only"));
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

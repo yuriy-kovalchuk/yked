@@ -17,6 +17,9 @@ const HEADER_STYLE: Style = Style::new()
 /// The selection while the editor has focus: still visible, but quieter.
 pub(super) const UNFOCUSED_SELECTION_STYLE: Style = Style::new().bg(Color::Rgb(0x3c, 0x3f, 0x41));
 pub(super) const SEPARATOR_STYLE: Style = Style::new().fg(Color::Rgb(0x51, 0x51, 0x51));
+const HINT_STYLE: Style = Style::new().fg(Color::Rgb(0x80, 0x80, 0x80));
+/// The tree's own keys, at its foot while it has focus (cut short when it is narrow).
+const HINTS: &str = " a new  r rename  d delete  u refresh";
 
 /// The tool window as drawn: its tree, and whether it has focus.
 #[derive(Clone, Copy)]
@@ -34,8 +37,14 @@ pub fn render(
 ) -> (Rect, usize) {
     let [tree_area, separator_area] =
         Layout::horizontal([Constraint::Fill(1), Constraint::Length(1)]).areas(area);
-    let [header_area, rows_area] =
-        Layout::vertical([Constraint::Length(1), Constraint::Fill(1)]).areas(tree_area);
+    let hint_height = u16::from(panel.has_focus);
+    let [header_area, rows_area, hint_area] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Fill(1),
+        Constraint::Length(hint_height),
+    ])
+    .areas(tree_area);
+    frame.render_widget(Paragraph::new(Span::styled(HINTS, HINT_STYLE)), hint_area);
     let tree = panel.tree;
     let title = format!(" Project: {}", tree.title());
     frame.render_widget(Paragraph::new(title).style(HEADER_STYLE), header_area);

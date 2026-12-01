@@ -140,6 +140,48 @@ impl ProjectTree {
         self.selected = self.selected.saturating_add_signed(rows).min(last);
     }
 
+    pub fn selected_entry(&self) -> Option<&Entry> {
+        self.entries.get(self.selected)
+    }
+
+    /// Where `a` makes a new file: the selected folder, or the folder holding the selected
+    /// file.
+    pub fn folder_for_new(&self) -> PathBuf {
+        match self.selected_entry() {
+            Some(entry) if entry.kind != EntryKind::File => entry.path.clone(),
+            Some(entry) => entry
+                .path
+                .parent()
+                .map_or_else(|| self.root.clone(), Path::to_path_buf),
+            None => self.root.clone(),
+        }
+    }
+
+    /// Opens the folders holding `path` and selects it; false when it isn't in the tree
+    /// (outside the root, hidden, or gone).
+    pub fn reveal(&mut self, path: &Path) -> bool {
+        let Ok(relative) = path.strip_prefix(&self.root) else {
+            return false;
+        };
+        let parts: Vec<_> = relative.components().collect();
+        let mut current = self.root.clone();
+        for (index, part) in parts.iter().enumerate() {
+            current.push(part);
+            let Some(row) = self.entries.iter().position(|entry| entry.path == current) else {
+                return false;
+            };
+            let is_last = index + 1 == parts.len();
+            if is_last {
+                self.selected = row;
+            } else if self.entries[row].kind == (EntryKind::Folder { is_expanded: false })
+                && self.expand(row).is_err()
+            {
+                return false;
+            }
+        }
+        !parts.is_empty()
+    }
+
     pub fn select(&mut self, row: usize) {
         if row < self.entries.len() {
             self.selected = row;
@@ -337,6 +379,31 @@ mod tests {
             .iter()
             .map(|entry| format!("{}{}", "  ".repeat(entry.depth), entry.name))
             .collect()
+    }
+
+    #[test]
+    fn revealing_a_file_opens_its_folders_and_selects_it() {
+        let root = sample("reveal");
+        let mut tree = ProjectTree::open(&root).unwrap();
+        let root = tree.root().to_path_buf();
+        assert!(tree.reveal(&root.join("src/main.rs")));
+        assert_eq!(
+            rows(&tree),
+            ["src", "  lib", "  main.rs", "b.txt", "README.md"]
+        );
+        assert_eq!(tree.selected(), 2);
+        // where `a` makes a file: beside a file, inside a folder
+        assert_eq!(tree.folder_for_new(), root.join("src"));
+        tree.select(0);
+        assert_eq!(tree.folder_for_new(), root.join("src"));
+        tree.select(3);
+        assert_eq!(tree.folder_for_new(), root);
+        // hidden, outside or gone: not in the tree
+        assert!(!tree.reveal(&root.join(".git")));
+        assert!(!tree.reveal(Path::new("/elsewhere/x")));
+        assert!(!tree.reveal(&root.join("src/gone.rs")));
+        assert_eq!(tree.selected(), 3, "the selection stays");
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

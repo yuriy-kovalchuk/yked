@@ -35,14 +35,15 @@ pub enum Outcome {
     Failed(String),
 }
 
-enum Event {
+pub enum Event {
     Progress(String),
     Finished(Outcome),
 }
 
 /// An operation running in the background.
 pub struct Task {
-    pub operation: Operation,
+    /// What runs, for the message line: "Push", "Commit", ...
+    pub label: &'static str,
     /// git's latest progress line.
     pub progress: String,
     events: Receiver<Event>,
@@ -50,19 +51,27 @@ pub struct Task {
 
 impl Task {
     pub fn start(root: &Path, operation: Operation) -> Self {
-        let (sender, events) = mpsc::channel();
         let root = root.to_path_buf();
+        Self::spawn(operation.label(), move |sender| match operation {
+            Operation::Update => update(&root, sender),
+            Operation::Push => push(&root, sender),
+            Operation::Fetch => fetch(&root, sender),
+        })
+    }
+
+    /// Runs `work` on a worker thread; it may send progress lines on the way.
+    pub fn spawn(
+        label: &'static str,
+        work: impl FnOnce(&Sender<Event>) -> Outcome + Send + 'static,
+    ) -> Self {
+        let (sender, events) = mpsc::channel();
         std::thread::spawn(move || {
-            let outcome = match operation {
-                Operation::Update => update(&root, &sender),
-                Operation::Push => push(&root, &sender),
-                Operation::Fetch => fetch(&root, &sender),
-            };
+            let outcome = work(&sender);
             // nobody listens once the session has gone
             let _ = sender.send(Event::Finished(outcome));
         });
         Self {
-            operation,
+            label,
             progress: String::new(),
             events,
         }

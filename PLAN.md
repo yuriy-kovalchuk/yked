@@ -11,10 +11,8 @@ start the next one until `make check` is green. What is already built is in `COM
 
 ## M4: IDE shell
 
-- Resizing splits (keys and mouse).
 - Double-Shift for Search Everywhere (needs the kitty keyboard protocol).
 - A Symbols tab in Search Everywhere (with LSP in M8).
-- Project tree: create, rename and delete files; refreshing it; revealing the current file in it.
 - Markdown preview: images (kitty / iTerm2 graphics), clickable links, table column
   alignment, more vim motions on the page (`w b gg G`, `/` search), a double click selecting a
   word, opening the page where the text was.
@@ -22,9 +20,6 @@ start the next one until `make check` is green. What is already built is in `COM
 
 ## M5: Git, part 1
 
-- Commit and Push.
-- The commit running in the background (a slow pre-commit hook freezes the screen until it ends).
-- Clicking files in the Commit dialog.
 - Ctrl+Enter to commit (needs the kitty keyboard protocol).
 
 ## M6: Git, part 2

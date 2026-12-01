@@ -4,6 +4,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use ratatui::crossterm::event::KeyCode;
@@ -12,10 +13,11 @@ use crate::action::{
     Action, CommitAction, DiffAction, GitAction, MergeAction, PopupAction, ProjectAction,
 };
 use crate::branches::{Branches, Request};
-use crate::commit::CommitPanel;
+use crate::commit::{self, CommitPanel};
 use crate::conflicts::Conflicts;
 use crate::diff_view::DiffView;
 use crate::editor::{Direction, Editor, WindowId};
+use crate::file_dialog::{FileDialog, Request as FileRequest};
 use crate::find_in_files::{self, FindInFiles};
 use crate::git::blame::Blame;
 use crate::git::branch::{self, BranchError};
@@ -76,6 +78,18 @@ pub enum MouseTarget {
     TreeEdge(u16),
     /// A key in the leader's guide.
     WhichKey(usize),
+    /// The edge before a window (the divider on its left when `vertical`, otherwise its tab
+    /// bar past the tabs), or the column or row `at` a drag of it has reached.
+    WindowEdge {
+        window: WindowId,
+        vertical: bool,
+        at: u16,
+    },
+    /// A file in the Commit dialog, or its checkbox.
+    CommitFile {
+        row: usize,
+        on_tick: bool,
+    },
     Nothing,
 }
 
@@ -106,6 +120,10 @@ pub struct Session {
     drag_anchor: Option<crate::text::Position>,
     /// Whether the Project tool window's edge is being dragged.
     is_resizing_tree: bool,
+    /// The file the Project tool window last showed as current, while it is shown.
+    followed: Option<PathBuf>,
+    /// The window whose edge (left when true, otherwise top) is being dragged.
+    resizing_window: Option<(WindowId, bool)>,
     /// The last press, to tell a double click.
     last_press: Option<(Instant, MouseTarget)>,
     /// Keys since the editor was last idle in Normal mode, each marked if it was a count digit.
@@ -127,8 +145,10 @@ pub struct Session {
     diff_view: Option<DiffView>,
     /// Where focus goes back to when the diff viewer closes.
     focus_before_diff: Focus,
-    /// Update Project, Push or Fetch, while one runs in the background.
+    /// A commit, Update Project, Push or Fetch, while one runs in the background.
     remote: Option<Task>,
+    /// The commit `remote` is making, and whether a push follows it.
+    committing: Option<(Arc<commit::Request>, bool)>,
     /// The merge window, over the Conflicts dialog while open.
     merge_view: Option<MergeView>,
     /// The Git panel, over the editor while it or what it opened has focus.
@@ -154,6 +174,8 @@ impl Session {
             sequence_started: Instant::now(),
             drag_anchor: None,
             is_resizing_tree: false,
+            followed: None,
+            resizing_window: None,
             last_press: None,
             recording: Vec::new(),
             recording_revision: 0,
@@ -166,6 +188,7 @@ impl Session {
             diff_view: None,
             focus_before_diff: Focus::Editor,
             remote: None,
+            committing: None,
             merge_view: None,
             git_panel: None,
             annotations: HashMap::new(),
@@ -362,7 +385,7 @@ impl Session {
     /// What runs in the background and its latest progress, for the message line.
     pub fn progress(&self) -> Option<(&'static str, &str)> {
         let task = self.remote.as_ref()?;
-        Some((task.operation.label(), &task.progress))
+        Some((task.label, &task.progress))
     }
 
     pub fn is_busy(&self) -> bool {
@@ -401,6 +424,7 @@ impl Session {
                 self.remote = None;
                 self.editor.reload_changed_files();
                 let is_conflict = matches!(outcome, Outcome::Conflicts(_));
+                let is_done = matches!(outcome, Outcome::Done(_));
                 let (Outcome::Done(message)
                 | Outcome::Conflicts(message)
                 | Outcome::Failed(message)) = outcome;
@@ -408,6 +432,9 @@ impl Session {
                 self.reload_git_panel();
                 if is_conflict {
                     self.open_conflicts();
+                }
+                if let Some((request, then_push)) = self.committing.take() {
+                    self.finish_commit(&request, is_done, then_push);
                 }
             }
             return true;
@@ -535,6 +562,11 @@ impl Session {
     }
 
     pub fn handle_key(&mut self, key: Key) {
+        self.feed_key(key);
+        self.follow_current_file();
+    }
+
+    fn feed_key(&mut self, key: Key) {
         if self.dispatcher.pending().is_empty() {
             self.sequence_started = Instant::now();
         }
@@ -639,6 +671,11 @@ impl Session {
         self.is_resizing_tree
     }
 
+    /// The window whose edge is being dragged, and whether it is its left edge.
+    pub fn resizing_window(&self) -> Option<(WindowId, bool)> {
+        self.resizing_window
+    }
+
     /// A mouse event over `target`; `text_height` is how many lines of text are shown.
     pub fn handle_mouse(
         &mut self,
@@ -647,6 +684,11 @@ impl Session {
         now: Instant,
         text_height: usize,
     ) {
+        self.mouse(kind, target, now, text_height);
+        self.follow_current_file();
+    }
+
+    fn mouse(&mut self, kind: MouseKind, target: MouseTarget, now: Instant, text_height: usize) {
         if self.editor.mode() == Mode::Command {
             return;
         }
@@ -683,10 +725,7 @@ impl Session {
             return;
         }
         if self.is_commit_shown {
-            // a click outside the dialog closes it, as the other popups do
-            if kind == MouseKind::Press && target == MouseTarget::Nothing {
-                self.close_commit();
-            }
+            self.commit_mouse(kind, target, now);
             return;
         }
         if let Some(panel) = &mut self.git_panel {
@@ -741,6 +780,25 @@ impl Session {
                     tree.set_width(column + 1);
                 }
             }
+            (
+                MouseKind::Press,
+                MouseTarget::WindowEdge {
+                    window, vertical, ..
+                },
+            ) => {
+                self.dispatcher.cancel();
+                self.resizing_window = Some((window, vertical));
+            }
+            (
+                MouseKind::Drag,
+                MouseTarget::WindowEdge {
+                    window,
+                    vertical,
+                    at,
+                },
+            ) if self.resizing_window == Some((window, vertical)) => {
+                self.editor.drag_window_edge(window, vertical, at);
+            }
             (MouseKind::Press, MouseTarget::Branch) => {
                 self.dispatcher.cancel();
                 self.open_branches();
@@ -766,9 +824,42 @@ impl Session {
         if kind == MouseKind::Release {
             self.drag_anchor = None;
             self.is_resizing_tree = false;
+            self.resizing_window = None;
         }
         if kind == MouseKind::Press {
             // a double click ends the run, so a third press starts over
+            self.last_press = (!is_double_click).then_some((now, target));
+        }
+    }
+
+    /// In the Commit dialog: a click selects a file (and leaves the message), one on its
+    /// checkbox ticks it, a double click shows its diff, the wheel moves through the files.
+    /// A click outside the dialog closes it, as the other popups do.
+    fn commit_mouse(&mut self, kind: MouseKind, target: MouseTarget, now: Instant) {
+        let is_double_click = kind == MouseKind::Press
+            && self
+                .last_press
+                .is_some_and(|(at, last)| last == target && now - at < DOUBLE_CLICK);
+        match (kind, target) {
+            (MouseKind::Press, MouseTarget::CommitFile { row, on_tick }) => {
+                self.commit.select(row);
+                self.commit_action(CommitAction::LeaveMessage);
+                if on_tick {
+                    self.commit_action(CommitAction::Toggle);
+                } else if is_double_click {
+                    self.commit_action(CommitAction::ShowDiff);
+                }
+            }
+            (MouseKind::Press, MouseTarget::Nothing) => self.close_commit(),
+            (MouseKind::ScrollUp | MouseKind::ScrollDown, MouseTarget::CommitFile { .. }) => {
+                let up = kind == MouseKind::ScrollUp;
+                self.commit
+                    .move_by(if up { -SCROLL_LINES } else { SCROLL_LINES });
+                self.refresh_commit_preview();
+            }
+            _ => {}
+        }
+        if kind == MouseKind::Press {
             self.last_press = (!is_double_click).then_some((now, target));
         }
     }
@@ -821,6 +912,24 @@ impl Session {
     }
 
     fn popup_action(&mut self, action: PopupAction) {
+        if let Some(Popup::File(dialog)) = &self.popup {
+            match action {
+                PopupAction::Open => {
+                    // a name already taken keeps the dialog open, to type another
+                    if let Some(request) = dialog.open()
+                        && self.run_file_request(&request)
+                    {
+                        self.close_popup();
+                    }
+                    return;
+                }
+                PopupAction::Close => {
+                    self.close_popup();
+                    return;
+                }
+                _ => {}
+            }
+        }
         if let Some(Popup::Conflicts(conflicts)) = &self.popup {
             match action {
                 PopupAction::Open => {
@@ -985,6 +1094,58 @@ impl Session {
         )
     }
 
+    /// Creates, renames or deletes a file or folder from the Project tool window; open tabs
+    /// of a moved file follow it, those of a deleted one close. The tree shows what is new.
+    /// Returns whether it worked; if not, the message line says why.
+    fn run_file_request(&mut self, request: &FileRequest) -> bool {
+        let root = self.project_root();
+        // the open files it moves or deletes, found while they are still there
+        let affected = match request {
+            FileRequest::Rename { from: path, .. } | FileRequest::Delete(path) => {
+                self.editor.open_files_under(path)
+            }
+            FileRequest::Create { .. } => Vec::new(),
+        };
+        if let Err(error) = request.run() {
+            self.editor.show_message(format!("project: {error}"));
+            return false;
+        }
+        let name = |path: &Path| relative_name(&root, path);
+        let (message, selected) = match request {
+            FileRequest::Create { path, is_folder } => {
+                let slash = if *is_folder { "/" } else { "" };
+                (format!("Created {}{slash}", name(path)), Some(path))
+            }
+            FileRequest::Rename { from, to } => {
+                for (opened, full) in &affected {
+                    let inside = full.strip_prefix(from).unwrap_or(Path::new(""));
+                    let moved = if inside.as_os_str().is_empty() {
+                        to.clone()
+                    } else {
+                        to.join(inside)
+                    };
+                    self.editor.rename_open_file(opened, &moved);
+                }
+                (format!("Renamed {} to {}", name(from), name(to)), Some(to))
+            }
+            FileRequest::Delete(path) => {
+                for (opened, _) in &affected {
+                    self.editor.close_open_file(opened);
+                }
+                (format!("Deleted {}", name(path)), None)
+            }
+        };
+        if let Some(tree) = &mut self.project {
+            // the watcher would catch up too, but the new name is to be selected now
+            let _ = tree.reload();
+            if let Some(path) = selected {
+                tree.reveal(path);
+            }
+        }
+        self.editor.show_message(message);
+        true
+    }
+
     fn close_popup(&mut self) {
         self.popup = None;
         self.focus = self.focus_before_popup;
@@ -1031,6 +1192,11 @@ impl Session {
 
     fn commit_action(&mut self, action: CommitAction) {
         self.carry_out_commit_action(action);
+        self.refresh_commit_preview();
+    }
+
+    /// The Commit dialog's diff follows its selection.
+    fn refresh_commit_preview(&mut self) {
         if let Some(git) = self.git.as_ref().filter(|_| self.is_commit_shown) {
             self.commit.refresh_preview(git.root(), false);
         }
@@ -1058,18 +1224,8 @@ impl Session {
                 let root = self.git.as_ref().map(|git| git.root().to_path_buf());
                 panel.toggle_amend(|| git::last_message(&root?));
             }
-            CommitAction::Commit => {
-                let Some(root) = self.git.as_ref().map(|git| git.root().to_path_buf()) else {
-                    return;
-                };
-                match panel.commit(&root) {
-                    Ok(summary) => {
-                        self.close_commit();
-                        self.editor.show_message(summary);
-                    }
-                    Err(problem) => self.editor.show_message(problem),
-                }
-            }
+            CommitAction::Commit => self.start_commit(false),
+            CommitAction::CommitAndPush => self.start_commit(true),
             CommitAction::Close => self.close_commit(),
             CommitAction::Chunk { forward } => panel.move_chunk(forward),
             CommitAction::ToggleChunk => panel.toggle_chunk(),
@@ -1236,6 +1392,47 @@ impl Session {
         }
     }
 
+    /// Commits the ticked files in the background (a slow hook leaves the screen working);
+    /// one git operation at a time.
+    fn start_commit(&mut self, then_push: bool) {
+        let Some(root) = self.git.as_ref().map(|git| git.root().to_path_buf()) else {
+            return;
+        };
+        if let Some(running) = &self.remote {
+            let message = format!("{} is still running", running.label);
+            self.editor.show_message(message);
+            return;
+        }
+        let request = match self.commit.prepare(&root) {
+            Ok(request) => Arc::new(request),
+            Err(problem) => {
+                self.editor.show_message(problem);
+                return;
+            }
+        };
+        let worker = Arc::clone(&request);
+        self.remote = Some(Task::spawn("Commit", move |_| match worker.run() {
+            Ok(summary) => Outcome::Done(summary),
+            Err(problem) => Outcome::Failed(problem),
+        }));
+        self.committing = Some((request, then_push));
+    }
+
+    /// The commit ended: done, the dialog clears and closes (and the push starts, if one
+    /// follows); failed, it keeps the ticks and message to try again.
+    fn finish_commit(&mut self, request: &commit::Request, is_done: bool, then_push: bool) {
+        if !is_done {
+            return;
+        }
+        self.commit.committed(request);
+        if self.is_commit_shown && self.focus == Focus::Commit {
+            self.close_commit();
+        }
+        if then_push {
+            self.start_remote(Operation::Push);
+        }
+    }
+
     /// Update Project, Push or Fetch, in the background; one at a time.
     fn start_remote(&mut self, operation: Operation) {
         let Some(root) = self.git_root().map(Path::to_path_buf) else {
@@ -1244,7 +1441,7 @@ impl Session {
             return;
         };
         if let Some(running) = &self.remote {
-            let message = format!("{} is still running", running.operation.label());
+            let message = format!("{} is still running", running.label);
             self.editor.show_message(message);
             return;
         }
@@ -1634,11 +1831,49 @@ impl Session {
         self.focus = Focus::Project;
     }
 
+    /// As LazyVim's explorer: while the Project tool window shows, the file being edited is
+    /// selected in it, its folders opened.
+    fn follow_current_file(&mut self) {
+        let Some(tree) = self.project.as_mut().filter(|_| self.is_project_shown) else {
+            // shown again, it finds the file again
+            self.followed = None;
+            return;
+        };
+        let current = self.editor.buffer().path();
+        if current == self.followed.as_deref() {
+            return;
+        }
+        self.followed = current.map(Path::to_path_buf);
+        if let Some(full) = current.and_then(|path| path.canonicalize().ok()) {
+            tree.reveal(&full);
+        }
+    }
+
     fn project_action(&mut self, action: ProjectAction) {
         let Some(tree) = self.project.as_mut().filter(|_| self.is_project_shown) else {
             return;
         };
+        let selected = tree.selected_entry().map(|entry| entry.path.clone());
+        let dialog = match action {
+            ProjectAction::Add => Some(FileDialog::new_file(&tree.folder_for_new(), tree.root())),
+            ProjectAction::Rename => selected.as_deref().map(FileDialog::rename),
+            ProjectAction::Delete => selected
+                .as_deref()
+                .map(|path| FileDialog::delete(path, tree.root())),
+            _ => None,
+        };
+        if let Some(dialog) = dialog {
+            self.open_popup(Popup::File(dialog));
+            return;
+        }
         let opened = match action {
+            ProjectAction::Add | ProjectAction::Rename | ProjectAction::Delete => return,
+            ProjectAction::Refresh => {
+                if let Err(error) = tree.reload() {
+                    self.editor.show_message(format!("project: {error}"));
+                }
+                return;
+            }
             ProjectAction::Open | ProjectAction::OpenInSplit { .. } => tree.open_selected(),
             ProjectAction::Toggle => tree.toggle_selected(),
             ProjectAction::Down => return tree.move_by(1),
@@ -1762,6 +1997,96 @@ mod tests {
     fn open_file(session: &Session) -> Option<String> {
         let path = session.editor().buffer().path()?;
         Some(path.file_name()?.to_string_lossy().into_owned())
+    }
+
+    #[test]
+    fn files_are_added_renamed_and_deleted_from_the_tree() {
+        let (mut session, root) = on_folder("file-ops", "");
+        let type_keys = |session: &mut Session, notation: &str| {
+            for key in keys(notation) {
+                session.handle_key(key);
+            }
+        };
+        let selected = |session: &Session| {
+            let tree = session.project().unwrap();
+            tree.selected_entry().unwrap().path.clone()
+        };
+
+        // `a` on the docs folder: a file in a new folder there, selected once made
+        type_keys(&mut session, "a");
+        assert!(matches!(session.popup(), Some(Popup::File(_))));
+        type_keys(&mut session, "src/x.rs<CR>");
+        assert!(root.join("docs/src/x.rs").is_file());
+        assert!(session.popup().is_none());
+        assert_eq!(session.focus(), Focus::Project);
+        assert_eq!(selected(&session), root.join("docs/src/x.rs"));
+        assert_eq!(session.editor().status(), Some("Created docs/src/x.rs"));
+        // on a file: beside it; a name ending in / is a folder
+        type_keys(&mut session, "anew/<CR>");
+        assert!(root.join("docs/src/new").is_dir());
+        // a name taken keeps the dialog open to type another
+        type_keys(&mut session, "Ganotes.txt<CR>");
+        assert!(session.popup().is_some());
+        let status = session.editor().status().unwrap_or_default();
+        assert!(status.contains("already exists"), "{status}");
+        type_keys(&mut session, "<Esc>");
+        assert_eq!(session.focus(), Focus::Project);
+
+        // an open file with unsaved changes follows its rename
+        type_keys(&mut session, "lAhi<Esc> er<C-u>renamed.md<CR>");
+        let renamed = root.join("renamed.md");
+        assert_eq!(std::fs::read_to_string(&renamed).unwrap(), "note\n");
+        assert_eq!(session.editor().buffer().path(), Some(renamed.as_path()));
+        assert_eq!(session.editor().buffer().line(0).to_string(), "notehi");
+        assert_eq!(selected(&session), renamed);
+
+        // deleting asks first; Esc keeps it, Enter deletes it and closes its tab
+        type_keys(&mut session, "d<Esc>");
+        assert!(renamed.exists());
+        type_keys(&mut session, "d<CR>");
+        assert!(!renamed.exists());
+        assert_eq!(session.editor().buffer().path(), None, "its tab closed");
+        assert_eq!(session.editor().status(), Some("Deleted renamed.md"));
+        // a folder goes with what is in it
+        type_keys(&mut session, "ggd<CR>");
+        assert!(!root.join("docs").exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn the_tree_follows_the_current_file_and_u_reads_it_again() {
+        let (mut session, root) = on_folder("follow", "");
+        let type_keys = |session: &mut Session, notation: &str| {
+            for key in keys(notation) {
+                session.handle_key(key);
+            }
+        };
+        let selected = |session: &Session| {
+            let tree = session.project().unwrap();
+            tree.selected_entry().unwrap().path.clone()
+        };
+        let guide = root.join("docs/guide.md");
+        type_keys(&mut session, &format!("<Esc>:e {}<CR>", guide.display()));
+        assert_eq!(
+            selected(&session),
+            guide,
+            "its folder opened, the file selected"
+        );
+
+        // hidden, it doesn't follow; shown again, it finds the file
+        type_keys(&mut session, " e e");
+        assert!(session.project().is_none());
+        let notes = root.join("notes.txt");
+        type_keys(&mut session, &format!(":e {}<CR>", notes.display()));
+        type_keys(&mut session, " e");
+        assert_eq!(selected(&session), notes);
+
+        // `u`: files made outside show at once
+        std::fs::write(root.join("fresh.txt"), "").unwrap();
+        type_keys(&mut session, "u");
+        let tree = session.project().unwrap();
+        assert!(tree.entries().iter().any(|entry| entry.name == "fresh.txt"));
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -2017,6 +2342,7 @@ mod tests {
         assert_eq!(session.focus(), Focus::Project);
         // tick the unversioned file too, finish the message and commit with `c`
         type_keys(&mut session, " gcj <Tab><CR><CR>With a body<C-c>");
+        session.wait_for_background();
         assert_eq!(
             session.editor().status(),
             Some("Committed 2 files: Add new")
@@ -2280,6 +2606,7 @@ mod tests {
         for key in keys(" gc]c]cx<Tab>Change one<Esc><Esc>c") {
             session.handle_key(key);
         }
+        session.wait_for_background();
         assert_eq!(
             session.editor().status(),
             Some("Committed 1 file: Change one")
@@ -2518,12 +2845,153 @@ mod tests {
                 .starts_with("Merge branch 'other'")
         );
         type_keys(&mut session, "c");
+        session.wait_for_background();
         let parents = git::run(&dir, &["rev-list", "--parents", "-n1", "HEAD"]).unwrap();
         assert_eq!(
             String::from_utf8_lossy(&parents).split_whitespace().count(),
             3
         );
         assert_eq!(git::merge::operation(&dir), git::merge::Operation::Other);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_commit_runs_in_the_background_and_a_rejected_one_keeps_the_dialog() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = crate::testing::git_repository("commit-background", &[("a.txt", "a\n")]);
+        std::fs::write(dir.join("a.txt"), "a2\n").unwrap();
+        // a pre-commit hook that says no while .git/reject exists, and otherwise waits for
+        // .git/go (5 s at most)
+        let hooks = dir.join(".git/hooks");
+        std::fs::create_dir_all(&hooks).unwrap();
+        let hook = hooks.join("pre-commit");
+        let script = "#!/bin/sh\n\
+            if [ -f .git/reject ]; then echo 'lint failed' >&2; exit 1; fi\n\
+            i=0\n\
+            while [ ! -f .git/go ] && [ $i -lt 100 ]; do sleep 0.05; i=$((i+1)); done\n";
+        std::fs::write(&hook, script).unwrap();
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        git::run(&dir, &["config", "core.hooksPath", hooks.to_str().unwrap()]).unwrap();
+        std::fs::write(dir.join(".git/reject"), "").unwrap();
+        let editor = Editor::for_test(Buffer::default());
+        let mut session = Session::new(editor)
+            .with_project(ProjectTree::open(&dir).unwrap())
+            .with_git();
+        session.wait_for_background();
+        let type_keys = |session: &mut Session, notation: &str| {
+            for key in keys(notation) {
+                session.handle_key(key);
+            }
+        };
+
+        // the hook says no: the dialog stays, with its message, and tells why
+        type_keys(&mut session, " gc<Tab>Fix<Esc><Esc>c");
+        session.wait_for_background();
+        let status = session.editor().status().unwrap_or_default().to_string();
+        assert!(status.starts_with("Commit failed"), "{status}");
+        assert!(status.contains("lint failed"), "{status}");
+        let panel = session.commit_panel().expect("still open");
+        assert_eq!(panel.message_box().text(), "Fix");
+
+        // a slow hook: keys are taken while it runs, and a second commit waits its turn
+        std::fs::remove_file(dir.join(".git/reject")).unwrap();
+        type_keys(&mut session, "c");
+        assert_eq!(session.progress().map(|(name, _)| name), Some("Commit"));
+        assert_eq!(git::last_message(&dir).as_deref(), Some("start"));
+        type_keys(&mut session, "c");
+        assert_eq!(session.editor().status(), Some("Commit is still running"));
+        std::fs::write(dir.join(".git/go"), "").unwrap();
+        session.wait_for_background();
+        assert_eq!(session.editor().status(), Some("Committed 1 file: Fix"));
+        assert!(session.commit_panel().is_none(), "committing closes it");
+        assert_eq!(git::last_message(&dir).as_deref(), Some("Fix"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn commit_and_push_pushes_what_was_committed() {
+        let (mine, _) = crate::testing::git_repository_with_remote("commit-push");
+        let editor = Editor::for_test(Buffer::default());
+        let mut session = Session::new(editor)
+            .with_project(ProjectTree::open(&mine).unwrap())
+            .with_git();
+        session.wait_for_background();
+        let pushed = |dir: &Path| {
+            let subject = git::run(dir, &["log", "-1", "--format=%s", "origin/main"]).unwrap();
+            String::from_utf8(subject).unwrap().trim().to_string()
+        };
+        // Ctrl+P while typing the message, P in the file list
+        for (edit, notation, subject) in [
+            ("ONE\n", " gc<Tab>First<C-p>", "First"),
+            ("TWO\n", " gc<Tab>Second<Esc><Esc>P", "Second"),
+        ] {
+            std::fs::write(mine.join("a.txt"), edit).unwrap();
+            for key in keys(notation) {
+                session.handle_key(key);
+            }
+            session.wait_for_background();
+            assert_eq!(
+                session.editor().status(),
+                Some("Pushed 1 commit to origin/main")
+            );
+            assert!(session.commit_panel().is_none());
+            assert_eq!(pushed(&mine), subject);
+        }
+        crate::testing::clean_up_remote(&mine);
+    }
+
+    #[test]
+    fn clicking_files_in_the_commit_dialog_selects_ticks_and_shows_their_diff() {
+        let dir =
+            crate::testing::git_repository("commit-mouse", &[("a.txt", "a\n"), ("b.txt", "b\n")]);
+        std::fs::write(dir.join("a.txt"), "a2\n").unwrap();
+        std::fs::write(dir.join("b.txt"), "b2\n").unwrap();
+        let editor = Editor::for_test(Buffer::default());
+        let mut session = Session::new(editor)
+            .with_project(ProjectTree::open(&dir).unwrap())
+            .with_git();
+        session.wait_for_background();
+        for key in keys(" gc<Tab>") {
+            session.handle_key(key);
+        }
+        let start = Instant::now();
+        let press = |session: &mut Session, row, on_tick, after_ms| {
+            let target = MouseTarget::CommitFile { row, on_tick };
+            let at = start + Duration::from_millis(after_ms);
+            session.handle_mouse(MouseKind::Press, target, at, 10);
+        };
+        let panel = |session: &Session| session.commit_panel().unwrap().selected();
+
+        // a click on a file selects it, its diff shows and keys go back to the list
+        press(&mut session, 1, false, 0);
+        assert_eq!(panel(&session), 1);
+        assert_eq!(session.input_mode(), Mode::CommitFiles);
+        let preview = session.commit_panel().unwrap().preview().unwrap();
+        assert_eq!(preview.path, dir.join("b.txt"));
+        // a click on its checkbox unticks it
+        press(&mut session, 1, true, 1000);
+        assert!(
+            !session
+                .commit_panel()
+                .unwrap()
+                .is_checked(&dir.join("b.txt"))
+        );
+        // the wheel moves through the files
+        session.handle_mouse(
+            MouseKind::ScrollUp,
+            MouseTarget::CommitFile {
+                row: 1,
+                on_tick: false,
+            },
+            start,
+            10,
+        );
+        assert_eq!(panel(&session), 0);
+        // a double click shows the file's diff side by side
+        press(&mut session, 0, false, 2000);
+        assert!(session.diff_view().is_none());
+        press(&mut session, 0, false, 2100);
+        assert!(session.diff_view().is_some());
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -2617,6 +3085,40 @@ mod tests {
         mouse(Drag, MouseTarget::TreeEdge(30));
         assert_eq!(width(&session), 16, "a drag that didn't start on the edge");
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn dragging_a_windows_edge_resizes_the_split() {
+        use MouseKind::*;
+        let mut session = Session::new(Editor::for_test(Buffer::from_text("a")));
+        for key in keys("<C-w>v") {
+            session.handle_key(key);
+        }
+        let right = session.editor().active_window();
+        let widths = |session: &Session| -> Vec<u16> {
+            let editor = session.editor();
+            let arranged = editor.layout().arrange(editor.windows_area.get());
+            arranged.iter().map(|(_, area)| area.width).collect()
+        };
+        let edge = |at| MouseTarget::WindowEdge {
+            window: right,
+            vertical: true,
+            at,
+        };
+        let start = Instant::now();
+        let mut mouse = |kind, target| session.handle_mouse(kind, target, start, 10);
+        // 80 columns: 40 | 39, the divider at column 40
+        mouse(Press, edge(40));
+        mouse(Drag, edge(25));
+        mouse(Release, edge(25));
+        assert_eq!(widths(&session), [25, 54], "the divider follows the mouse");
+        let mut mouse = |kind, target| session.handle_mouse(kind, target, start, 10);
+        mouse(Drag, edge(60));
+        assert_eq!(
+            widths(&session),
+            [25, 54],
+            "a drag that didn't start on the edge"
+        );
     }
 
     #[test]

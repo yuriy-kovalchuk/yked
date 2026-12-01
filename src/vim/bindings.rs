@@ -1,4 +1,4 @@
-use ratatui::crossterm::event::KeyCode;
+use ratatui::crossterm::event::{KeyCode, KeyModifiers};
 
 use super::{BracketKind, FindKind, Mode, Motion, Operator, QuoteKind, TextObject, WordKind};
 use crate::action::{
@@ -382,6 +382,11 @@ fn bind_project(keymap: &mut Keymap) {
         (chars("h"), Close),
         (vec![Key::plain(KeyCode::Left)], Close),
         (chars("q"), Hide),
+        // LazyVim's explorer
+        (chars("a"), Add),
+        (chars("r"), Rename),
+        (chars("d"), Delete),
+        (chars("u"), Refresh),
     ];
     for (keys, action) in keys {
         keymap.bind(tree, &keys, actions([Action::Project(action)]));
@@ -450,6 +455,7 @@ fn bind_commit(keymap: &mut Keymap) {
         (Key::char('q'), Action::Commit(Close)),
         // lazygit's keys, without a modifier
         (Key::char('c'), Action::Commit(Commit)),
+        (Key::char('P'), Action::Commit(CommitAndPush)),
         (Key::char('A'), Action::Commit(ToggleAmend)),
         (Key::plain(KeyCode::Esc), Action::Commit(Close)),
     ];
@@ -475,6 +481,8 @@ fn bind_commit(keymap: &mut Keymap) {
             actions([Action::Commit(ToggleAmend)]),
         );
         keymap.bind(mode, &[Key::ctrl('c')], actions([Action::Commit(Commit)]));
+        let commit_and_push = actions([Action::Commit(CommitAndPush)]);
+        keymap.bind(mode, &[Key::ctrl('p')], commit_and_push);
     }
 }
 
@@ -692,6 +700,32 @@ fn bind_windows(keymap: &mut Keymap) {
     ];
     for (c, binding) in window_keys {
         keymap.bind(normal, &[Key::ctrl('w'), Key::char(c)], binding);
+    }
+    // sizes: vim's keys take a count (3<C-w>+); LazyVim's <C-arrows> go by 2
+    let resize = |vertical, cells| Action::ResizeWindow { vertical, cells };
+    for (c, vertical, cells) in [
+        ('+', false, 1),
+        ('-', false, -1),
+        ('>', true, 1),
+        ('<', true, -1),
+    ] {
+        let keys = [Key::ctrl('w'), Key::char(c)];
+        keymap.bind(normal, &keys, Binding::Repeat(resize(vertical, cells)));
+    }
+    let equalize = actions([Action::EqualizeWindows]);
+    keymap.bind(normal, &[Key::ctrl('w'), Key::char('=')], equalize);
+    let arrows = [
+        (KeyCode::Up, false, 2),
+        (KeyCode::Down, false, -2),
+        (KeyCode::Left, true, -2),
+        (KeyCode::Right, true, 2),
+    ];
+    for (code, vertical, cells) in arrows {
+        let key = Key {
+            code,
+            modifiers: KeyModifiers::CONTROL,
+        };
+        keymap.bind(normal, &[key], actions([resize(vertical, cells)]));
     }
     keymap.bind(normal, &[Key::char(LEADER), Key::char('|')], split_right());
     keymap.bind(normal, &[Key::char(LEADER), Key::char('-')], split_below());

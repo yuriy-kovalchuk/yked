@@ -76,6 +76,11 @@ impl Buffer {
         self.path.as_deref()
     }
 
+    /// The file was moved to `path`: the text is saved there from now on.
+    pub fn set_path(&mut self, path: PathBuf) {
+        self.path = Some(path);
+    }
+
     /// Whether the text differs from the file on disk; undoing back to it counts as clean.
     pub fn is_dirty(&self) -> bool {
         self.history.is_modified()

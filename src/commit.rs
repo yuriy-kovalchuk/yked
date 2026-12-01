@@ -204,6 +204,11 @@ impl CommitPanel {
         self.selected = self.selected.saturating_add_signed(rows).min(last);
     }
 
+    /// A click on the file row `row`.
+    pub fn select(&mut self, row: usize) {
+        self.selected = row.min(self.rows.len().saturating_sub(1));
+    }
+
     /// Ticks or unticks the selected file, all of its changes.
     pub fn toggle_selected(&mut self) {
         let Some(path) = self.selected_change().map(|change| change.path.clone()) else {
@@ -279,43 +284,80 @@ impl CommitPanel {
         }
     }
 
-    /// Commits the ticked files with the message; on success the message is cleared and a
-    /// summary returned, otherwise what went wrong.
-    pub fn commit(&mut self, root: &Path) -> Result<String, String> {
+    /// What committing now would do: the message, the ticked files and, for partly ticked
+    /// ones, the text to record; or why there is nothing to commit. git runs later, in
+    /// [`Request::run`], off the screen's thread (hooks can be slow).
+    pub fn prepare(&self, root: &Path) -> Result<Request, String> {
         let message = self.message.text();
         let subject = message.lines().next().unwrap_or("").trim().to_string();
         if subject.is_empty() {
             return Err("Commit: the message is empty".to_string());
         }
-        let mut chosen = Vec::new();
+        let mut files = Vec::new();
         for change in self
             .rows
             .iter()
             .filter(|change| self.is_checked(&change.path))
         {
-            chosen.push(CommitFile {
-                change,
-                partial: self.partial_text(root, change)?,
-            });
+            files.push((change.clone(), self.partial_text(root, change)?));
         }
-        if chosen.is_empty() && !self.is_amend {
+        if files.is_empty() && !self.is_amend {
             return Err("Commit: no files are ticked".to_string());
         }
-        git::commit(root, &message, &chosen, self.is_amend)
+        Ok(Request {
+            root: root.to_path_buf(),
+            message,
+            subject,
+            files,
+            is_amend: self.is_amend,
+        })
+    }
+
+    /// After `request` was committed: the message is cleared (unless it was changed since),
+    /// Amend turned off and the partial ticks forgotten.
+    pub fn committed(&mut self, request: &Request) {
+        if self.message.text() == request.message {
+            self.message.set_text("");
+            self.is_editing_message = false;
+        }
+        self.is_amend = false;
+        self.excluded.clear();
+        self.chunk = None;
+    }
+}
+
+/// A commit ready to be made, apart from the dialog so it can run on another thread.
+#[derive(Debug)]
+pub struct Request {
+    root: PathBuf,
+    message: String,
+    subject: String,
+    /// The ticked files, each with the text to record for a partial commit.
+    files: Vec<(Change, Option<String>)>,
+    is_amend: bool,
+}
+
+impl Request {
+    /// Commits; a summary for the message line, or what went wrong (a hook's complaint).
+    pub fn run(&self) -> Result<String, String> {
+        let files: Vec<CommitFile> = self
+            .files
+            .iter()
+            .map(|(change, partial)| CommitFile {
+                change,
+                partial: partial.clone(),
+            })
+            .collect();
+        git::commit(&self.root, &self.message, &files, self.is_amend)
             .map_err(|error| format!("Commit failed: {error}"))?;
-        let count = chosen.len();
         let what = if self.is_amend {
             "Amended"
         } else {
             "Committed"
         };
-        let files = if count == 1 { "file" } else { "files" };
-        self.message.set_text("");
-        self.is_amend = false;
-        self.is_editing_message = false;
-        self.excluded.clear();
-        self.chunk = None;
-        Ok(format!("{what} {count} {files}: {subject}"))
+        let count = files.len();
+        let noun = if count == 1 { "file" } else { "files" };
+        Ok(format!("{what} {count} {noun}: {}", self.subject))
     }
 }
 
@@ -416,19 +458,25 @@ mod tests {
         std::fs::write(dir.join("a.txt"), "a2\n").unwrap();
         let mut panel = CommitPanel::default();
         panel.update(&git::status(&dir).unwrap());
+        let commit = |panel: &mut CommitPanel| {
+            let request = panel.prepare(&dir)?;
+            let summary = request.run()?;
+            panel.committed(&request);
+            Ok::<_, String>(summary)
+        };
         assert_eq!(
-            panel.commit(&dir),
+            commit(&mut panel),
             Err("Commit: the message is empty".to_string())
         );
         panel.message_box_mut().set_text("Fix a");
         panel.toggle_selected();
         assert_eq!(
-            panel.commit(&dir),
+            commit(&mut panel),
             Err("Commit: no files are ticked".to_string())
         );
         panel.toggle_selected();
         assert_eq!(
-            panel.commit(&dir),
+            commit(&mut panel),
             Ok("Committed 1 file: Fix a".to_string())
         );
         assert_eq!(panel.message_box().text(), "");

@@ -53,6 +53,15 @@ fn named_key(name: &str) -> Key {
         "Tab" => Key::plain(KeyCode::Tab),
         "lt" => Key::char('<'),
         "F1" => Key::plain(KeyCode::F(1)),
+        "C-Up" | "C-Down" | "C-Left" | "C-Right" => Key {
+            code: match name {
+                "C-Up" => KeyCode::Up,
+                "C-Down" => KeyCode::Down,
+                "C-Left" => KeyCode::Left,
+                _ => KeyCode::Right,
+            },
+            modifiers: KeyModifiers::CONTROL,
+        },
         _ => {
             let single = |prefix| {
                 let rest: &str = name.strip_prefix(prefix)?;

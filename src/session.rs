@@ -1132,12 +1132,24 @@ impl Session {
                 self.editor.open_files_under(path)
             }
             FileRequest::Create { .. } => Vec::new(),
-            FileRequest::RollBack { .. } => {
-                // git works on files: unsaved edits are saved first, then rolled back too
-                self.editor.save_all();
+            FileRequest::RollBack { change, .. } => {
+                // git works on files: the file's unsaved edits are saved first, then rolled
+                // back too
+                self.editor.save_file(&change.path);
                 Vec::new()
             }
         };
+        // a typed name can climb out (`../../x`) or be absolute: it must land in the project
+        let target = match request {
+            FileRequest::Create { path, .. } | FileRequest::Rename { to: path, .. } => Some(path),
+            FileRequest::Delete(_) | FileRequest::RollBack { .. } => None,
+        };
+        if let Some(target) = target.filter(|target| !is_inside(&root, target)) {
+            let name = target.display();
+            self.editor
+                .show_message(format!("project: {name} is outside the project"));
+            return false;
+        }
         if let Err(error) = request.run() {
             self.editor.show_message(format!("project: {error}"));
             return false;
@@ -1467,8 +1479,8 @@ impl Session {
         };
         let lines = view.old_lines(block.old.clone()).to_vec();
         let path = view.path.clone();
-        // git works on files: unsaved edits are saved first
-        self.editor.save_all();
+        // git works on files: the file's unsaved edits are saved first
+        self.editor.save_file(&path);
         let current = match std::fs::read_to_string(&path) {
             Ok(text) => text,
             Err(error) => {
@@ -1767,7 +1779,18 @@ impl Session {
             }
             return;
         }
-        if target.contains("://") || target.starts_with("mailto:") {
+        if target.contains("://") || target.contains(':') && !target.contains('/') {
+            // only web pages and mail go to the system; other schemes start other programs
+            let lower = target.to_lowercase();
+            let is_web = ["http://", "https://", "mailto:"]
+                .iter()
+                .any(|scheme| lower.starts_with(scheme));
+            if !is_web {
+                self.editor.show_message(format!(
+                    "Not opened: {target} (only http, https and mailto links open)"
+                ));
+                return;
+            }
             let message = match (self.open_url)(&target) {
                 Ok(()) => format!("Opened {target}"),
                 Err(error) => format!("Can't open {target}: {error}"),
@@ -1796,7 +1819,18 @@ impl Session {
             self.editor.show_message(format!("No file {file}"));
             return;
         }
-        self.editor.open_file(&path);
+        // a link can name any path (`/etc/passwd`, `../../x`): only the project's files open
+        let root = self.project_root().canonicalize();
+        let inside = path
+            .canonicalize()
+            .ok()
+            .filter(|full| root.as_ref().is_ok_and(|root| full.starts_with(root)));
+        let Some(full) = inside else {
+            self.editor
+                .show_message(format!("Not opened: {file} is outside the project"));
+            return;
+        };
+        self.editor.open_file(&full);
         if let Some(heading) = heading {
             self.editor.preview_at_anchor(heading);
         }
@@ -2128,6 +2162,24 @@ fn open_in_browser(url: &str) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Whether `path` lies inside `root` (and isn't `root` itself), by its parts: it may not exist
+/// yet, and each `..` steps back out.
+fn is_inside(root: &Path, path: &Path) -> bool {
+    let mut resolved = PathBuf::new();
+    for part in path.components() {
+        match part {
+            std::path::Component::ParentDir => {
+                if !resolved.pop() {
+                    return false;
+                }
+            }
+            std::path::Component::CurDir => {}
+            other => resolved.push(other),
+        }
+    }
+    resolved.starts_with(root) && resolved != root
+}
+
 /// Whether the diff viewer shows `text` on its right side.
 fn view_shows(view: &Option<DiffView>, text: &str) -> bool {
     view.as_ref().is_some_and(|view| view.shows(text))
@@ -2273,6 +2325,34 @@ mod tests {
         // a folder goes with what is in it
         type_keys(&mut session, "ggd<CR>");
         assert!(!root.join("docs").exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn new_and_renamed_files_stay_inside_the_project() {
+        let (mut session, root) = on_folder("file-escape", "");
+        let outside = root.with_extension("escaped");
+        let _ = std::fs::remove_file(&outside);
+        let name = outside.file_name().unwrap().to_string_lossy().into_owned();
+        // `a` on docs/: two folders up is beside the project, an absolute path anywhere
+        for typed in [format!("../../{name}"), outside.display().to_string()] {
+            for key in keys(&format!("a{typed}<CR>")) {
+                session.handle_key(key);
+            }
+            assert!(!outside.exists(), "made outside: {typed}");
+            let status = session.editor().status().unwrap_or_default();
+            assert!(status.contains("outside the project"), "{status}");
+            assert!(
+                session.popup().is_some(),
+                "the dialog stays to type another"
+            );
+            session.handle_key(Key::plain(KeyCode::Esc));
+        }
+        // a rename can't move a file out either
+        for key in keys(&format!("Gr<C-u>../{name}<CR>")) {
+            session.handle_key(key);
+        }
+        assert!(!outside.exists() && root.join("notes.txt").exists());
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -3324,6 +3404,61 @@ mod tests {
     }
 
     #[test]
+    fn links_open_only_web_pages_and_files_inside_the_project() {
+        let base = std::env::temp_dir().join(format!("yked-unsafe-links-{}", std::process::id()));
+        let dir = base.join("project");
+        std::fs::create_dir_all(dir.join("docs")).unwrap();
+        std::fs::write(base.join("outside.md"), "secret\n").unwrap();
+        std::fs::write(dir.join("top.md"), "# Top\n").unwrap();
+        let page = "[a](evil://x) [b](file:///etc/hostname) [c](/etc/hostname) [d](../../outside.md) [e](../top.md)\n";
+        std::fs::write(dir.join("docs/a.md"), page).unwrap();
+        let editor = Editor::for_test(Buffer::open(&dir.join("docs/a.md")).unwrap());
+        let mut session = Session::new(editor).with_project(ProjectTree::open(&dir).unwrap());
+        session.open_url = record_url;
+        let type_keys = |session: &mut Session, notation: &str| {
+            for key in keys(notation) {
+                session.handle_key(key);
+            }
+        };
+        type_keys(&mut session, "<Esc><Tab>");
+        let backend = ratatui::backend::TestBackend::new(80, 12);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| {
+                crate::ui::render(frame, &crate::ui::Screen::of(session.editor()));
+            })
+            .unwrap();
+        let a = dir.join("docs/a.md");
+        // a scheme other than http, https or mailto is not handed to the system
+        type_keys(&mut session, "gx");
+        assert!(OPENED.with_borrow(Vec::is_empty));
+        assert!(
+            session
+                .editor()
+                .status()
+                .unwrap_or_default()
+                .contains("evil://x")
+        );
+        type_keys(&mut session, "wgx");
+        assert!(
+            OPENED.with_borrow(Vec::is_empty),
+            "file:// is not a web page"
+        );
+        // files outside the project stay closed, an absolute path too
+        for _ in 0..2 {
+            type_keys(&mut session, "wgx");
+            assert_eq!(session.editor().buffer().path(), Some(a.as_path()));
+            let status = session.editor().status().unwrap_or_default();
+            assert!(status.contains("outside the project"), "{status}");
+        }
+        // up a folder, still inside: opens
+        type_keys(&mut session, "wgx");
+        let top = dir.join("top.md");
+        assert_eq!(session.editor().buffer().path(), Some(top.as_path()));
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
     fn links_on_a_markdown_preview_open_pages_headings_and_files() {
         let dir = std::env::temp_dir().join(format!("yked-links-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -3331,7 +3466,7 @@ mod tests {
         std::fs::write(dir.join("a.md"), page).unwrap();
         std::fs::write(dir.join("b.md"), "# B\n").unwrap();
         let editor = Editor::for_test(Buffer::open(&dir.join("a.md")).unwrap());
-        let mut session = Session::new(editor);
+        let mut session = Session::new(editor).with_project(ProjectTree::open(&dir).unwrap());
         session.open_url = record_url;
         let type_keys = |session: &mut Session, notation: &str| {
             for key in keys(notation) {
@@ -3353,7 +3488,7 @@ mod tests {
             let content = editor.window(editor.active_window());
             content.view.preview.as_ref().unwrap().cursor.get()
         };
-        type_keys(&mut session, "<Tab>");
+        type_keys(&mut session, "<Esc><Tab>");
         draw(&session);
 
         type_keys(&mut session, "gx");
@@ -3400,6 +3535,31 @@ mod tests {
         draw(&session);
         type_keys(&mut session, "$gx");
         assert_eq!(session.editor().buffer().path(), Some(c.as_path()));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn rolling_back_a_file_saves_no_other() {
+        let dir =
+            crate::testing::git_repository("roll-back-one", &[("a.txt", "a\n"), ("b.txt", "b\n")]);
+        std::fs::write(dir.join("a.txt"), "a2\n").unwrap();
+        let editor = Editor::for_test(Buffer::open(&dir.join("a.txt")).unwrap());
+        let mut session = Session::new(editor)
+            .with_project(ProjectTree::open(&dir).unwrap())
+            .with_git();
+        session.wait_for_background();
+        // b.txt edited in the editor, not saved
+        let open_b = format!("<Esc>:e {}<CR>Ax<Esc>", dir.join("b.txt").display());
+        for key in keys(&format!("{open_b} gcd<CR>")) {
+            session.handle_key(key);
+        }
+        assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "a\n");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("b.txt")).unwrap(),
+            "b\n",
+            "b.txt saved"
+        );
+        assert!(session.editor().buffer().is_dirty(), "b.txt still unsaved");
         std::fs::remove_dir_all(dir).unwrap();
     }
 

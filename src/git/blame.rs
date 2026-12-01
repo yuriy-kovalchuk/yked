@@ -17,8 +17,8 @@ pub struct BlameCommit {
     pub author: String,
     /// The day it was made, where it was made: `2026-11-16`.
     pub date: String,
-    /// When it was made, in seconds since 1970.
-    pub time: i64,
+    /// When it was made, in seconds since 1970; None if git's answer couldn't be read.
+    pub time: Option<i64>,
     pub summary: String,
 }
 
@@ -65,14 +65,17 @@ impl Blame {
 
     /// How old `commit` is among this file's: 0.0 for its newest change, 1.0 for its oldest.
     pub fn age(&self, commit: &BlameCommit) -> f32 {
-        let times = self.commits.iter().map(|commit| commit.time);
-        let (Some(oldest), Some(newest)) = (times.clone().min(), times.max()) else {
+        // a commit whose time couldn't be read counts as new, and sets no end of the range
+        let times = self.commits.iter().filter_map(|commit| commit.time);
+        let (Some(oldest), Some(newest), Some(time)) =
+            (times.clone().min(), times.max(), commit.time)
+        else {
             return 0.0;
         };
         if newest == oldest {
             return 0.0;
         }
-        (newest - commit.time) as f32 / (newest - oldest) as f32
+        (newest - time) as f32 / (newest - oldest) as f32
     }
 }
 
@@ -90,7 +93,7 @@ fn parse(output: &str) -> Blame {
     let mut committed = Vec::new();
     let mut text = String::new();
     let mut current = 0;
-    let mut time = 0;
+    let mut time = None;
     for line in output.lines() {
         if let Some(content) = line.strip_prefix('\t') {
             committed.push(current);
@@ -105,7 +108,7 @@ fn parse(output: &str) -> Blame {
                     hash: key.to_string(),
                     author: String::new(),
                     date: String::new(),
-                    time: 0,
+                    time: None,
                     summary: String::new(),
                 });
                 commits.len() - 1
@@ -117,9 +120,9 @@ fn parse(output: &str) -> Blame {
         };
         match key {
             "author" => commit.author = value.to_string(),
-            "author-time" => time = value.parse().unwrap_or(0),
+            "author-time" => time = value.parse().ok(),
             "author-tz" => {
-                commit.date = date(time, value);
+                commit.date = time.map(|time| date(time, value)).unwrap_or_default();
                 commit.time = time;
             }
             "summary" => commit.summary = value.to_string(),
@@ -213,6 +216,20 @@ mod tests {
         let blame = parse(&output);
         let age = |line| blame.age(blame.line(line).unwrap());
         assert_eq!((age(0), age(1), age(2)), (1.0, 0.5, 0.0));
+    }
+
+    #[test]
+    fn a_commit_with_no_readable_time_doesnt_count_as_the_oldest() {
+        let output = "a".repeat(40)
+            + " 1 1 1\nauthor a\nauthor-time 1000\nauthor-tz +0000\nsummary old\n\tx\n"
+            + &"b".repeat(40)
+            + " 2 2 1\nauthor b\nauthor-time soon\nauthor-tz +0000\nsummary odd\n\ty\n"
+            + &"c".repeat(40)
+            + " 3 3 1\nauthor c\nauthor-time 2000\nauthor-tz +0000\nsummary new\n\tz\n";
+        let blame = parse(&output);
+        let age = |line| blame.age(blame.line(line).unwrap());
+        assert_eq!((age(0), age(1), age(2)), (1.0, 0.0, 0.0));
+        assert_eq!(blame.line(1).unwrap().date, "", "no date to show");
     }
 
     #[test]

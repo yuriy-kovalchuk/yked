@@ -699,7 +699,6 @@ fn render_preview(
         *preview.anchors.borrow_mut() = page.anchors.clone();
     }
     let height = usize::from(body.height);
-    // just opened: the page's line for the text's, near the top
     // just opened: at the heading a link asked for, or the page's line for the text's
     let heading = preview.going_to.take().map(|anchor| {
         let found = page.anchors.iter().find(|(name, _)| *name == anchor);

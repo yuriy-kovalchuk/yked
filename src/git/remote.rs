@@ -104,7 +104,7 @@ impl Task {
 /// Update Project: fetch, put local changes away, merge (or rebase, when git's `pull.rebase`
 /// says so) the upstream branch, and bring the changes back.
 fn update(root: &Path, progress: &Sender<Event>) -> Outcome {
-    let Some(upstream) = upstream(root) else {
+    let Some(upstream) = upstream(root).filter(|name| super::revision(name).is_ok()) else {
         return Outcome::Failed(format!(
             "Update Project: '{}' follows no remote branch; push it first",
             current_branch(root)

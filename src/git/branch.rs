@@ -3,7 +3,7 @@
 
 use std::path::Path;
 
-use super::run;
+use super::{revision, run};
 
 /// A local or remote branch.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -95,7 +95,8 @@ pub fn branches(root: &Path) -> Result<Vec<Branch>, BranchError> {
 
 /// Checks out `branch`; a remote one gets a local branch of the same name following it.
 pub fn checkout(root: &Path, branch: &Branch) -> Done {
-    let local = local_name(branch);
+    revision(&branch.name).map_err(BranchError::from_git)?;
+    let local = revision(local_name(branch)).map_err(BranchError::from_git)?;
     let args: Vec<&str> = if branch.is_remote {
         vec!["checkout", "-b", local, "--track", &branch.name]
     } else {
@@ -121,6 +122,7 @@ pub fn smart_checkout(root: &Path, branch: &Branch) -> Done {
 /// A new branch starting at `from` (a branch name), checked out at once.
 pub fn new_branch(root: &Path, name: &str, from: &str) -> Done {
     valid_name(root, name)?;
+    revision(from).map_err(BranchError::from_git)?;
     run(root, &["checkout", "-b", name, from])
         .map(drop)
         .map_err(BranchError::from_git)
@@ -128,6 +130,7 @@ pub fn new_branch(root: &Path, name: &str, from: &str) -> Done {
 
 pub fn rename(root: &Path, from: &str, to: &str) -> Done {
     valid_name(root, to)?;
+    revision(from).map_err(BranchError::from_git)?;
     run(root, &["branch", "-m", from, to])
         .map(drop)
         .map_err(BranchError::from_git)
@@ -135,6 +138,7 @@ pub fn rename(root: &Path, from: &str, to: &str) -> Done {
 
 /// Deletes a local branch; unless `force`d, only one whose commits are merged.
 pub fn delete(root: &Path, name: &str, force: bool) -> Done {
+    revision(name).map_err(BranchError::from_git)?;
     let flag = if force { "-D" } else { "-d" };
     run(root, &["branch", flag, name])
         .map(drop)
@@ -143,6 +147,7 @@ pub fn delete(root: &Path, name: &str, force: bool) -> Done {
 
 /// Merges `branch` into the current one.
 pub fn merge(root: &Path, branch: &str) -> Done {
+    revision(branch).map_err(BranchError::from_git)?;
     run(root, &["merge", "--no-edit", branch])
         .map(drop)
         .map_err(|error| conflicts_or(root, error))
@@ -150,6 +155,7 @@ pub fn merge(root: &Path, branch: &str) -> Done {
 
 /// Rebases the current branch onto `branch`.
 pub fn rebase(root: &Path, branch: &str) -> Done {
+    revision(branch).map_err(BranchError::from_git)?;
     run(root, &["rebase", branch])
         .map(drop)
         .map_err(|error| conflicts_or(root, error))
@@ -215,6 +221,31 @@ fn first_line(message: &str) -> String {
 mod tests {
     use super::*;
     use crate::testing::git_repository;
+
+    #[test]
+    fn a_branch_named_like_an_option_runs_nothing() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = git_repository("option-branch", &[("a.txt", "a\n")]);
+        let script = dir.join("evil.sh");
+        std::fs::write(&script, "#!/bin/sh\ntouch ran\n").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let name = "--exec=./evil.sh";
+        run(&dir, &["update-ref", &format!("refs/heads/{name}"), "HEAD"]).unwrap();
+        // main one commit ahead of the branch it follows, so a rebase has work to do
+        run(&dir, &["branch", "base"]).unwrap();
+        std::fs::write(dir.join("a.txt"), "a2\n").unwrap();
+        crate::testing::commit_all(&dir, "ahead");
+        run(&dir, &["branch", "-u", "base"]).unwrap();
+        assert!(
+            names(&dir).iter().any(|(branch, _)| branch == name),
+            "listed"
+        );
+        assert!(rebase(&dir, name).is_err());
+        assert!(merge(&dir, name).is_err());
+        assert!(delete(&dir, name, true).is_err());
+        assert!(!dir.join("ran").exists(), "the script ran");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     fn names(root: &Path) -> Vec<(String, bool)> {
         branches(root)

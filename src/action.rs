@@ -320,4 +320,6 @@ pub enum Action {
     ExecuteCommandLine,
     /// Shows a message in the status bar.
     Notify(&'static str),
+    /// Ctrl+Z and `:suspend`: hands the terminal back to the shell until `fg`.
+    Suspend,
 }

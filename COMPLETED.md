@@ -41,6 +41,7 @@ Reference behaviour is LazyVim (where it differs from plain Neovim). Checked dur
 - Operators: `d c y` + motions, `dd cc yy`, `x p P`, `.` repeat.
 - Text objects: `iw aw i" a" i( a( i{ a{ ip ap`.
 - Undo/redo (`u`, `Ctrl+R`), unnamed and named registers, system clipboard via `"+`.
+- Suspend as in Neovim: `Ctrl+Z` (Normal, Visual, the Project tree) and `:sus[pend]` / `:st[op]` hand the terminal back to the shell and stop yked (SIGTSTP); `fg` takes the terminal again and redraws everything.
 - → verify: table-driven tests of the form *(text, cursor, keys) → (text, cursor)*. This suite grows with every motion added.
 
 ## M3: Syntax highlighting

@@ -7,12 +7,13 @@ const BACKGROUND_REFRESH: Duration = Duration::from_millis(50);
 const WATCH_REFRESH: Duration = Duration::from_millis(250);
 
 use ratatui::DefaultTerminal;
-use ratatui::crossterm::cursor::SetCursorStyle;
+use ratatui::crossterm::cursor::{SetCursorStyle, Show};
 use ratatui::crossterm::event::{
     self, DisableMouseCapture, EnableMouseCapture, Event, KeyEventKind, MouseButton, MouseEvent,
     MouseEventKind,
 };
 use ratatui::crossterm::execute;
+use ratatui::crossterm::terminal::{Clear, ClearType, EnterAlternateScreen, enable_raw_mode};
 
 use crate::clipboard::SystemClipboard;
 use crate::editor::Editor;
@@ -97,7 +98,32 @@ fn event_loop(terminal: &mut DefaultTerminal, mut session: Session) -> io::Resul
             shown_mode = Some(mode);
         }
         handle_next_event(&mut session, &layout)?;
+        if session.editor_mut().take_suspend() {
+            suspend(terminal)?;
+            shown_mode = None;
+        }
     }
+    Ok(())
+}
+
+/// Hands the terminal back to the shell and stops yked, as Ctrl-Z does to other programs; when
+/// the shell continues it (`fg`), takes the terminal again and redraws all of it.
+fn suspend(terminal: &mut DefaultTerminal) -> io::Result<()> {
+    execute!(io::stdout(), DisableMouseCapture)?;
+    ratatui::try_restore()?;
+    execute!(io::stdout(), Show, SetCursorStyle::DefaultUserShape)?;
+    // SAFETY: `raise` only sends a signal to this process; it returns once yked is continued
+    unsafe { libc::raise(libc::SIGTSTP) };
+    enable_raw_mode()?;
+    execute!(
+        io::stdout(),
+        EnterAlternateScreen,
+        EnableMouseCapture,
+        Clear(ClearType::All)
+    )?;
+    // forget what was drawn, so the next frame draws every cell; not `terminal.clear()`, which
+    // waits for the terminal to report the cursor and fails if a slow link answers late
+    terminal.swap_buffers();
     Ok(())
 }
 

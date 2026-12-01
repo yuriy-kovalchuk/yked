@@ -7,6 +7,11 @@ refuses a tag with no section or an empty one rather than publishing notes nobod
 
 ## [Unreleased]
 
+### Added
+
+- **Suspend**: `Ctrl+Z` (or `:suspend` / `:stop`) puts yked in the background of the shell, as in
+  Neovim; `fg` brings it back.
+
 ## [0.1.0-alpha.1] - 2026-11-28
 
 The first alpha: a terminal code editor with vim keys (LazyVim style) and an IDE-style UI, in

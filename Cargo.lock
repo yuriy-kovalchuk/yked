@@ -2174,6 +2174,7 @@ name = "yked"
 version = "0.1.0"
 dependencies = [
  "ignore",
+ "libc",
  "notify-debouncer-mini",
  "nucleo-matcher",
  "pulldown-cmark",

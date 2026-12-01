@@ -66,6 +66,10 @@ pub const SECTIONS: &[Section] = &[
                 "save and close / close and throw changes away",
             ),
             entry(&["u", "Ctrl+R"], "undo / redo"),
+            entry(
+                &["Ctrl+Z"],
+                "pause yked and go back to the shell; type fg there to come back",
+            ),
             entry(&[":help<CR>", "<F1>", "<Space>sk"], "this help"),
         ],
     },
@@ -734,6 +738,10 @@ pub const SECTIONS: &[Section] = &[
             ),
             entry(&[":noh"], "hide search highlights"),
             entry(&[":help", ":h"], "this help"),
+            entry(
+                &[":sus", ":st"],
+                "pause yked like Ctrl+Z (also :suspend, :stop)",
+            ),
             entry(
                 &["<CR>", "<Esc>", "Ctrl+C", "<BS>"],
                 "run / cancel / cancel / delete a character",

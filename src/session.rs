@@ -1765,6 +1765,14 @@ mod tests {
     }
 
     #[test]
+    fn ctrl_z_in_the_tree_asks_to_suspend_and_keeps_the_tree_focused() {
+        let (mut session, root) = on_folder("suspend", "<C-z>");
+        assert_eq!(session.focus(), Focus::Project);
+        assert!(session.editor_mut().take_suspend());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn the_leader_shows_its_guide_after_a_pause() {
         let (mut session, root) = on_folder("which-key", "<Esc> ");
         let later = Instant::now() + which_key::DELAY;

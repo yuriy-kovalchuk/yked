@@ -46,14 +46,16 @@ pub enum ExCommand {
         path: Option<PathBuf>,
         force: bool,
     },
+    /// `:suspend` / `:stop`: hands the terminal back to the shell until `fg`.
+    Suspend,
 }
 
 /// The commands by their usual names, for checking that `:help` lists them all (RULES.md).
 /// Keep it in step with `parse`.
 #[cfg(test)]
-pub const NAMES: [&str; 23] = [
+pub const NAMES: [&str; 25] = [
     "w", "wa", "q", "qa", "q!", "qa!", "wq", "x", "wqa", "xa", "e", "e!", "bd", "bd!", "bn", "bp",
-    "noh", "help", "h", "sp", "vs", "close", "only",
+    "noh", "help", "h", "sp", "vs", "close", "only", "sus", "st",
 ];
 
 pub fn parse(input: &str) -> Result<ExCommand, String> {
@@ -96,6 +98,10 @@ pub fn parse(input: &str) -> Result<ExCommand, String> {
         "bn" | "bnext" => ExCommand::NextTab,
         "noh" | "nohl" | "nohlsearch" => ExCommand::NoHighlight,
         "h" | "help" => ExCommand::Help,
+        // the ! form also writes nothing first: yked has no 'autowrite'
+        "sus" | "suspend" | "sus!" | "suspend!" | "st" | "stop" | "st!" | "stop!" => {
+            ExCommand::Suspend
+        }
         "bp" | "bprevious" | "bN" | "bNext" => ExCommand::PreviousTab,
         _ => return Err(format!("E492: Not an editor command: {input}")),
     };
@@ -127,6 +133,13 @@ mod tests {
         assert_eq!(parse("qa!"), Ok(ExCommand::QuitAll { force: true }));
         assert_eq!(parse("wq"), Ok(ExCommand::WriteQuit));
         assert_eq!(parse("x"), Ok(ExCommand::Exit));
+    }
+
+    #[test]
+    fn suspend_commands_parse() {
+        for name in ["sus", "suspend", "st", "stop", "sus!", "stop!"] {
+            assert_eq!(parse(name), Ok(ExCommand::Suspend), ":{name}");
+        }
     }
 
     #[test]

@@ -56,6 +56,8 @@ pub struct Editor {
     command_line: String,
     status: Option<String>,
     should_quit: bool,
+    /// Ctrl+Z or `:suspend` asked to hand the terminal back to the shell.
+    should_suspend: bool,
     /// What the last yank copied and when, lit up for a moment.
     flash: Option<(Flash, Instant)>,
 }
@@ -99,6 +101,7 @@ impl Editor {
             command_line: String::new(),
             status,
             should_quit: false,
+            should_suspend: false,
             flash: None,
         }
     }
@@ -288,6 +291,11 @@ impl Editor {
         self.should_quit
     }
 
+    /// Whether Ctrl+Z or `:suspend` asked to suspend since the last call.
+    pub fn take_suspend(&mut self) -> bool {
+        std::mem::take(&mut self.should_suspend)
+    }
+
     /// Carries out `action`. Edits made outside Insert mode close into one undo step at once;
     /// an Insert session becomes one step when it ends, as in vim.
     pub fn apply(&mut self, action: &Action) {
@@ -406,6 +414,7 @@ impl Editor {
             }
             Action::ExecuteCommandLine => self.execute_command_line(),
             Action::Notify(message) => self.status = Some(message.to_string()),
+            Action::Suspend => self.should_suspend = true,
         }
     }
 
@@ -468,6 +477,7 @@ impl Editor {
             ExCommand::NoHighlight => self.is_search_highlighted = false,
             // the session catches `:help` before it gets here, as it owns the popups
             ExCommand::Help => {}
+            ExCommand::Suspend => self.should_suspend = true,
             ExCommand::NextTab => self.cycle_tab(true),
             ExCommand::PreviousTab => self.cycle_tab(false),
         }
@@ -761,6 +771,24 @@ mod tests {
         let editor = editor_after(Buffer::from_text("a"), "<C-c>");
         assert!(!editor.should_quit());
         assert!(editor.status().unwrap().contains(":qa"));
+    }
+
+    #[test]
+    fn ctrl_z_and_suspend_ask_once_to_suspend_keeping_the_mode() {
+        for (keys, mode) in [
+            ("<C-z>", Mode::Normal),
+            ("v<C-z>", Mode::Visual),
+            ("V<C-z>", Mode::VisualLine),
+            (":suspend<CR>", Mode::Normal),
+            (":st<CR>", Mode::Normal),
+        ] {
+            let mut editor = editor_after(Buffer::from_text("a"), keys);
+            assert_eq!(editor.mode(), mode, "{keys}");
+            assert!(editor.take_suspend(), "{keys}");
+            assert!(!editor.take_suspend(), "{keys}");
+            assert!(!editor.should_quit(), "{keys}");
+        }
+        assert!(!editor_after(Buffer::from_text("a"), "i<C-z>").take_suspend());
     }
 
     #[test]

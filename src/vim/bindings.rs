@@ -136,6 +136,15 @@ pub fn default_keymap() -> Keymap {
     for mode in [Mode::Normal, Mode::Insert, Mode::Visual, Mode::VisualLine] {
         keymap.bind(mode, &[Key::ctrl('s')], actions([Action::Save]));
     }
+    // as in Neovim: Ctrl-Z stops yked and the shell's `fg` brings it back
+    for mode in [
+        Mode::Normal,
+        Mode::Visual,
+        Mode::VisualLine,
+        Mode::ProjectTree,
+    ] {
+        keymap.bind(mode, &[Key::ctrl('z')], actions([Action::Suspend]));
+    }
     keymap
 }
 

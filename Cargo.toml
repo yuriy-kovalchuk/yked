@@ -7,7 +7,7 @@ license = "MIT"
 [dependencies]
 ignore = "0.4.34"
 libc = "0.2.191"
-notify-debouncer-mini = "0.7.0"
+notify-debouncer-mini = "0.8.0"
 nucleo-matcher = "0.3.1"
 # the Markdown preview; only the parser, not its HTML output
 pulldown-cmark = { version = "0.13.6", default-features = false }

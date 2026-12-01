@@ -12,7 +12,7 @@ use ratatui::widgets::{Block, BorderType, Clear, Paragraph};
 use ropey::Rope;
 
 use super::{theme, visible_line};
-use crate::diff_view::{DiffView, Side};
+use crate::diff_view::{DiffView, Right, Side};
 use crate::git::RowKind;
 
 /// Darcula's diff colours: added lines on green, removed on grey, changed on blue.
@@ -104,7 +104,13 @@ pub fn render(frame: &mut Frame, view: &DiffView, screen: Rect) {
         Paragraph::new(Line::from(vec![
             Span::styled(format!(" {}", view.right_title), TITLE_STYLE),
             Span::styled(
-                format!("   {changes} {noun}   ]c [c jump   >> roll back   q close"),
+                // a commit is history: nothing to roll back
+                match view.right {
+                    Right::Commit => format!("   {changes} {noun}   ]c [c jump   q close"),
+                    Right::Editor | Right::WorkingTree => {
+                        format!("   {changes} {noun}   ]c [c jump   >> roll back   q close")
+                    }
+                },
                 HINT_STYLE,
             ),
         ])),
@@ -183,7 +189,7 @@ mod tests {
         let view = DiffView::new(
             Path::new("x.rs"),
             "src/x.rs".into(),
-            false,
+            crate::diff_view::Right::WorkingTree,
             "fn a() {}\nkeep\n",
             "fn b() {}\nkeep\nadded\n",
         );
@@ -204,5 +210,26 @@ mod tests {
         let added_x = row(4).find("added").unwrap();
         let added_x = row(4)[..added_x].chars().count() as u16;
         assert_eq!(screen[(added_x, 4)].bg, ADDED_STYLE.bg.unwrap());
+    }
+
+    #[test]
+    fn a_commits_diff_offers_no_roll_back() {
+        let header = |right| {
+            let view = DiffView::new(Path::new("x.rs"), "x.rs".into(), right, "a\n", "b\n");
+            let mut terminal = Terminal::new(TestBackend::new(160, 6)).unwrap();
+            terminal
+                .draw(|frame| render(frame, &view, frame.area()))
+                .unwrap();
+            let screen = terminal.backend().buffer();
+            (0..160)
+                .map(|x| screen[(x, 1)].symbol())
+                .collect::<String>()
+        };
+        assert!(header(Right::WorkingTree).contains(">> roll back"));
+        let commit = header(Right::Commit);
+        assert!(
+            commit.contains("]c [c jump") && !commit.contains(">>"),
+            "{commit}"
+        );
     }
 }

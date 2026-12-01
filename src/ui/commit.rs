@@ -13,7 +13,7 @@ use ratatui::widgets::{Block, BorderType, Clear, Paragraph};
 use super::diff::{ADDED_STYLE, LINE_NUMBER_STYLE, REMOVED_STYLE, code_line};
 use super::project::{SEPARATOR_STYLE, UNFOCUSED_SELECTION_STYLE};
 use super::{SELECTION_STYLE, icons, scrolled_to, selected_cols, theme};
-use crate::commit::CommitPanel;
+use crate::commit::{CommitPanel, Tick};
 use crate::git::{Change, DiffLine, DiffLineKind, FileStatus};
 
 /// Lines the message box takes.
@@ -48,6 +48,8 @@ pub struct Drawn {
     /// The file list, and the file row each of its lines shows (group titles none).
     pub rows: Rect,
     pub files: Vec<Option<usize>>,
+    /// The diff's lines, and the first shown; None while there is no diff.
+    pub diff: Option<(Rect, usize)>,
 }
 
 /// A click on a file row left of this column (on its `[x]`) ticks it.
@@ -74,7 +76,7 @@ pub fn render(frame: &mut Frame, view: CommitView, screen: Rect) -> Drawn {
     .areas(inner);
     let line = vec![Line::raw("│"); divider.height.into()];
     frame.render_widget(Paragraph::new(line).style(SEPARATOR_STYLE), divider);
-    render_diff(frame, view.panel, diff);
+    let diff = render_diff(frame, view.panel, diff);
     let [rows, rule, message, button_rule, buttons] = Layout::vertical([
         Constraint::Fill(1),
         Constraint::Length(1),
@@ -90,7 +92,12 @@ pub fn render(frame: &mut Frame, view: CommitView, screen: Rect) -> Drawn {
     }
     render_message(frame, view, message);
     render_buttons(frame, view.panel, buttons);
-    Drawn { area, rows, files }
+    Drawn {
+        area,
+        rows,
+        files,
+        diff,
+    }
 }
 
 /// Centred, a little above the middle: most of the screen, for the list and the diff.
@@ -269,14 +276,14 @@ fn render_message(frame: &mut Frame, view: CommitView, area: Rect) {
 
 /// The selected file's diff: its name and counts, then the lines with their old and new
 /// numbers, added ones on green and removed ones on grey.
-fn render_diff(frame: &mut Frame, panel: &CommitPanel, area: Rect) {
+fn render_diff(frame: &mut Frame, panel: &CommitPanel, area: Rect) -> Option<(Rect, usize)> {
     let [title, body] = Layout::vertical([Constraint::Length(1), Constraint::Fill(1)]).areas(area);
     let Some(preview) = panel.preview() else {
         frame.render_widget(
             Paragraph::new(Span::styled(" No file selected", HINT_STYLE)),
             body,
         );
-        return;
+        return None;
     };
     let name = preview
         .path
@@ -293,7 +300,7 @@ fn render_diff(frame: &mut Frame, panel: &CommitPanel, area: Rect) {
                 Paragraph::new(Span::styled(format!(" {reason}"), HINT_STYLE)),
                 body,
             );
-            return;
+            return None;
         }
     };
     let count = |kind| lines.iter().filter(|line| line.kind == kind).count();
@@ -306,16 +313,22 @@ fn render_diff(frame: &mut Frame, panel: &CommitPanel, area: Rect) {
             ),
             Span::raw(" "),
             Span::styled(format!("-{}", count(DiffLineKind::Removed)), HINT_STYLE),
-            Span::styled("   ]c [c change  x tick  Ctrl+D/Ctrl+U scroll", HINT_STYLE),
+            Span::styled(
+                "   ]c [c change  J K line  x X tick  d roll back  Ctrl+D/U scroll",
+                HINT_STYLE,
+            ),
         ])),
         title,
     );
-    // keep the scroll inside the diff
+    // keep the scroll inside the diff, and the current line in view
     let height = usize::from(body.height);
-    let top = panel
+    let mut top = panel
         .preview_top
         .get()
         .min(lines.len().saturating_sub(height));
+    if let Some(cursor) = panel.current_line() {
+        top = top.min(cursor).max((cursor + 1).saturating_sub(height));
+    }
     panel.preview_top.set(top);
     let largest = lines
         .iter()
@@ -335,14 +348,13 @@ fn render_diff(frame: &mut Frame, panel: &CommitPanel, area: Rect) {
                 .get(top + index)
                 .map_or(&[][..], Vec::as_slice);
             let line_index = top + index;
-            let mark = chunk_mark(panel, &preview.path, lines, line_index);
-            let is_taken = line
-                .block
-                .is_none_or(|block| panel.is_block_taken(&preview.path, block));
+            let mark = line_mark(panel, lines, line_index);
+            let is_taken = panel.is_line_taken(&preview.path, line);
             diff_line(line, highlights, &mark, is_taken, digits, width)
         })
         .collect();
     frame.render_widget(Paragraph::new(shown), body);
+    Some((body, top))
 }
 
 /// ` old new │ text`, padded so the background fills the row.
@@ -403,13 +415,13 @@ fn diff_line(
     code
 }
 
-/// The column before a diff line: on a change's first line its tick, and `»` along the change
-/// `x` ticks; blank elsewhere.
-fn chunk_mark(panel: &CommitPanel, path: &Path, lines: &[DiffLine], index: usize) -> String {
+/// The column before a diff line: `»` on the current line, and on a change's first line how
+/// much of it is ticked (`[x]`, `[-]`, `[ ]`); blank elsewhere. A click on it ticks the line.
+fn line_mark(panel: &CommitPanel, lines: &[DiffLine], index: usize) -> String {
     let Some(block) = lines[index].block else {
         return "    ".to_string();
     };
-    let pointer = if panel.current_chunk() == Some(block) {
+    let pointer = if panel.current_line() == Some(index) {
         "»"
     } else {
         " "
@@ -418,10 +430,10 @@ fn chunk_mark(panel: &CommitPanel, path: &Path, lines: &[DiffLine], index: usize
     if !is_first {
         return format!("{pointer}   ");
     }
-    let tick = if panel.is_block_taken(path, block) {
-        "[x]"
-    } else {
-        "[ ]"
+    let tick = match panel.block_tick(block) {
+        Tick::All => "[x]",
+        Tick::Some => "[-]",
+        Tick::None => "[ ]",
     };
     format!("{pointer}{tick}")
 }

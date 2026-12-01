@@ -4,10 +4,13 @@
 use std::cell::Cell;
 use std::path::{Path, PathBuf};
 
-use crate::branches::Branches;
+use crate::branches::{Branches, Row};
 use crate::git::graph::{self, Cell as GraphCell};
 use crate::git::log::{self, Commit};
 use crate::git::{Change, branch};
+
+/// How close to the last commit read the selection gets before more are read.
+const LOAD_AHEAD: usize = 100;
 
 /// The panes, in the order `<Tab>` goes through them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -28,6 +31,11 @@ pub struct GitPanel {
     root: PathBuf,
     /// Only this file's history, for `<Space>gf`.
     path: Option<PathBuf>,
+    /// Only this branch's commits, after `<Space>` on it in the Branches pane.
+    branch: Option<String>,
+    /// How many commits are read; it grows by `page` as the selection nears the end.
+    limit: usize,
+    page: usize,
     pub pane: Pane,
     /// The branch list, as the Git Branches popup has it.
     pub branches: Branches,
@@ -52,9 +60,17 @@ pub struct GitPanel {
 impl GitPanel {
     /// Every branch's log, or only `path`'s history.
     pub fn open(root: &Path, path: Option<&Path>) -> Result<Self, String> {
+        Self::open_paged(root, path, log::PAGE)
+    }
+
+    /// The same, reading `page` commits at a time.
+    fn open_paged(root: &Path, path: Option<&Path>, page: usize) -> Result<Self, String> {
         let mut panel = Self {
             root: root.to_path_buf(),
             path: path.map(Path::to_path_buf),
+            branch: None,
+            limit: page,
+            page,
             pane: Pane::Log,
             branches: Branches::new(Vec::new()),
             commits: Vec::new(),
@@ -84,7 +100,9 @@ impl GitPanel {
             self.branches.select(index);
         }
         let selected = self.selected_commit().map(|commit| commit.hash.clone());
-        self.commits = log::log(&self.root, self.path.as_deref()).map_err(|e| e.to_string())?;
+        let (path, branch) = (self.path.as_deref(), self.branch.as_deref());
+        self.commits =
+            log::log(&self.root, path, branch, self.limit).map_err(|error| error.to_string())?;
         self.graph = graph::rows(&self.commits);
         self.apply_filter();
         if let Some(at) = selected.and_then(|hash| {
@@ -107,6 +125,23 @@ impl GitPanel {
             }
             None => "Git Log".to_string(),
         }
+    }
+
+    /// The branch the log is limited to, if any.
+    pub fn branch(&self) -> Option<&str> {
+        self.branch.as_deref()
+    }
+
+    /// `<Space>` in the Branches pane: the log shows only the selected branch, or every
+    /// branch again when it already did.
+    pub fn toggle_branch_filter(&mut self) -> Result<(), String> {
+        let Some(Row::Branch(index)) = self.branches.selected_row() else {
+            return Ok(());
+        };
+        let name = self.branches.branch(index).name.clone();
+        self.branch = (self.branch.as_ref() != Some(&name)).then_some(name);
+        self.selected = 0;
+        self.reload()
     }
 
     /// A file as shown: from the repository's top folder.
@@ -141,6 +176,33 @@ impl GitPanel {
             .map(|&index| &self.commits[index])
     }
 
+    /// Selects the commit `hash` in the log, reading older commits until it is there and
+    /// clearing a filter that hides it; false when the log doesn't have it.
+    pub fn select_commit(&mut self, hash: &str) -> bool {
+        // an older commit than those read so far: read on until it is there
+        while !self.commits.iter().any(|commit| commit.hash == hash) && !self.is_complete() {
+            self.limit += self.page;
+            if self.reload().is_err() {
+                return false;
+            }
+        }
+        let Some(index) = self.commits.iter().position(|commit| commit.hash == hash) else {
+            return false;
+        };
+        if !self.shown.contains(&index) {
+            self.filter.clear();
+            self.apply_filter();
+        }
+        self.pane = Pane::Log;
+        self.selected = self
+            .shown
+            .iter()
+            .position(|&shown| shown == index)
+            .unwrap_or(0);
+        self.load_details();
+        true
+    }
+
     pub fn details(&self) -> Option<&Details> {
         self.details.as_ref()
     }
@@ -170,6 +232,7 @@ impl GitPanel {
             Pane::Branches => self.branches.move_by(rows),
             Pane::Log => {
                 self.selected = move_in(self.selected, self.shown.len());
+                self.read_more_near_the_end();
                 self.load_details();
             }
             Pane::Files => {
@@ -180,6 +243,23 @@ impl GitPanel {
                 self.file = move_in(self.file, count);
             }
         }
+    }
+
+    /// Near the last commit read, while git has more: the next page is read too, the
+    /// selection staying on its commit. A filter showing few commits reads on as it moves.
+    fn read_more_near_the_end(&mut self) {
+        let is_near_end = self.selected + LOAD_AHEAD >= self.shown.len();
+        let may_have_more = self.commits.len() >= self.limit;
+        if is_near_end && may_have_more {
+            self.limit += self.page;
+            // what was read stays shown if git fails now
+            let _ = self.reload();
+        }
+    }
+
+    /// Whether every commit is read, or more may follow.
+    pub fn is_complete(&self) -> bool {
+        self.commits.len() < self.limit
     }
 
     /// `/`: typing filters the log by message, author, hash or branch.
@@ -292,6 +372,71 @@ mod tests {
         panel.reload().unwrap();
         assert_eq!(panel.shown().count(), 4);
         assert_eq!(panel.selected_commit().unwrap().subject, "start");
+
+        // a commit asked for by hash is selected, even one the filter hides
+        let first = panel.shown().last().unwrap().0.hash.clone();
+        panel.start_filter();
+        "again".chars().for_each(|c| panel.type_char(c));
+        panel.stop_filter(true);
+        assert!(panel.select_commit(&first));
+        assert_eq!(panel.filter(), "");
+        assert_eq!(panel.selected_commit().unwrap().subject, "start");
+        assert!(!panel.select_commit("0123456789"));
+
+        // <Space> on a branch: only its commits; again: every branch
+        crate::git::branch::new_branch(&dir, "other", "main").unwrap();
+        std::fs::write(dir.join("b.txt"), "other\n").unwrap();
+        commit_all(&dir, "on other");
+        crate::git::run(&dir, &["checkout", "-q", "main"]).unwrap();
+        panel.reload().unwrap();
+        assert_eq!(panel.shown().count(), 5);
+        let row = |panel: &GitPanel, name: &str| {
+            let rows = panel.branches.rows();
+            rows.iter().position(|row| {
+                matches!(row, Row::Branch(index) if panel.branches.branch(*index).name == name)
+            })
+        };
+        let at = row(&panel, "other").unwrap();
+        panel.branches.select(at);
+        panel.toggle_branch_filter().unwrap();
+        assert_eq!(panel.branch(), Some("other"));
+        let subjects: Vec<_> = panel
+            .shown()
+            .map(|(commit, _)| commit.subject.clone())
+            .collect();
+        assert_eq!(
+            subjects,
+            [
+                "on other",
+                "change a again",
+                "change b",
+                "change a",
+                "start"
+            ]
+        );
+        let at = row(&panel, "main").unwrap();
+        panel.branches.select(at);
+        panel.toggle_branch_filter().unwrap();
+        assert_eq!(panel.branch(), Some("main"));
+        assert_eq!(panel.shown().count(), 4, "main doesn't have 'on other'");
+        panel.toggle_branch_filter().unwrap();
+        assert_eq!((panel.branch(), panel.shown().count()), (None, 5));
+
+        // a page at a time: more are read as the selection nears the end
+        let mut paged = GitPanel::open_paged(&dir, None, 2).unwrap();
+        assert_eq!((paged.shown().count(), paged.is_complete()), (2, false));
+        paged.move_by(1);
+        assert_eq!(paged.shown().count(), 4);
+        assert_eq!(
+            paged.selected_commit().unwrap().subject,
+            "change a again",
+            "kept"
+        );
+        paged.move_by(isize::MAX);
+        paged.move_by(isize::MAX);
+        assert_eq!((paged.shown().count(), paged.is_complete()), (5, true));
+        let mut paged = GitPanel::open_paged(&dir, None, 2).unwrap();
+        assert!(paged.select_commit(&first), "the oldest, read on to");
 
         let history = GitPanel::open(&dir, Some(&dir.join("b.txt"))).unwrap();
         assert_eq!(history.shown().count(), 2);

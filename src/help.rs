@@ -38,8 +38,9 @@ pub const SECTIONS: &[Section] = &[
             "  <Tab>    Tab                  <F1>     F1",
             "  <Space>  the space bar. It is also the \"leader\" key that starts most shortcuts,",
             "           as in LazyVim: <Space>e, <Space><Space>, <Space>/ ...",
-            "           Press <Space> and wait a moment: a small window lists the keys that can",
-            "           follow and what they do (click one to run it). <Esc> cancels.",
+            "           Press <Space> (or Ctrl+W, for windows) and wait a moment: a small window",
+            "           lists the keys that can follow and what they do (click one to run it).",
+            "           <Esc> cancels.",
             "",
             "First keys to learn",
         ],
@@ -317,8 +318,11 @@ pub const SECTIONS: &[Section] = &[
         title: "Markdown preview",
         intro: &[
             "In a Markdown file (.md), <Tab> in NORMAL mode shows the rendered page instead of the",
-            "text: headings, lists, tables, code in colour. The page is read-only; you can move on",
-            "it and copy from it. <Tab> again goes back to the text.",
+            "text: headings, lists, tables, code in colour, GitHub alerts, footnotes, common HTML.",
+            "It opens where the text's cursor was. The page is read-only; vim's motions and / search",
+            "move on it (w b e 0 $ gg G f t ...), and you can copy from it. On a link, the message",
+            "line shows where it goes; a click follows it. A double click selects a word. <Tab>",
+            "again goes back to the text, at the part of the page you moved to.",
         ],
         entries: &[
             entry(&["<Tab>"], "show the rendered page / the text again"),
@@ -331,6 +335,14 @@ pub const SECTIONS: &[Section] = &[
                 "select chars / whole lines (again: stop selecting)",
             ),
             entry(&["y"], "copy the selection, as shown, to the clipboard"),
+            entry(
+                &["/", "?", "n", "N"],
+                "search the page forward / backward, next / previous match",
+            ),
+            entry(
+                &["gx", "<CR>"],
+                "follow the link at the cursor: a heading, a footnote, a web page, a file",
+            ),
             entry(&["<Esc>"], "stop selecting"),
             entry(&[":"], "type a command, as in the text (:q, :w ...)"),
         ],
@@ -343,7 +355,8 @@ pub const SECTIONS: &[Section] = &[
             "Closing a window moves its tabs to the window that takes focus, so no file is lost.",
             "A click in a window focuses it. Drag the divider between windows side by side, or the",
             "tab bar (past the tabs) of a window below another, to resize them. Opening or closing",
-            "a window makes the windows of its split the same size again.",
+            "a window makes the windows of its split the same size again. Ctrl+W and a pause lists",
+            "the window keys.",
         ],
         entries: &[
             entry(
@@ -420,6 +433,10 @@ pub const SECTIONS: &[Section] = &[
                 "Annotate with Git Blame: date and author of each line's last change (again: hide)",
             ),
             entry(
+                &["click"],
+                "on an annotation: its commit in the Git panel (newer changes are brighter)",
+            ),
+            entry(
                 &["<Space>ghb"],
                 "the commit that last changed the cursor's line",
             ),
@@ -434,8 +451,9 @@ pub const SECTIONS: &[Section] = &[
         title: "Git panel",
         intro: &[
             "Everything git in one place: Branches on the left,",
-            "the Log of every branch with its graph in the middle, the selected commit's files",
-            "and message on the right. The Commit dialog, branch actions and diffs open over it;",
+            "the Log of every branch with its graph in the middle (read 10,000 commits at a time,",
+            "more as you scroll), the selected commit's files and message on the right.",
+            "The Commit dialog, branch actions and diffs open over it;",
             "closing them comes back here. It follows commits, checkouts and fetches as they happen.",
         ],
         entries: &[
@@ -454,6 +472,10 @@ pub const SECTIONS: &[Section] = &[
             entry(
                 &["/"],
                 "filter the Log by message, author, hash or branch (<CR> keep, <Esc> clear)",
+            ),
+            entry(
+                &["<Space>"],
+                "on a branch: the Log shows only its commits (again: every branch)",
             ),
             entry(&["u", "p", "f"], "Update Project, Push, Fetch"),
             entry(&["c"], "the Commit dialog"),
@@ -507,11 +529,19 @@ pub const SECTIONS: &[Section] = &[
             entry(&["<Space>"], "tick or untick the file (all of its changes)"),
             entry(
                 &["]c", "[c"],
-                "move » to the next / previous change of the file in the diff",
+                "move » to the next / previous change (block of lines) of the file in the diff",
             ),
             entry(
                 &["x"],
                 "tick or untick the » change: commit only some of a file ([-] in the list)",
+            ),
+            entry(
+                &["J", "K"],
+                "move » to the next / previous changed line of the file in the diff",
+            ),
+            entry(
+                &["X"],
+                "tick or untick just the » line (a click on a line's tick column does too)",
             ),
             entry(&["Ctrl+D", "Ctrl+U"], "scroll the diff down / up"),
             entry(&["<CR>"], "the file's diff, side by side (q goes back)"),
@@ -539,6 +569,10 @@ pub const SECTIONS: &[Section] = &[
             entry(
                 &["Ctrl+P", "P"],
                 "commit, then push (Ctrl+P also while typing; P in the file list)",
+            ),
+            entry(
+                &["d"],
+                "roll the file back to the last commit (asks first; its changes are lost)",
             ),
             entry(
                 &["<Esc>", "q"],
@@ -594,7 +628,7 @@ pub const SECTIONS: &[Section] = &[
             ),
             entry(
                 &[">>", "do"],
-                "roll back the » change to the last commit (opened with <Space>gd)",
+                "roll back the » change: in the editor (<Space>gd), or on disk (Commit dialog)",
             ),
             entry(&["q", "<Esc>"], "close, back to where you were"),
         ],
@@ -797,7 +831,11 @@ pub const SECTIONS: &[Section] = &[
         entries: &[
             entry(
                 &["click"],
-                "move the cursor, pick a tree row, a tab, or a search result",
+                "move the cursor, pick a tree row, a tab, a search result, a Commit dialog file",
+            ),
+            entry(
+                &["click a link"],
+                "on a Markdown preview: follow it; on an annotation: its commit in the Git panel",
             ),
             entry(&["drag"], "select text in the editor (VISUAL mode)"),
             entry(

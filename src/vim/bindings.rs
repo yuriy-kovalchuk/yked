@@ -440,6 +440,9 @@ fn bind_commit(keymap: &mut Keymap) {
         ("]c", Chunk { forward: true }),
         ("[c", Chunk { forward: false }),
         ("x", ToggleChunk),
+        ("J", Line { forward: true }),
+        ("K", Line { forward: false }),
+        ("X", ToggleLine),
     ];
     for (keys, action) in chunk_keys {
         keymap.bind(files, &chars(keys), actions([Action::Commit(action)]));
@@ -456,6 +459,7 @@ fn bind_commit(keymap: &mut Keymap) {
         // lazygit's keys, without a modifier
         (Key::char('c'), Action::Commit(Commit)),
         (Key::char('P'), Action::Commit(CommitAndPush)),
+        (Key::char('d'), Action::Commit(RollBack)),
         (Key::char('A'), Action::Commit(ToggleAmend)),
         (Key::plain(KeyCode::Esc), Action::Commit(Close)),
     ];
@@ -620,6 +624,7 @@ fn bind_git(keymap: &mut Keymap) {
         (vec![Key::plain(KeyCode::Tab)], Action::Git(NextPane)),
         (vec![Key::plain(KeyCode::Enter)], Action::Git(Open)),
         (chars("/"), Action::Git(Filter)),
+        (chars(" "), Action::Git(FilterBranch)),
         (chars("q"), Action::Git(Close)),
         (vec![Key::plain(KeyCode::Esc)], Action::Git(Close)),
         (chars("u"), Action::Remote(Operation::Update)),
@@ -661,16 +666,32 @@ fn bind_preview(keymap: &mut Keymap) {
             keymap.bind(preview, &[key], Binding::Repeat(action));
         }
     }
+    // vim's motions and searches move over the page; hjkl keep their own (above)
+    for (keys, motion) in NORMAL_MOTIONS {
+        if !["h", "j", "k", "l"].contains(&keys) {
+            keymap.bind(preview, &chars(keys), Binding::Motion(motion));
+        }
+    }
+    for (keys, kind) in FINDS {
+        let find = Binding::AwaitChar(CharArgument::Find(kind));
+        keymap.bind(preview, &chars(keys), find);
+    }
+    for (keys, forward) in [("/", true), ("?", false)] {
+        keymap.bind(preview, &chars(keys), Binding::StartSearch { forward });
+    }
     let keys = [
         (Key::char('v'), Action::Preview(Select { linewise: false })),
         (Key::char('V'), Action::Preview(Select { linewise: true })),
         (Key::char('y'), Action::Preview(Yank)),
         (Key::plain(KeyCode::Esc), Action::Preview(Cancel)),
         (Key::char(':'), Action::SetMode(Mode::Command)),
+        (Key::plain(KeyCode::Enter), Action::FollowLink),
     ];
     for (key, action) in keys {
         keymap.bind(preview, &[key], actions([action]));
     }
+    // Neovim's key for the link under the cursor
+    keymap.bind(preview, &chars("gx"), actions([Action::FollowLink]));
 }
 
 /// Split windows: vim's `<C-w>` keys, and LazyVim's `<leader>|`, `<leader>-`, `<leader>wd`

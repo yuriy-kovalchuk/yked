@@ -8,7 +8,7 @@ mod windows;
 
 pub use document::{Document, View};
 pub use layout::{Area, Direction, Layout, WindowId};
-pub use preview::Preview;
+pub use preview::{PageLink, Preview};
 pub use viewport::Viewport;
 pub use windows::WindowContent;
 
@@ -229,6 +229,7 @@ impl Editor {
     pub fn select_word_at(&mut self, pos: Position) {
         self.click(pos);
         if self.is_previewing() {
+            self.preview_select_word();
             return;
         }
         self.set_mode(Mode::Visual);
@@ -316,6 +317,10 @@ impl Editor {
 
     fn carry_out(&mut self, action: &Action) {
         match action {
+            // the page's own cursor moves while a Markdown tab shows its preview
+            Action::Move { motion, count } if self.is_previewing() => {
+                self.preview_motion(*motion, *count)
+            }
             Action::Move { motion, count } => self.move_cursor(*motion, *count),
             Action::SetMode(mode) => self.set_mode(*mode),
             Action::InsertChar(c) if self.mode == Mode::Command => self.command_line.push(*c),
@@ -405,6 +410,7 @@ impl Editor {
             | Action::Merge(_)
             | Action::Diff(_)
             | Action::RollBack { .. }
+            | Action::FollowLink
             | Action::OpenSearch
             | Action::OpenHelp
             | Action::OpenFindInFiles
@@ -563,11 +569,10 @@ impl Editor {
     }
 
     /// "search hit BOTTOM, continuing at TOP" when `n` went around the end, as vim says.
-    fn report_search_wrap(&mut self, before: Position, reversed: bool) {
+    fn report_search_wrap(&mut self, before: Position, after: Position, reversed: bool) {
         let Some(search) = &self.search else {
             return;
         };
-        let after = self.view.cursor.pos;
         let forward = search.forward != reversed;
         if after != before && (after < before) == forward {
             self.status = Some(if forward {
@@ -595,7 +600,7 @@ impl Editor {
             None => {}
         }
         if let Motion::SearchNext { reversed } = motion {
-            self.report_search_wrap(before, reversed);
+            self.report_search_wrap(before, self.view.cursor.pos, reversed);
         }
         if let Motion::Find(find) = motion {
             self.last_find = Some(find);

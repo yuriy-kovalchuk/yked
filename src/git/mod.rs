@@ -13,7 +13,8 @@ mod status;
 
 pub use diff::{
     ChangeBlock, ChangedChars, DiffLine, DiffLineKind, DiffRow, Hunk, HunkKind, LineChanges,
-    RowKind, apply_blocks, change_blocks, change_texts, changed_chars, side_by_side, unified,
+    LineId, RowKind, apply_lines, change_blocks, change_texts, changed_chars, side_by_side,
+    unified,
 };
 pub use status::{Change, FileStatus, Status};
 
@@ -197,6 +198,26 @@ fn commit_with_index(
     Ok(())
 }
 
+/// Rolls `changes` back to the last commit, on disk and in the index: a modified or deleted
+/// file gets its committed text back, an added one goes, a renamed one is back under its old
+/// name.
+pub fn roll_back(root: &Path, changes: &[Change]) -> io::Result<()> {
+    let relative = |path: &Path| {
+        path.strip_prefix(root)
+            .unwrap_or(path)
+            .to_string_lossy()
+            .into_owned()
+    };
+    let paths: Vec<String> = changes
+        .iter()
+        .flat_map(|change| std::iter::once(&change.path).chain(&change.old_path))
+        .map(|path| relative(path))
+        .collect();
+    let mut args = vec!["restore", "--source=HEAD", "--staged", "--worktree", "--"];
+    args.extend(paths.iter().map(String::as_str));
+    run(root, &args).map(drop)
+}
+
 /// The files with unresolved conflicts, by full path.
 pub fn conflicted_files(root: &Path) -> Vec<PathBuf> {
     let output = run(root, &["diff", "--name-only", "--diff-filter=U", "-z"]).unwrap_or_default();
@@ -365,6 +386,28 @@ mod tests {
     fn committed_text(dir: &Path, name: &str) -> String {
         let text = run(dir, &["show", &format!("HEAD:{name}")]).unwrap();
         String::from_utf8(text).unwrap()
+    }
+
+    #[test]
+    fn rolling_back_restores_modified_deleted_added_and_renamed_files() {
+        let dir = repository(
+            "roll-back",
+            &[("m.txt", "m\n"), ("d.txt", "d\n"), ("old.txt", "o\n")],
+        );
+        std::fs::write(dir.join("m.txt"), "changed\n").unwrap();
+        std::fs::remove_file(dir.join("d.txt")).unwrap();
+        std::fs::write(dir.join("new.txt"), "n\n").unwrap();
+        run(&dir, &["add", "new.txt"]).unwrap();
+        run(&dir, &["mv", "old.txt", "moved.txt"]).unwrap();
+        let changes = status(&dir).unwrap().changes().to_vec();
+        assert_eq!(changes.len(), 4);
+        roll_back(&dir, &changes).unwrap();
+
+        assert_eq!(status(&dir).unwrap().changes(), []);
+        assert_eq!(std::fs::read_to_string(dir.join("m.txt")).unwrap(), "m\n");
+        assert!(dir.join("d.txt").exists() && dir.join("old.txt").exists());
+        assert!(!dir.join("new.txt").exists() && !dir.join("moved.txt").exists());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

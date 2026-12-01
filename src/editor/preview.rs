@@ -5,18 +5,41 @@ use std::cell::{Cell, RefCell};
 
 use super::{Editor, Flash};
 use crate::editor::Direction;
-use crate::text::Position;
+use crate::text::{Buffer, Cursor, Position};
 use crate::vim::register::Register;
+use crate::vim::{Mode, Motion, MotionContext, Range, TextObject, WordKind};
 
 /// The extensions that have a preview.
 const MARKDOWN_EXTENSIONS: [&str; 2] = ["md", "markdown"];
+
+/// A link on the page: where it was drawn (line, and chars of it) and where it goes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PageLink {
+    pub line: usize,
+    pub cols: std::ops::Range<usize>,
+    pub target: String,
+}
 
 #[derive(Debug, Clone, Default)]
 pub struct Preview {
     /// The page's lines as last drawn: drawing renders them to the window's width.
     pub lines: RefCell<Vec<String>>,
-    /// Line and char in `lines`.
-    pub cursor: Position,
+    /// For each line of the page, the line of the text it comes from, as last drawn.
+    pub sources: RefCell<Vec<usize>>,
+    /// The page's links, as last drawn.
+    pub links: RefCell<Vec<PageLink>>,
+    /// The page's headings as links name them (`getting-started`), with their lines.
+    pub anchors: RefCell<Vec<(String, usize)>>,
+    /// The line of the text the page opens at: drawing puts the cursor on the page's line
+    /// for it, once it knows where each came from.
+    pub opening_at: Cell<Option<usize>>,
+    /// A heading the page opens at instead (`other.md#usage`), once drawn.
+    pub going_to: RefCell<Option<String>>,
+    /// Where drawing first put the cursor: if it moved from there, going back to the text
+    /// takes the text's cursor along.
+    pub opened: Cell<Option<Position>>,
+    /// Line and char in `lines`; drawing moves it to where the text was, when the page opens.
+    pub cursor: Cell<Position>,
     /// Where a selection began, and whether it takes whole lines (`V`), while there is one.
     pub selection: Option<(Position, bool)>,
     /// The first line shown; drawing keeps the cursor in view.
@@ -29,10 +52,11 @@ impl Preview {
     /// The selection's first and last positions (both included), and whether it is linewise.
     pub fn selected(&self) -> Option<(Position, Position, bool)> {
         let (anchor, linewise) = self.selection?;
-        let (start, end) = if anchor <= self.cursor {
-            (anchor, self.cursor)
+        let cursor = self.cursor.get();
+        let (start, end) = if anchor <= cursor {
+            (anchor, cursor)
         } else {
-            (self.cursor, anchor)
+            (cursor, anchor)
         };
         Some((start, end, linewise))
     }
@@ -79,7 +103,15 @@ impl Editor {
 
     /// `<Tab>`: a Markdown file's tab shows its rendered page, or its text again.
     pub(super) fn toggle_preview(&mut self) {
-        if self.view.preview.take().is_some() {
+        if let Some(preview) = self.view.preview.take() {
+            // moved on the page: the text opens at the line that part of the page came from
+            let cursor = preview.cursor.get();
+            let source = preview.sources.borrow().get(cursor.line).copied();
+            if let Some(line) = source.filter(|_| preview.opened.get() != Some(cursor)) {
+                let line = line.min(self.doc.buffer.line_count() - 1);
+                self.place_cursor(Position::new(line, 0));
+                self.view.center_cursor.set(true);
+            }
             return;
         }
         let is_markdown = self
@@ -89,7 +121,12 @@ impl Editor {
             .and_then(|path| path.extension()?.to_str())
             .is_some_and(|extension| MARKDOWN_EXTENSIONS.contains(&extension));
         if is_markdown {
-            self.view.preview = Some(Preview::default());
+            let preview = Preview::default();
+            preview.opening_at.set(Some(self.view.cursor.pos.line));
+            self.view.preview = Some(preview);
+            self.show_message(
+                "Page: / search   gx follow a link   v y copy   <Tab> back to the text".to_string(),
+            );
         } else {
             self.show_message("<Tab> previews Markdown files only".to_string());
         }
@@ -100,14 +137,119 @@ impl Editor {
         let Some(preview) = &mut self.view.preview else {
             return;
         };
-        let Position { line, col } = preview.cursor;
+        let Position { line, col } = preview.cursor.get();
         let moved = match direction {
             Direction::Left => Position::new(line, col.saturating_sub(1)),
             Direction::Right => Position::new(line, col + 1),
             Direction::Up => Position::new(line.saturating_sub(1), col),
             Direction::Down => Position::new(line + 1, col),
         };
-        preview.cursor = preview.clamped(moved);
+        preview.cursor.set(preview.clamped(moved));
+    }
+
+    /// The target of the link at the page's cursor (`gx`, or a click on it).
+    pub fn preview_link(&self) -> Option<String> {
+        let preview = self.view.preview.as_ref()?;
+        let cursor = preview.cursor.get();
+        let links = preview.links.borrow();
+        let link = links
+            .iter()
+            .find(|link| link.line == cursor.line && link.cols.contains(&cursor.col))?;
+        Some(link.target.clone())
+    }
+
+    /// A link to `file.md#anchor` just opened the file: its page shows, at that heading once
+    /// it is drawn (or at the top, if there is none).
+    pub fn preview_at_anchor(&mut self, anchor: &str) {
+        if !self.is_previewing() {
+            self.toggle_preview();
+        }
+        if let Some(preview) = &self.view.preview {
+            preview.opening_at.set(None);
+            *preview.going_to.borrow_mut() = Some(anchor.to_lowercase());
+        }
+    }
+
+    /// A link to `#anchor`: the cursor goes to that heading; false when the page has none.
+    pub fn preview_go_to_anchor(&mut self, anchor: &str) -> bool {
+        let Some(preview) = &mut self.view.preview else {
+            return false;
+        };
+        let anchor = anchor.to_lowercase();
+        let line = preview
+            .anchors
+            .borrow()
+            .iter()
+            .find(|(name, _)| *name == anchor)
+            .map(|(_, line)| *line);
+        match line {
+            Some(line) => {
+                preview.cursor.set(Position::new(line, 0));
+                preview.top.set(line);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// A vim motion on the page (`w b e gg G { } 0 $ f t n N` ...), counts included: it moves
+    /// over the page's text as shown, as it would over a file's.
+    pub(super) fn preview_motion(&mut self, motion: Motion, count: Option<usize>) {
+        let Some(preview) = &self.view.preview else {
+            return;
+        };
+        let page = Buffer::from_text(&preview.lines.borrow().join("\n"));
+        let context = MotionContext {
+            buffer: &page,
+            mode: Mode::Normal,
+            operator_pending: false,
+            count,
+            last_find: self.last_find,
+            search: self.search.as_ref(),
+        };
+        let before = preview.cursor.get();
+        let moved = motion.apply(Cursor::at(before), &context);
+        if let Some(preview) = &mut self.view.preview
+            && let Some(cursor) = moved
+        {
+            preview.cursor.set(preview.clamped(cursor.pos));
+        }
+        match motion {
+            Motion::SearchNext { .. } if moved.is_none() => self.report_search_failure(),
+            Motion::SearchNext { reversed } => {
+                let after = moved.map_or(before, |cursor| cursor.pos);
+                self.report_search_wrap(before, after, reversed);
+            }
+            Motion::Find(find) => self.last_find = Some(find),
+            _ => {}
+        }
+    }
+
+    /// A double click on the page: the word at the cursor is selected, as `viw` would.
+    pub(super) fn preview_select_word(&mut self) {
+        let Some(preview) = &mut self.view.preview else {
+            return;
+        };
+        let line = preview.cursor.get().line;
+        let text = preview
+            .lines
+            .borrow()
+            .get(line)
+            .cloned()
+            .unwrap_or_default();
+        if text.is_empty() {
+            return;
+        }
+        let page = Buffer::from_text(&text);
+        let at = Position::new(0, preview.cursor.get().col);
+        let word = TextObject::Word(WordKind::Word).range(&page, at, false, 1);
+        if let Some(Range::Chars { start, end }) = word {
+            preview.selection = Some((Position::new(line, start.col), false));
+            preview.cursor.set(Position::new(
+                line,
+                end.col.saturating_sub(1).max(start.col),
+            ));
+        }
     }
 
     /// `v` / `V` in the preview: start selecting, switch kind, or stop.
@@ -118,7 +260,7 @@ impl Editor {
         preview.selection = match preview.selection {
             Some((_, was_linewise)) if was_linewise == linewise => None,
             Some((anchor, _)) => Some((anchor, linewise)),
-            None => Some((preview.cursor, linewise)),
+            None => Some((preview.cursor.get(), linewise)),
         };
     }
 
@@ -134,7 +276,7 @@ impl Editor {
             return;
         };
         preview.selection = None;
-        preview.cursor = start;
+        preview.cursor.set(start);
         self.start_flash(Flash::Page(start, end, linewise));
         if let Err(message) = self.registers.store(None, content, true) {
             self.status = Some(message);
@@ -155,7 +297,7 @@ impl Editor {
         let Some(preview) = &mut self.view.preview else {
             return;
         };
-        preview.cursor = preview.clamped(pos);
+        preview.cursor.set(preview.clamped(pos));
         preview.selection = anchor.map(|anchor| (preview.clamped(anchor), false));
     }
 
@@ -168,8 +310,10 @@ impl Editor {
         let top = preview.top.get().saturating_add_signed(lines).min(last);
         preview.top.set(top);
         let bottom = (top + height.saturating_sub(1)).min(last);
-        let line = preview.cursor.line.clamp(top, bottom.max(top));
-        preview.cursor = preview.clamped(Position::new(line, preview.cursor.col));
+        let line = preview.cursor.get().line.clamp(top, bottom.max(top));
+        preview
+            .cursor
+            .set(preview.clamped(Position::new(line, preview.cursor.get().col)));
     }
 }
 
@@ -204,7 +348,7 @@ mod tests {
     }
 
     fn cursor(editor: &Editor) -> Position {
-        editor.view.preview.as_ref().unwrap().cursor
+        editor.view.preview.as_ref().unwrap().cursor.get()
     }
 
     #[test]
@@ -231,6 +375,92 @@ mod tests {
             Position::new(2, 5),
             "counts, kept on the page"
         );
+    }
+
+    #[test]
+    fn vim_motions_and_searches_move_over_the_page() {
+        let mut editor = previewing(&["Title", "", "• one two-three", "last line"]);
+        type_keys(&mut editor, "G");
+        assert_eq!(cursor(&editor), Position::new(3, 0));
+        type_keys(&mut editor, "gg");
+        assert_eq!(cursor(&editor), Position::new(0, 0));
+        // w stops at the empty line, as in vim; counts repeat
+        type_keys(&mut editor, "w");
+        assert_eq!(cursor(&editor), Position::new(1, 0));
+        type_keys(&mut editor, "3w");
+        assert_eq!(cursor(&editor), Position::new(2, 6), "on 'two'");
+        type_keys(&mut editor, "b");
+        assert_eq!(cursor(&editor), Position::new(2, 2));
+        type_keys(&mut editor, "$");
+        assert_eq!(cursor(&editor), Position::new(2, 14));
+        // / searches the page as shown; n goes on and wraps around
+        type_keys(&mut editor, "/line<CR>");
+        assert_eq!(cursor(&editor), Position::new(3, 5));
+        type_keys(&mut editor, "/three<CR>");
+        assert_eq!(cursor(&editor), Position::new(2, 10));
+        type_keys(&mut editor, "/t<CR>");
+        assert_eq!(
+            cursor(&editor),
+            Position::new(3, 3),
+            "the next t: in 'last'"
+        );
+        type_keys(&mut editor, "n");
+        assert_eq!(
+            cursor(&editor),
+            Position::new(0, 0),
+            "Title, after wrapping"
+        );
+        assert_eq!(
+            editor.status(),
+            Some("search hit BOTTOM, continuing at TOP")
+        );
+        type_keys(&mut editor, "/nowhere<CR>");
+        assert_eq!(editor.status(), Some("E486: Pattern not found: nowhere"));
+        assert_eq!(
+            editor.view.cursor.pos,
+            Position::new(0, 0),
+            "the text's cursor stays"
+        );
+    }
+
+    #[test]
+    fn going_back_to_the_text_follows_the_page_when_it_moved() {
+        let buffer = Buffer::open(std::path::Path::new("/nowhere/notes.md")).unwrap();
+        let mut editor = Editor::for_test(buffer);
+        type_keys(&mut editor, "ione<CR><CR>two<CR><CR>three<Esc>gg<Tab>");
+        // as drawn: each page line, the text line it came from, opened at the top
+        let set_page = |editor: &Editor| {
+            let preview = editor.view.preview.as_ref().unwrap();
+            *preview.lines.borrow_mut() =
+                ["one", "", "two", "", "three"].map(String::from).to_vec();
+            *preview.sources.borrow_mut() = vec![0, 0, 2, 2, 4];
+            preview.opened.set(Some(Position::new(0, 0)));
+        };
+        set_page(&editor);
+        type_keys(&mut editor, "G<Tab>");
+        assert_eq!(editor.view.cursor.pos, Position::new(4, 0), "on 'three'");
+
+        // not moved on the page: the text's cursor stays where it was
+        type_keys(&mut editor, "k<Tab>");
+        set_page(&editor);
+        editor.view.preview.as_ref().unwrap().opened.set(None);
+        let preview = editor.view.preview.as_ref().unwrap();
+        preview.opened.set(Some(preview.cursor.get()));
+        type_keys(&mut editor, "<Tab>");
+        assert_eq!(editor.view.cursor.pos.line, 3);
+    }
+
+    #[test]
+    fn a_double_click_selects_a_word_on_the_page() {
+        let mut editor = previewing(&["Title", "• one two-three"]);
+        editor.select_word_at(Position::new(1, 7));
+        let preview = editor.view.preview.as_ref().unwrap();
+        assert_eq!(
+            preview.selected(),
+            Some((Position::new(1, 6), Position::new(1, 8), false))
+        );
+        type_keys(&mut editor, "y");
+        assert_eq!(editor.registers.get(None).unwrap().text, "two");
     }
 
     #[test]
@@ -267,6 +497,6 @@ mod tests {
         editor.scroll_by(10, 5);
         let preview = editor.view.preview.as_ref().unwrap();
         assert_eq!(preview.top.get(), 10);
-        assert_eq!(preview.cursor.line, 10, "pulled onto the screen");
+        assert_eq!(preview.cursor.get().line, 10, "pulled onto the screen");
     }
 }

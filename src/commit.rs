@@ -5,7 +5,7 @@ use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use crate::git::{self, Change, CommitFile, DiffLine, DiffLineKind, FileStatus, Status};
+use crate::git::{self, Change, CommitFile, DiffLine, DiffLineKind, FileStatus, LineId, Status};
 use crate::message_box::MessageBox;
 use crate::syntax::{self, LineHighlights};
 
@@ -17,10 +17,11 @@ pub struct CommitPanel {
     /// Tracked changes first, then unversioned files.
     rows: Vec<Change>,
     checked: HashSet<PathBuf>,
-    /// For a partly ticked file, the changed blocks left out of the commit (by number).
-    excluded: HashMap<PathBuf, HashSet<usize>>,
-    /// The changed block of the previewed file that `x` ticks, after `]c` / `[c`.
-    chunk: Option<usize>,
+    /// For a partly ticked file, the changed lines left out of the commit.
+    excluded: HashMap<PathBuf, HashSet<LineId>>,
+    /// The changed line of the previewed diff (an index into its lines) that `X` ticks, and
+    /// whose block `x` ticks, after `]c` / `[c` / `J` / `K`.
+    cursor: Option<usize>,
     /// Every path seen so far, so only new ones get the default tick.
     known: HashSet<PathBuf>,
     selected: usize,
@@ -33,6 +34,14 @@ pub struct CommitPanel {
     preview: Option<Preview>,
     /// The first diff line shown; drawing keeps it within the diff.
     pub preview_top: Cell<usize>,
+}
+
+/// How much of a changed block goes into the commit: `[x]`, `[-]` or `[ ]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tick {
+    All,
+    Some,
+    None,
 }
 
 /// What committing one file would record.
@@ -93,18 +102,45 @@ impl CommitPanel {
         self.is_checked(path) && self.excluded.get(path).is_some_and(|left| !left.is_empty())
     }
 
-    /// Whether changed block `block` of the file at `path` goes into the commit.
-    pub fn is_block_taken(&self, path: &Path, block: usize) -> bool {
-        self.is_checked(path)
-            && !self
-                .excluded
+    /// Whether `line` of the diff of the file at `path` goes into the commit (context does).
+    pub fn is_line_taken(&self, path: &Path, line: &DiffLine) -> bool {
+        let is_left_out = line.id().is_some_and(|id| {
+            self.excluded
                 .get(path)
-                .is_some_and(|left| left.contains(&block))
+                .is_some_and(|left| left.contains(&id))
+        });
+        self.is_checked(path) && !is_left_out
     }
 
-    /// The previewed file's block `x` ticks, after `]c` / `[c`.
+    /// How much of the previewed file's changed block `block` goes into the commit.
+    pub fn block_tick(&self, block: usize) -> Tick {
+        let Some(preview) = &self.preview else {
+            return Tick::None;
+        };
+        let lines = preview.lines.as_deref().unwrap_or_default();
+        let taken: Vec<bool> = lines
+            .iter()
+            .filter(|line| line.block == Some(block))
+            .map(|line| self.is_line_taken(&preview.path, line))
+            .collect();
+        if taken.iter().all(|&is_taken| is_taken) {
+            Tick::All
+        } else if taken.iter().any(|&is_taken| is_taken) {
+            Tick::Some
+        } else {
+            Tick::None
+        }
+    }
+
+    /// The previewed diff's line `X` ticks (an index into its lines).
+    pub fn current_line(&self) -> Option<usize> {
+        self.cursor
+    }
+
+    /// The previewed file's block `x` ticks: the one holding the current line.
     pub fn current_chunk(&self) -> Option<usize> {
-        self.chunk
+        let lines = self.preview.as_ref()?.lines.as_ref().ok()?;
+        lines.get(self.cursor?)?.block
     }
 
     pub fn selected(&self) -> usize {
@@ -152,7 +188,7 @@ impl CommitPanel {
         }
         if !is_same_file {
             self.preview_top.set(0);
-            self.chunk = None;
+            self.cursor = None;
         }
         let path = change.path.clone();
         let (lines, highlights) = match git::change_texts(root, &change) {
@@ -170,14 +206,15 @@ impl CommitPanel {
                 .max()
                 .map_or(0, |last| last + 1)
         });
-        let old_count = self
-            .preview
-            .as_ref()
-            .map_or(0, |preview| preview.block_count);
-        if is_same_file && block_count != old_count {
-            // the file changed so its blocks moved: what was left out no longer fits
+        let changed = |lines: &Result<Vec<DiffLine>, String>| -> Vec<LineId> {
+            let lines = lines.as_deref().unwrap_or_default();
+            lines.iter().filter_map(DiffLine::id).collect()
+        };
+        let was = self.preview.as_ref().map(|preview| changed(&preview.lines));
+        if is_same_file && was != Some(changed(&lines)) {
+            // the file changed so its lines moved: what was left out no longer fits
             self.excluded.remove(&path);
-            self.chunk = None;
+            self.cursor = None;
         }
         self.preview = Some(Preview {
             path,
@@ -220,8 +257,8 @@ impl CommitPanel {
         }
     }
 
-    /// `]c` / `[c`: the previewed file's next or previous changed block becomes the one `x`
-    /// ticks, and comes into view.
+    /// `]c` / `[c`: the first line of the previewed file's next or previous changed block
+    /// becomes the current one, and comes into view.
     pub fn move_chunk(&mut self, forward: bool) {
         let Some(preview) = &self.preview else {
             return;
@@ -230,41 +267,124 @@ impl CommitPanel {
         if count == 0 {
             return;
         }
-        let next = match self.chunk {
+        let next = match self.current_chunk() {
             Some(chunk) if forward => (chunk + 1) % count,
             Some(chunk) => (chunk + count - 1) % count,
             None if forward => 0,
             None => count - 1,
         };
-        self.chunk = Some(next);
         if let Ok(lines) = &preview.lines {
             let first = lines.iter().position(|line| line.block == Some(next));
+            self.cursor = first;
             let top = first.unwrap_or(0).saturating_sub(CHUNK_CONTEXT);
             self.preview_top.set(top);
         }
     }
 
-    /// `x`: the current block in or out of the commit. Ticking one in an unticked file ticks
-    /// the file with only that block; leaving every block out unticks the file.
-    pub fn toggle_chunk(&mut self) {
-        let (Some(chunk), Some(preview)) = (self.chunk, &self.preview) else {
+    /// `J` / `K`: the next or previous changed line becomes the current one (across blocks,
+    /// wrapping around).
+    pub fn move_line(&mut self, forward: bool) {
+        let Some(Ok(lines)) = self.preview.as_ref().map(|preview| &preview.lines) else {
             return;
         };
+        let changed: Vec<usize> = (0..lines.len())
+            .filter(|&index| lines[index].id().is_some())
+            .collect();
+        let (Some(&first), Some(&last)) = (changed.first(), changed.last()) else {
+            return;
+        };
+        self.cursor = Some(match self.cursor {
+            Some(at) if forward => changed
+                .iter()
+                .copied()
+                .find(|&index| index > at)
+                .unwrap_or(first),
+            Some(at) => changed
+                .iter()
+                .copied()
+                .rev()
+                .find(|&index| index < at)
+                .unwrap_or(last),
+            None if forward => first,
+            None => last,
+        });
+    }
+
+    /// A click on line `index` of the previewed diff: it becomes the current line and, if
+    /// changed, is ticked in or out.
+    pub fn toggle_line_at(&mut self, index: usize) {
+        let is_changed = self
+            .preview
+            .as_ref()
+            .and_then(|preview| preview.lines.as_ref().ok()?.get(index))
+            .is_some_and(|line| line.id().is_some());
+        if is_changed {
+            self.cursor = Some(index);
+            self.toggle_line();
+        }
+    }
+
+    /// `x`: the current block in or out of the commit.
+    pub fn toggle_chunk(&mut self) {
+        let Some(chunk) = self.current_chunk() else {
+            return;
+        };
+        self.toggle_lines(|line| line.block == Some(chunk));
+    }
+
+    /// `X`: just the current line in or out of the commit.
+    pub fn toggle_line(&mut self) {
+        let Some(cursor) = self.cursor else {
+            return;
+        };
+        let mut index = 0;
+        self.toggle_lines(|_| {
+            index += 1;
+            index - 1 == cursor
+        });
+    }
+
+    /// The previewed file's changed lines that `picks`, in or out of the commit: in, unless
+    /// all of them are in already. Ticking some in an unticked file ticks the file with only
+    /// those; leaving every change out unticks the file.
+    fn toggle_lines(&mut self, mut picks: impl FnMut(&DiffLine) -> bool) {
+        let Some(preview) = &self.preview else {
+            return;
+        };
+        let lines = preview.lines.as_deref().unwrap_or_default();
+        let picked: Vec<LineId> = lines
+            .iter()
+            .filter(|line| picks(line))
+            .filter_map(DiffLine::id)
+            .collect();
+        let all: HashSet<LineId> = lines.iter().filter_map(DiffLine::id).collect();
+        if picked.is_empty() {
+            return;
+        }
         let path = preview.path.clone();
-        let count = preview.block_count;
         if !self.checked.contains(&path) {
             self.checked.insert(path.clone());
-            let others = (0..count).filter(|&block| block != chunk).collect();
+            let others = all
+                .iter()
+                .filter(|id| !picked.contains(id))
+                .copied()
+                .collect();
             self.excluded.insert(path, others);
             return;
         }
         let left = self.excluded.entry(path.clone()).or_default();
-        if !left.remove(&chunk) {
-            left.insert(chunk);
+        if picked.iter().all(|id| !left.contains(id)) {
+            left.extend(&picked);
+        } else {
+            picked.iter().for_each(|id| {
+                left.remove(id);
+            });
         }
-        if left.len() == count {
+        if all.iter().all(|id| left.contains(id)) {
             self.excluded.remove(&path);
             self.checked.remove(&path);
+        } else if left.is_empty() {
+            self.excluded.remove(&path);
         }
     }
 
@@ -322,7 +442,7 @@ impl CommitPanel {
         }
         self.is_amend = false;
         self.excluded.clear();
-        self.chunk = None;
+        self.cursor = None;
     }
 }
 
@@ -363,14 +483,19 @@ impl Request {
 
 impl CommitPanel {
     /// For a partly ticked file, the text to commit: the last commit's with only the ticked
-    /// blocks changed.
+    /// lines changed.
     fn partial_text(&self, root: &Path, change: &Change) -> Result<Option<String>, String> {
-        if !self.is_partial(&change.path) {
+        let Some(left) = self
+            .excluded
+            .get(&change.path)
+            .filter(|_| self.is_partial(&change.path))
+        else {
             return Ok(None);
-        }
+        };
         let (base, current) = git::change_texts(root, change)?;
-        let taken = |block| self.is_block_taken(&change.path, block);
-        Ok(Some(git::apply_blocks(&base, &current, taken)))
+        Ok(Some(git::apply_lines(&base, &current, |id| {
+            !left.contains(&id)
+        })))
     }
 }
 
@@ -521,11 +646,12 @@ mod tests {
         panel.refresh_preview(&dir, false);
         assert_eq!(panel.preview().unwrap().block_count, 2);
 
+        let ticks = |panel: &CommitPanel| (panel.block_tick(0), panel.block_tick(1));
         panel.move_chunk(true);
         assert_eq!(panel.current_chunk(), Some(0));
         panel.toggle_chunk();
         assert!(panel.is_partial(&path));
-        assert!(!panel.is_block_taken(&path, 0) && panel.is_block_taken(&path, 1));
+        assert_eq!(ticks(&panel), (Tick::None, Tick::All));
         // leaving out every change unticks the file
         panel.move_chunk(true);
         panel.toggle_chunk();
@@ -533,7 +659,12 @@ mod tests {
         // ticking one change of an unticked file ticks only that one
         panel.toggle_chunk();
         assert!(panel.is_partial(&path));
-        assert!(!panel.is_block_taken(&path, 0) && panel.is_block_taken(&path, 1));
+        assert_eq!(ticks(&panel), (Tick::None, Tick::All));
+        // one line of a change: J goes on to the added NINE, X leaves just it out
+        panel.move_line(true);
+        assert_eq!(panel.current_chunk(), Some(1), "still the second change");
+        panel.toggle_line();
+        assert_eq!(ticks(&panel), (Tick::None, Tick::Some));
         // <Space> takes the whole file again
         panel.toggle_selected();
         panel.toggle_selected();

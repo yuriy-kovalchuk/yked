@@ -26,6 +26,7 @@ pub fn render(frame: &mut Frame, dialog: &FileDialog, screen: Rect) -> (Rect, us
         FileDialog::New { .. } => " New File or Folder ",
         FileDialog::Rename { .. } => " Rename ",
         FileDialog::Delete { .. } => " Delete ",
+        FileDialog::RollBack { .. } => " Roll Back ",
     };
     frame.render_widget(Clear, area);
     let block = Block::bordered()
@@ -50,6 +51,11 @@ pub fn render(frame: &mut Frame, dialog: &FileDialog, screen: Rect) -> (Rect, us
             let question = format!(" Delete {shown}? It can't be undone.");
             frame.render_widget(Paragraph::new(Span::styled(question, TITLE_STYLE)), header);
             " Enter: delete   Esc: keep it"
+        }
+        FileDialog::RollBack { shown, .. } => {
+            let question = format!(" Roll {shown} back to the last commit? Its changes go.");
+            frame.render_widget(Paragraph::new(Span::styled(question, TITLE_STYLE)), header);
+            " Enter: roll back   Esc: keep the changes"
         }
     };
     frame.render_widget(Paragraph::new(Span::styled(hint_text, HINT_STYLE)), hint);

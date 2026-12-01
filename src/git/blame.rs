@@ -17,6 +17,8 @@ pub struct BlameCommit {
     pub author: String,
     /// The day it was made, where it was made: `2026-11-16`.
     pub date: String,
+    /// When it was made, in seconds since 1970.
+    pub time: i64,
     pub summary: String,
 }
 
@@ -60,6 +62,24 @@ impl Blame {
         let committed = (*self.origins.get(line)?)?;
         Some(&self.commits[self.committed[committed]])
     }
+
+    /// How old `commit` is among this file's: 0.0 for its newest change, 1.0 for its oldest.
+    pub fn age(&self, commit: &BlameCommit) -> f32 {
+        let times = self.commits.iter().map(|commit| commit.time);
+        let (Some(oldest), Some(newest)) = (times.clone().min(), times.max()) else {
+            return 0.0;
+        };
+        if newest == oldest {
+            return 0.0;
+        }
+        (newest - commit.time) as f32 / (newest - oldest) as f32
+    }
+}
+
+/// A blame from `git blame --porcelain` output, for tests elsewhere.
+#[cfg(test)]
+pub fn from_porcelain(output: &str) -> Blame {
+    parse(output)
 }
 
 /// `git blame --porcelain`: a header per line (`hash old new [count]`), the commit's details
@@ -85,6 +105,7 @@ fn parse(output: &str) -> Blame {
                     hash: key.to_string(),
                     author: String::new(),
                     date: String::new(),
+                    time: 0,
                     summary: String::new(),
                 });
                 commits.len() - 1
@@ -97,7 +118,10 @@ fn parse(output: &str) -> Blame {
         match key {
             "author" => commit.author = value.to_string(),
             "author-time" => time = value.parse().unwrap_or(0),
-            "author-tz" => commit.date = date(time, value),
+            "author-tz" => {
+                commit.date = date(time, value);
+                commit.time = time;
+            }
             "summary" => commit.summary = value.to_string(),
             _ => {}
         }
@@ -169,6 +193,26 @@ mod tests {
         assert_eq!(date(1_709_249_400, "+0000"), "2024-02-29");
         assert_eq!(date(1_709_249_400, "+0100"), "2024-03-01");
         assert_eq!(date(1_709_249_400, "-0800"), "2024-02-29");
+    }
+
+    #[test]
+    fn a_commits_age_runs_from_the_files_newest_change_to_its_oldest() {
+        let commit = |hash: char, line: usize, time: u32, summary: &str| {
+            let hash = hash.to_string().repeat(40);
+            format!(
+                "{hash} {line} {line} 1\nauthor a\nauthor-time {time}\nauthor-tz +0000\n\
+                 summary {summary}\n\tline {line}\n"
+            )
+        };
+        let output = [
+            commit('a', 1, 1000, "oldest"),
+            commit('b', 2, 1500, "middle"),
+            commit('c', 3, 2000, "newest"),
+        ]
+        .concat();
+        let blame = parse(&output);
+        let age = |line| blame.age(blame.line(line).unwrap());
+        assert_eq!((age(0), age(1), age(2)), (1.0, 0.5, 0.0));
     }
 
     #[test]

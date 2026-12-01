@@ -41,9 +41,20 @@ pub struct CommitView<'a> {
     pub has_focus: bool,
 }
 
-/// Draws the dialog over `screen`; returns its area, for the
-/// mouse (a click outside closes it).
-pub fn render(frame: &mut Frame, view: CommitView, screen: Rect) -> Rect {
+/// Where the dialog was drawn, for the mouse.
+pub struct Drawn {
+    /// The whole dialog: a click outside closes it.
+    pub area: Rect,
+    /// The file list, and the file row each of its lines shows (group titles none).
+    pub rows: Rect,
+    pub files: Vec<Option<usize>>,
+}
+
+/// A click on a file row left of this column (on its `[x]`) ticks it.
+pub const TICK_END: u16 = 6;
+
+/// Draws the dialog over `screen`.
+pub fn render(frame: &mut Frame, view: CommitView, screen: Rect) -> Drawn {
     let area = popup_area(screen);
     frame.render_widget(Clear, area);
     let block = Block::bordered()
@@ -72,14 +83,14 @@ pub fn render(frame: &mut Frame, view: CommitView, screen: Rect) -> Rect {
         Constraint::Length(1),
     ])
     .areas(left);
-    render_rows(frame, view, rows);
+    let files = render_rows(frame, view, rows);
     for area in [rule, button_rule] {
         let line = "─".repeat(area.width.into());
         frame.render_widget(Paragraph::new(line).style(SEPARATOR_STYLE), area);
     }
     render_message(frame, view, message);
     render_buttons(frame, view.panel, buttons);
-    area
+    Drawn { area, rows, files }
 }
 
 /// Centred, a little above the middle: most of the screen, for the list and the diff.
@@ -91,8 +102,9 @@ fn popup_area(screen: Rect) -> Rect {
     Rect::new(x, y, width, height)
 }
 
-/// The two groups, Changes and Unversioned Files, each file with its checkbox.
-fn render_rows(frame: &mut Frame, view: CommitView, area: Rect) {
+/// The two groups, Changes and Unversioned Files, each file with its checkbox; returns the
+/// file row each shown line is.
+fn render_rows(frame: &mut Frame, view: CommitView, area: Rect) -> Vec<Option<usize>> {
     let panel = view.panel;
     let tracked = panel.tracked_count();
     if panel.rows().is_empty() {
@@ -100,7 +112,7 @@ fn render_rows(frame: &mut Frame, view: CommitView, area: Rect) {
             Paragraph::new(Span::styled(" No changes", HINT_STYLE)),
             area,
         );
-        return;
+        return Vec::new();
     }
     // each shown line, and the file row it is (group titles are none)
     let mut lines: Vec<(Line, Option<usize>)> = Vec::new();
@@ -135,6 +147,12 @@ fn render_rows(frame: &mut Frame, view: CommitView, area: Rect) {
         UNFOCUSED_SELECTION_STYLE
     };
     let width: usize = area.width.into();
+    let files = lines
+        .iter()
+        .skip(top)
+        .take(height)
+        .map(|(_, row)| *row)
+        .collect();
     let shown: Vec<Line> = lines
         .into_iter()
         .skip(top)
@@ -151,6 +169,7 @@ fn render_rows(frame: &mut Frame, view: CommitView, area: Rect) {
         })
         .collect();
     frame.render_widget(Paragraph::new(shown), area);
+    files
 }
 
 /// `[x]`, the icon, the name in its git colour, then its folder in grey.
@@ -410,12 +429,25 @@ fn chunk_mark(panel: &CommitPanel, path: &Path, lines: &[DiffLine], index: usize
 /// `[x] Amend` and the Commit button, with their keys.
 fn render_buttons(frame: &mut Frame, panel: &CommitPanel, area: Rect) {
     let amend = if panel.is_amend() { "[x]" } else { "[ ]" };
-    let line = Line::from(vec![
+    let with_keys = Line::from(vec![
         Span::raw(format!(" {amend} Amend ")),
         Span::styled("Ctrl+A  ", HINT_STYLE),
         Span::styled(" Commit ", BUTTON_STYLE),
-        Span::styled(" Ctrl+C", HINT_STYLE),
+        Span::styled(" Ctrl+C  ", HINT_STYLE),
+        Span::styled(" & Push ", BUTTON_STYLE),
+        Span::styled(" Ctrl+P", HINT_STYLE),
     ]);
+    // a narrow dialog keeps the buttons and leaves out their keys
+    let line = if with_keys.width() <= usize::from(area.width) {
+        with_keys
+    } else {
+        Line::from(vec![
+            Span::raw(format!(" {amend} Amend  ")),
+            Span::styled(" Commit ", BUTTON_STYLE),
+            Span::raw(" "),
+            Span::styled(" & Push ", BUTTON_STYLE),
+        ])
+    };
     frame.render_widget(Paragraph::new(line), area);
 }
 

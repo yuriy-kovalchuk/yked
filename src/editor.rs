@@ -12,6 +12,7 @@ pub use preview::Preview;
 pub use viewport::Viewport;
 pub use windows::WindowContent;
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -42,6 +43,9 @@ pub struct Editor {
     docs: HashMap<DocumentId, Document>,
     windows: BTreeMap<WindowId, Window>,
     layout: Layout,
+    /// Where the windows were last drawn, so `Ctrl+W +` resizes by screen cells; drawing
+    /// sets it.
+    pub windows_area: Cell<Area>,
     active_window: WindowId,
     /// Ids for new documents and windows.
     next_id: usize,
@@ -91,6 +95,7 @@ impl Editor {
             docs: HashMap::new(),
             windows: BTreeMap::from([(1, window)]),
             layout: Layout::Window(1),
+            windows_area: Cell::new(windows::FIRST_AREA),
             active_window: 1,
             next_id: 2,
             mode: Mode::Normal,
@@ -374,6 +379,12 @@ impl Editor {
                 self.focus_window(*direction);
             }
             Action::NextWindow => self.next_window(),
+            Action::ResizeWindow { vertical, cells } => {
+                let (window, area) = (self.active_window, self.windows_area.get());
+                self.layout
+                    .resize(window, *vertical, i32::from(*cells), area);
+            }
+            Action::EqualizeWindows => self.layout.equalize(),
             Action::SetSearch { pattern, forward } => self.set_search(pattern, *forward),
             Action::SearchWordUnderCursor { forward } => self.search_word_under_cursor(*forward),
             Action::ClearSearchHighlight => self.is_search_highlighted = false,

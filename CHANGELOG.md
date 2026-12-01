@@ -11,6 +11,21 @@ refuses a tag with no section or an empty one rather than publishing notes nobod
 
 - **Suspend**: `Ctrl+Z` (or `:suspend` / `:stop`) puts yked in the background of the shell, as in
   Neovim; `fg` brings it back.
+- **Commit and Push**: `Ctrl+P` (or `P` in the file list) in the Commit dialog commits, then
+  pushes.
+- **Mouse in the Commit dialog**: a click picks a file, a click on its `[x]` ticks it, a double
+  click shows its diff, the wheel moves through the files.
+
+- **Resizing splits**: `Ctrl+W +` / `-` / `>` / `<` (with counts), `Ctrl+W =`, LazyVim's
+  `Ctrl+Up/Down/Left/Right`, and dragging the divider (or a lower window's tab bar).
+- **Project tree file operations**: `a` adds a file or folder, `r` renames, `d` deletes (after
+  asking), `u` refreshes; open tabs follow a rename and close on a delete.
+- **The Project tree follows the current file**, opening its folders, as LazyVim's explorer.
+
+### Changed
+
+- **Commits run in the background**: a slow pre-commit hook no longer freezes the screen; the
+  status line shows the commit running, and a refused commit keeps the dialog open.
 
 ## [0.1.0-alpha.1] - 2026-11-28
 

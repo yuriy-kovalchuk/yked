@@ -2,7 +2,7 @@
 //! switching and splitting. The active tab's document and view are checked out into the
 //! editor's `doc` and `view`; everything here keeps that true.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use super::document::{Document, View};
 use super::layout::{Area, Direction, Layout, WindowId};
@@ -32,6 +32,14 @@ pub struct WindowContent<'a> {
     pub view: &'a View,
 }
 
+/// The windows' area until they are first drawn: a usual terminal's, less the status lines.
+pub(super) const FIRST_AREA: Area = Area {
+    x: 0,
+    y: 0,
+    width: 80,
+    height: 22,
+};
+
 /// The space directions are judged in; only the windows' proportions matter.
 const LAYOUT_AREA: Area = Area {
     x: 0,
@@ -47,6 +55,13 @@ impl Editor {
 
     pub fn active_window(&self) -> WindowId {
         self.active_window
+    }
+
+    /// A drag of the edge before `window` (its left divider when `vertical`, otherwise its
+    /// top) to column or row `to`.
+    pub fn drag_window_edge(&mut self, window: WindowId, vertical: bool, to: u16) {
+        let area = self.windows_area.get();
+        self.layout.drag_edge(window, vertical, to, area);
     }
 
     /// Every tab's document in the active window, and which is active.
@@ -105,6 +120,52 @@ impl Editor {
         self.documents()
             .map(|(_, doc)| doc)
             .find(|doc| doc.is_file(path))
+    }
+
+    /// The open files at `path` or inside it (a folder), each as it was opened and its full
+    /// path; asked before the file is moved or deleted, while the full path can be found.
+    pub fn open_files_under(&self, path: &Path) -> Vec<(PathBuf, PathBuf)> {
+        self.documents()
+            .filter_map(|(_, doc)| {
+                let own = doc.buffer.path()?;
+                let full = own.canonicalize().unwrap_or_else(|_| own.to_path_buf());
+                full.starts_with(path).then(|| (own.to_path_buf(), full))
+            })
+            .collect()
+    }
+
+    /// The open file `from` (as opened) was moved to `to`; its tabs follow, unsaved changes
+    /// and all, coloured for its new name.
+    pub fn rename_open_file(&mut self, from: &Path, to: &Path) {
+        let documents = std::iter::once(&mut self.doc).chain(self.docs.values_mut());
+        for doc in documents.filter(|doc| doc.buffer.path() == Some(from)) {
+            let mut buffer = std::mem::take(&mut doc.buffer);
+            buffer.set_path(to.to_path_buf());
+            *doc = Document::new(buffer).0;
+        }
+    }
+
+    /// The open file `path` (as opened) was deleted: its tabs close, unsaved changes and all.
+    /// Focus stays where it was, unless that tab closed.
+    pub fn close_open_file(&mut self, path: &Path) {
+        let (window, doc) = (self.active_window, self.doc_id);
+        while let Some((id, index)) = self.windows.iter().find_map(|(&id, window)| {
+            let index = window
+                .tabs
+                .iter()
+                .position(|tab| self.document_by_id(tab.doc).buffer.path() == Some(path))?;
+            Some((id, index))
+        }) {
+            self.activate(id, index);
+            self.close_tab(true);
+        }
+        let tab = self
+            .windows
+            .get(&window)
+            .and_then(|window| window.tabs.iter().position(|tab| tab.doc == doc));
+        if let Some(index) = tab {
+            self.activate(window, index);
+        }
     }
 
     /// Puts `changes` (line, new text) into the open document for `path` as one undo step,
@@ -615,6 +676,38 @@ mod tests {
         let editor = editor_after(open(), &format!(":vs {}<CR>", file("a")));
         assert_eq!(names(&editor.window(editor.active_window())), ["a"]);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn window_sizes_change_by_keys_and_counts() {
+        // 80 by 22 until drawn; the new window is the focused one, below or right
+        let sizes = |editor: &Editor, vertical: bool| -> Vec<u16> {
+            let arranged = editor.layout().arrange(editor.windows_area.get());
+            let size = |area: Area| if vertical { area.width } else { area.height };
+            arranged.iter().map(|&(_, area)| size(area)).collect()
+        };
+        for (keys, heights) in [
+            ("<C-w>s3<C-w>+", [8, 14]),
+            ("<C-w>s<C-w>-", [12, 10]),
+            ("<C-w>s<C-Up>", [9, 13]),
+            ("<C-w>s<C-Down>", [13, 9]),
+            ("<C-w>s3<C-w>+<C-w>=", [11, 11]),
+        ] {
+            let editor = editor_after(Buffer::from_text("a"), keys);
+            assert_eq!(sizes(&editor, false), heights, "{keys}");
+        }
+        for (keys, widths) in [
+            ("<C-w>v<C-w>>", [39, 40]),
+            ("<C-w>v2<C-w><lt>", [42, 37]),
+            ("<C-w>v<C-Right>", [38, 41]),
+            ("<C-w>v<C-Left>", [42, 37]),
+        ] {
+            let editor = editor_after(Buffer::from_text("a"), keys);
+            assert_eq!(sizes(&editor, true), widths, "{keys}");
+        }
+        // one window: nothing to resize
+        let editor = editor_after(Buffer::from_text("a"), "<C-w>+<C-Left>");
+        assert_eq!(sizes(&editor, false), [22]);
     }
 
     #[test]

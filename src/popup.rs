@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 
 use crate::branches::Branches;
 use crate::conflicts::Conflicts;
+use crate::file_dialog::FileDialog;
 use crate::find_in_files::{FindInFiles, Options};
 use crate::help::Help;
 use crate::search::FileSearch;
@@ -21,6 +22,8 @@ pub enum Popup {
     Branches(Branches),
     /// The files with conflicts.
     Conflicts(Conflicts),
+    /// A new file's name, a new name, or a question before deleting, for the Project tree.
+    File(FileDialog),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -76,6 +79,7 @@ impl Popup {
             Popup::Text(find) => find.type_char(c),
             Popup::Help(help) => help.type_char(c),
             Popup::Branches(branches) => branches.type_char(c),
+            Popup::File(dialog) => dialog.type_char(c),
             // the session gives its letters their meaning
             Popup::Conflicts(_) => {}
         }
@@ -90,6 +94,7 @@ impl Popup {
             Popup::Text(find) => find.backspace(),
             Popup::Help(help) => help.backspace(),
             Popup::Branches(branches) => branches.backspace(),
+            Popup::File(dialog) => dialog.backspace(),
             Popup::Conflicts(_) => {}
         }
     }
@@ -103,6 +108,7 @@ impl Popup {
             Popup::Text(find) => find.delete_word(),
             Popup::Help(help) => help.delete_word(),
             Popup::Branches(branches) => branches.clear(),
+            Popup::File(dialog) => dialog.delete_word(),
             Popup::Conflicts(_) => {}
         }
     }
@@ -116,6 +122,7 @@ impl Popup {
             Popup::Text(find) => find.clear(),
             Popup::Help(help) => help.clear(),
             Popup::Branches(branches) => branches.clear(),
+            Popup::File(dialog) => dialog.clear(),
             Popup::Conflicts(_) => {}
         }
     }
@@ -130,6 +137,7 @@ impl Popup {
             Popup::Help(help) => help.scroll_by(rows),
             Popup::Branches(branches) => branches.move_by(rows),
             Popup::Conflicts(conflicts) => conflicts.move_by(rows),
+            Popup::File(_) => {}
         }
     }
 
@@ -144,6 +152,7 @@ impl Popup {
             Popup::Help(_) => {}
             Popup::Branches(branches) => branches.select(row),
             Popup::Conflicts(conflicts) => conflicts.select(row),
+            Popup::File(_) => {}
         }
     }
 
@@ -153,9 +162,11 @@ impl Popup {
             Popup::Everywhere(everywhere) if everywhere.tab == EverywhereTab::Text => {
                 Some(&everywhere.text)
             }
-            Popup::Everywhere(_) | Popup::Help(_) | Popup::Branches(_) | Popup::Conflicts(_) => {
-                None
-            }
+            Popup::Everywhere(_)
+            | Popup::Help(_)
+            | Popup::Branches(_)
+            | Popup::Conflicts(_)
+            | Popup::File(_) => None,
             Popup::Text(find) => Some(find),
         }
     }
@@ -165,9 +176,11 @@ impl Popup {
             Popup::Everywhere(everywhere) if everywhere.tab == EverywhereTab::Text => {
                 Some(&mut everywhere.text)
             }
-            Popup::Everywhere(_) | Popup::Help(_) | Popup::Branches(_) | Popup::Conflicts(_) => {
-                None
-            }
+            Popup::Everywhere(_)
+            | Popup::Help(_)
+            | Popup::Branches(_)
+            | Popup::Conflicts(_)
+            | Popup::File(_) => None,
             Popup::Text(find) => Some(find),
         }
     }
@@ -184,7 +197,7 @@ impl Popup {
         match self {
             Popup::Everywhere(everywhere) => everywhere.switch_tab(),
             Popup::Text(find) => find.next_field(),
-            Popup::Help(_) | Popup::Branches(_) | Popup::Conflicts(_) => {}
+            Popup::Help(_) | Popup::Branches(_) | Popup::Conflicts(_) | Popup::File(_) => {}
         }
     }
 
@@ -205,7 +218,11 @@ impl Popup {
         }
         match self {
             Popup::Everywhere(everywhere) => Some((everywhere.files.selected_path()?, None)),
-            Popup::Text(_) | Popup::Help(_) | Popup::Branches(_) | Popup::Conflicts(_) => None,
+            Popup::Text(_)
+            | Popup::Help(_)
+            | Popup::Branches(_)
+            | Popup::Conflicts(_)
+            | Popup::File(_) => None,
         }
     }
 }

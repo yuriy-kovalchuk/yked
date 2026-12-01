@@ -6,6 +6,7 @@ mod commit;
 mod conflicts;
 mod diff_view;
 mod editor;
+mod file_dialog;
 mod find_in_files;
 mod git;
 mod git_panel;

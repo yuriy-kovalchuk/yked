@@ -192,6 +192,16 @@ fn mouse_target(
     if kind == MouseKind::Drag && session.is_resizing_tree() {
         return MouseTarget::TreeEdge(mouse.column);
     }
+    if kind == MouseKind::Drag
+        && let Some((window, vertical)) = session.resizing_window()
+    {
+        let at = if vertical { mouse.column } else { mouse.row };
+        return MouseTarget::WindowEdge {
+            window,
+            vertical,
+            at,
+        };
+    }
     if kind == MouseKind::Drag && session.is_selecting_text() {
         let window = editor.active_window();
         let pos = layout.text_position(editor, window, mouse.column, mouse.row);

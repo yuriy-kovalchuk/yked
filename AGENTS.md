@@ -148,6 +148,7 @@ a new session-only action goes in that arm.
 | `src/diff_view.rs` | Side-by-side diff viewer model (rows, scrolling, `]c` jumps); drawn by `src/ui/diff.rs`, which also holds `code_line` (code in syntax colours over a background) and the diff colours. |
 | `src/git/` | Git through the installed `git` command: `run`, `status.rs` (porcelain v2 parser), `diff.rs` (gutter hunks, unified and side-by-side diffs, change blocks, `apply_blocks` for partial commits, all with `similar`), `commit` (through a temporary index), `blame.rs` (git blame at the last commit, following edits with a line diff), `branch.rs` (branch operations), `remote.rs` (Update Project / Push / Fetch as a background `Task`), `GitWatch` (file watcher + worker thread). Tests use `testing::git_repository` and `testing::git_repository_with_remote` (a bare remote and a second clone). |
 | `src/search.rs`, `find_in_files.rs`, `popup.rs` | Search Everywhere, Find/Replace in Files. |
+| `src/file_dialog.rs` | The Project tree's New / Rename / Delete dialogs (a `Popup`) and carrying them out on disk; drawn by `src/ui/file_dialog.rs`. |
 | `src/which_key.rs` | The leader's guide (which-key): short names for leader keys and groups (`LABELS`, `GROUPS`; name a new leader key there), the keys that can follow; drawn by `src/ui/which_key.rs`. |
 | `src/help.rs` | `:help` content and its tests. |
 | `src/ui/` | Drawing: `mod.rs` (windows, text, status), `tabs.rs`, `project.rs`, `search.rs`, `find.rs`, `help.rs`, `theme.rs` (colours), `icons.rs`, `markdown.rs` (the Markdown preview's page, cached per text and width), `start.rs` (the keys an empty window shows; update `HINTS` and its test if those keys change). |
@@ -285,8 +286,9 @@ Example: adding Lua. Replace `lua` / `Lua` with your language.
 
 ### 6.7 UI changes
 
-- Drawing code only reads state. The one exception: `View.viewport` and `center_cursor`
-  are `Cell`s that drawing updates to keep the cursor visible.
+- Drawing code only reads state. The exceptions: `View.viewport` and `center_cursor`
+  are `Cell`s that drawing updates to keep the cursor visible, and `Editor.windows_area`
+  records where the windows were drawn, so `Ctrl+W +` resizes by screen cells.
 - Colours are constants at the top of each `src/ui/*.rs` file; Darcula palette.
 - Mouse: `ScreenLayout` records where things were drawn; `target_at` turns a click into a
   `MouseTarget`. If you draw something clickable, record it there.

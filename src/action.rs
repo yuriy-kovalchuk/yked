@@ -21,6 +21,14 @@ pub enum ProjectAction {
     OpenInSplit {
         vertical: bool,
     },
+    /// `a`: a new file, or folder (a name ending in `/`), where the selection is.
+    Add,
+    /// `r`: renames the selected file or folder.
+    Rename,
+    /// `d`: deletes the selected file or folder, once confirmed.
+    Delete,
+    /// `u`: reads the folders again.
+    Refresh,
 }
 
 /// What the Commit tool window's keys do.
@@ -40,6 +48,8 @@ pub enum CommitAction {
     ToggleAmend,
     /// `<C-c>` / `c`: commits the ticked files.
     Commit,
+    /// `<C-p>` / `P`: commits the ticked files, then pushes.
+    CommitAndPush,
     /// `<CR>`: the selected file in the side-by-side diff viewer.
     ShowDiff,
     /// `]c` / `[c`: the next or previous change of the previewed file becomes current.
@@ -245,6 +255,15 @@ pub enum Action {
     FocusWindow(Direction),
     /// `<C-w>w`: the next window, wrapping around.
     NextWindow,
+    /// `<C-w>+` / `<C-w>-` (taller, shorter), `<C-w>>` / `<C-w><` (wider, narrower), and
+    /// LazyVim's `<C-Up>` ... `<C-Right>`: the window grows by `cells` (shrinks when
+    /// negative), across (`vertical`) or down.
+    ResizeWindow {
+        vertical: bool,
+        cells: i16,
+    },
+    /// `<C-w>=`: every window the same size again.
+    EqualizeWindows,
     /// `]h` / `[h`: the next or previous block of lines changed since the last commit
     /// (the session carries it out; it knows the changes).
     NextHunk {

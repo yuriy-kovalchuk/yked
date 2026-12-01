@@ -341,7 +341,9 @@ pub const SECTIONS: &[Section] = &[
             "Show files side by side or one above the other. Each window has its own tabs;",
             "a split starts with just one file, and two windows on one file share its text as you edit.",
             "Closing a window moves its tabs to the window that takes focus, so no file is lost.",
-            "A click in a window focuses it.",
+            "A click in a window focuses it. Drag the divider between windows side by side, or the",
+            "tab bar (past the tabs) of a window below another, to resize them. Opening or closing",
+            "a window makes the windows of its split the same size again.",
         ],
         entries: &[
             entry(
@@ -370,6 +372,23 @@ pub const SECTIONS: &[Section] = &[
                 "close this window (its tabs move to the next one)",
             ),
             entry(&["Ctrl+W o", ":only<CR>"], "close every other window"),
+            entry(
+                &["Ctrl+W +", "Ctrl+W -"],
+                "make the window a line taller / shorter (with a count: that many)",
+            ),
+            entry(
+                &["Ctrl+W >", "Ctrl+W <"],
+                "make the window a column wider / narrower (with a count: that many)",
+            ),
+            entry(
+                &["Ctrl+<Up>", "Ctrl+<Down>"],
+                "make the window 2 lines taller / shorter",
+            ),
+            entry(
+                &["Ctrl+<Right>", "Ctrl+<Left>"],
+                "make the window 2 columns wider / narrower",
+            ),
+            entry(&["Ctrl+W ="], "make every window the same size"),
             entry(
                 &[":q<CR>"],
                 "close this window (with one window left, close the file)",
@@ -471,11 +490,13 @@ pub const SECTIONS: &[Section] = &[
         title: "Commit dialog",
         intro: &[
             "A popup over the editor. Closing it keeps the ticks",
-            "and the message for next time; committing closes it. On the right, the selected",
+            "and the message for next time. The commit runs in the background (slow hooks don't",
+            "stop you working); done, the dialog closes; refused, it stays. On the right, the selected",
             "file's diff against the last commit: added lines green, removed lines grey.",
             "Changed files are ticked, Unversioned Files are not; only ticked files are committed,",
             "and unversioned ones are added to git first. The colours are the git colours.",
-            "Keys go to the file list or, after <Tab>, to the message box below it.",
+            "Keys go to the file list or, after <Tab>, to the message box below it. Mouse: a click",
+            "picks a file, a click on its [x] ticks it, a double click shows its diff.",
             "The message box is a small vim editor: you type in INSERT mode; <Esc> gives NORMAL",
             "mode with the usual motions (w b 0 $ j k ...), v / V to select, y to copy, d to cut,",
             "p to paste, u to undo, i / a / o to type again. Copy and paste share the clipboard",
@@ -514,6 +535,10 @@ pub const SECTIONS: &[Section] = &[
             entry(
                 &["Ctrl+C", "c"],
                 "commit the ticked files (Ctrl+C also while typing; c in the file list)",
+            ),
+            entry(
+                &["Ctrl+P", "P"],
+                "commit, then push (Ctrl+P also while typing; P in the file list)",
             ),
             entry(
                 &["<Esc>", "q"],
@@ -576,7 +601,11 @@ pub const SECTIONS: &[Section] = &[
     },
     Section {
         title: "Project tool window",
-        intro: &["The file tree on the left. yked FOLDER opens with it."],
+        intro: &[
+            "The file tree on the left. yked FOLDER opens with it. While it shows, the file you",
+            "edit is selected in it, its folders opened. Renaming an open file keeps its tab (and",
+            "unsaved changes); deleting one closes its tab.",
+        ],
         entries: &[
             entry(
                 &["<Space>e"],
@@ -604,13 +633,27 @@ pub const SECTIONS: &[Section] = &[
                 &["Ctrl+V", "Ctrl+S"],
                 "open the file in a new split window to the right / below",
             ),
+            entry(
+                &["a"],
+                "new file in the selected folder (src/a.rs makes src too; end with / for a folder)",
+            ),
+            entry(&["r"], "rename the selected file or folder"),
+            entry(
+                &["d"],
+                "delete the selected file or folder (asks first; it can't be undone)",
+            ),
+            entry(
+                &["u"],
+                "read the folders again (files changed outside yked)",
+            ),
         ],
     },
     Section {
         title: "Popups",
         intro: &[
-            "Search Everywhere, Find / Replace in Files, Git Branches, Conflicts and this help",
-            "are popups over the editor. They share these keys; typing letters filters or searches.",
+            "Search Everywhere, Find / Replace in Files, Git Branches, Conflicts, the tree's file",
+            "dialogs and this help are popups over the editor. They share these keys; typing",
+            "letters filters or searches.",
             "The mouse works too: a click selects, a double click opens, the wheel scrolls, and a",
             "click outside closes the popup.",
         ],

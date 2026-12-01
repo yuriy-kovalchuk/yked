@@ -4,6 +4,7 @@ mod branches;
 mod commit;
 mod conflicts;
 mod diff;
+mod file_dialog;
 mod find;
 mod git;
 mod help;
@@ -87,8 +88,12 @@ pub struct ScreenLayout {
     tree_edge: Option<Rect>,
     /// The branch in the status bar, which opens the Git Branches popup.
     branch: Option<Rect>,
+    /// The divider columns between side-by-side windows, which a drag moves.
+    dividers: Vec<Rect>,
     /// The popup's result rows and the first shown, while a popup is open.
     popup_rows: Option<(Rect, usize)>,
+    /// The Commit dialog's file list and the file row each line shows, while nothing covers it.
+    commit_rows: Option<(Rect, Vec<Option<usize>>)>,
     /// The leader's guide's rows, one per key, while it shows.
     which_key: Option<Rect>,
 }
@@ -113,11 +118,20 @@ impl ScreenLayout {
         }
         // the popup covers everything else while it is open
         if let Some((rows, top)) = self.popup_rows {
-            return if rows.contains(point) {
-                MouseTarget::PopupRow(top + usize::from(y - rows.y))
-            } else {
-                MouseTarget::Nothing
-            };
+            if !rows.contains(point) {
+                return MouseTarget::Nothing;
+            }
+            if let Some((list, files)) = self.commit_rows.as_ref() {
+                let file = list
+                    .contains(point)
+                    .then(|| files.get(usize::from(y - list.y)).copied().flatten())
+                    .flatten();
+                if let Some(row) = file {
+                    let on_tick = x - list.x < commit::TICK_END;
+                    return MouseTarget::CommitFile { row, on_tick };
+                }
+            }
+            return MouseTarget::PopupRow(top + usize::from(y - rows.y));
         }
         if self.branch.is_some_and(|branch| branch.contains(point)) {
             return MouseTarget::Branch;
@@ -125,15 +139,39 @@ impl ScreenLayout {
         if self.tree_edge.is_some_and(|edge| edge.contains(point)) {
             return MouseTarget::TreeEdge(x);
         }
+        if self.dividers.iter().any(|divider| divider.contains(point)) {
+            // the edge before the window right of the divider
+            let right = ratatui::layout::Position::new(x + 1, y);
+            let window = self
+                .windows
+                .iter()
+                .find(|window| window.tab_bar.contains(right) || window.text.contains(right));
+            if let Some(window) = window {
+                return MouseTarget::WindowEdge {
+                    window: window.id,
+                    vertical: true,
+                    at: x,
+                };
+            }
+        }
+        let top = self.windows.iter().map(|window| window.tab_bar.y).min();
         for window in &self.windows {
             if window.tab_bar.contains(point) {
+                // past the tabs of a window with one above it, a drag moves its top edge
+                let edge = if top.is_some_and(|top| window.tab_bar.y > top) {
+                    MouseTarget::WindowEdge {
+                        window: window.id,
+                        vertical: false,
+                        at: y,
+                    }
+                } else {
+                    MouseTarget::Nothing
+                };
                 return window
                     .tabs
                     .iter()
                     .find(|(columns, _)| columns.contains(&x))
-                    .map_or(MouseTarget::Nothing, |&(_, index)| {
-                        MouseTarget::Tab(window.id, index)
-                    });
+                    .map_or(edge, |&(_, index)| MouseTarget::Tab(window.id, index));
             }
             if window.text.contains(point) {
                 let pos = self.text_position(editor, window.id, x, y);
@@ -311,6 +349,7 @@ pub fn render(frame: &mut Frame, screen: &Screen) -> ScreenLayout {
             | Mode::GitFilter
     );
     let mut cursor_at = None;
+    editor.windows_area.set(to_area(editor_area));
     for (id, area) in editor.layout().arrange(to_area(editor_area)) {
         let area = Rect::new(area.x, area.y, area.width, area.height);
         let (window, cursor) = render_window(frame, editor, id, area, screen);
@@ -322,6 +361,7 @@ pub fn render(frame: &mut Frame, screen: &Screen) -> ScreenLayout {
             let divider = vec![Line::raw(DIVIDER); area.height.into()];
             let column = Rect::new(area.right(), area.y, 1, area.height);
             frame.render_widget(Paragraph::new(divider).style(DIVIDER_STYLE), column);
+            layout.dividers.push(column);
         }
         layout.windows.push(window);
     }
@@ -359,8 +399,12 @@ pub fn render(frame: &mut Frame, screen: &Screen) -> ScreenLayout {
         layout.popup_rows = Some((frame.area(), 0));
     }
     if let Some(view) = commit {
+        let drawn = commit::render(frame, view, frame.area());
         // the whole dialog counts as its rows: a click inside stays, one outside closes it
-        layout.popup_rows = Some((commit::render(frame, view, frame.area()), 0));
+        layout.popup_rows = Some((drawn.area, 0));
+        if diff.is_none() && popup.is_none() && merge.is_none() {
+            layout.commit_rows = Some((drawn.rows, drawn.files));
+        }
     }
     if let Some(view) = diff {
         diff::render(frame, view, frame.area());
@@ -374,6 +418,7 @@ pub fn render(frame: &mut Frame, screen: &Screen) -> ScreenLayout {
         Some(Popup::Help(help)) => Some(help::render(frame, help, frame.area())),
         Some(Popup::Branches(list)) => Some(branches::render(frame, list, frame.area())),
         Some(Popup::Conflicts(list)) => Some(conflicts::render(frame, list, frame.area())),
+        Some(Popup::File(dialog)) => Some(file_dialog::render(frame, dialog, frame.area())),
         None => layout.popup_rows,
     };
     if let Some(view) = merge {
@@ -1364,6 +1409,7 @@ cd",
         panel.message_box_mut().set_text("Fix");
         let editor = editor_after(Buffer::from_text("x"), "");
         let mut terminal = Terminal::new(TestBackend::new(100, 16)).unwrap();
+        let mut layout = ScreenLayout::default();
         terminal
             .draw(|frame| {
                 let screen = Screen {
@@ -1375,7 +1421,7 @@ cd",
                     mode: Mode::CommitFiles,
                     ..Screen::of(&editor)
                 };
-                render(frame, &screen);
+                layout = render(frame, &screen);
             })
             .unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
@@ -1398,7 +1444,26 @@ cd",
         assert!(at(" Fix").is_some(), "{rows:#?}");
         let buttons = at("Amend").unwrap();
         assert!(rows[buttons].contains("[ ] Amend") && rows[buttons].contains("Commit"));
+        assert!(rows[buttons].contains("& Push"), "{rows:#?}");
         assert!(rows[buttons + 1].contains("╰"), "{rows:#?}");
+
+        // the mouse: a file's name selects it, its [x] ticks it; a group title is neither
+        let target = |row: &str, column_of: &str| {
+            let y = at(row).unwrap();
+            let x = rows[y].find(column_of).unwrap();
+            let x = rows[y][..x].chars().count() as u16;
+            layout.target_at(&editor, x, y as u16)
+        };
+        let file = |row, on_tick| MouseTarget::CommitFile { row, on_tick };
+        assert_eq!(target("│   [x]", "a.txt"), file(0, false));
+        assert_eq!(target("│   [x]", "[x]"), file(0, true));
+        assert_eq!(target("│   [ ]", "[ ]"), file(1, true));
+        assert_eq!(target("│   [ ]", "new.rs"), file(1, false));
+        assert!(matches!(
+            target("▾ Changes", "Changes"),
+            MouseTarget::PopupRow(_)
+        ));
+        assert_eq!(layout.target_at(&editor, 0, 15), MouseTarget::Nothing);
 
         // the selected file's diff on the right: a.txt's line 1 went from a to a2
         assert!(rows[1].contains("│ a.txt  +1 -1"), "{rows:#?}");
@@ -1934,8 +1999,20 @@ cd",
         let at = |x, y| layout.target_at(&editor, x, y);
         assert_eq!(at(3, 1), MouseTarget::Text(left, Position::new(0, 0)));
         assert_eq!(at(14, 2), MouseTarget::Text(right, Position::new(1, 0)));
-        assert_eq!(at(10, 1), MouseTarget::Nothing);
         assert!(matches!(at(12, 0), MouseTarget::Tab(window, 0) if window == right));
+        // the divider moves the right window's left edge; a window below moves by its tab bar
+        let edge = |window, vertical, at| MouseTarget::WindowEdge {
+            window,
+            vertical,
+            at,
+        };
+        assert_eq!(at(10, 1), edge(right, true, 10));
+        let editor = editor_after(Buffer::from_text("ab\ncd"), "<C-w>s");
+        let layout = layout_of(&editor, None, 21, 8);
+        let [_, below] = editor.layout().windows()[..] else {
+            panic!("two windows")
+        };
+        assert_eq!(layout.target_at(&editor, 20, 3), edge(below, false, 3));
     }
 
     #[test]

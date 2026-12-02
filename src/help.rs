@@ -467,15 +467,19 @@ pub const SECTIONS: &[Section] = &[
             ),
             entry(
                 &["<CR>"],
-                "a branch's actions; a commit's files; a file's diff in that commit",
+                "a branch, tag or remote's actions; a commit's files; a file's diff in that commit",
             ),
             entry(
                 &["/"],
-                "filter the Log by message, author, hash or branch (<CR> keep, <Esc> clear)",
+                "filter the Log, or that pane's branch/tag/remote list (<CR> keep, <Esc> clear)",
             ),
             entry(
                 &["<Space>"],
-                "on a branch: the Log shows only its commits (again: every branch)",
+                "on a branch or tag: the Log shows only its commits (again: every branch)",
+            ),
+            entry(
+                &["t"],
+                "on a commit: give it a tag (type its name, Enter marks it)",
             ),
             entry(&["u", "p", "f"], "Update Project, Push, Fetch"),
             entry(&["c"], "the Commit dialog"),
@@ -483,11 +487,20 @@ pub const SECTIONS: &[Section] = &[
         ],
     },
     Section {
-        title: "Git Branches",
+        title: "Git Branches, Tags, Remotes",
         intro: &[
             "<Space>gb, or a click on the branch in the status bar. Type to filter; Enter on",
             "a branch shows what can be done with it: Checkout, New Branch from it, Merge it",
             "into the current branch, Rebase the current branch onto it, Rename, Delete.",
+            "Tags: New Tag… marks the last commit, `t` in the Git panel marks the commit under",
+            "its cursor; a tag can be looked at (no branch checked out), branched from, sent to",
+            "the remote or forgotten. Remotes: Fetch, Push the current branch there, forget the",
+            "branches that no longer exist there, change its address, or remove it; Add Remote…",
+            "asks for a name and then an address. A remote branch can be taken off the remote.",
+            "Push sends the branch only; Push Tags (<Space>gt, or its line at the top) sends the",
+            "tags, and a tag's own action sends just that one.",
+            "What destroys work the repository does not hold - a tag, a remote, a remote branch",
+            "- is asked about first; Enter says yes, Esc no.",
             "When local changes are in the way of a checkout, Smart Checkout puts them away,",
             "checks out, and brings them back. Open files with no unsaved edits reload.",
             "Update Project, Push and Fetch are at its top; they run in the background with",
@@ -495,7 +508,10 @@ pub const SECTIONS: &[Section] = &[
             "or a credential helper (Keychain). Unsaved files are saved first.",
         ],
         entries: &[
-            entry(&["<Space>gb"], "open the Git Branches popup"),
+            entry(
+                &["<Space>gb"],
+                "open the Git Branches, Tags and Remotes popup",
+            ),
             entry(
                 &["<Space>gu"],
                 "Update Project: fetch, put local changes away, merge (or rebase), bring them back",
@@ -503,6 +519,10 @@ pub const SECTIONS: &[Section] = &[
             entry(
                 &["<Space>gp"],
                 "Push the current branch (a new one starts following origin)",
+            ),
+            entry(
+                &["<Space>gt"],
+                "Push Tags: send every tag to the remote (Push sends the branch only)",
             ),
             entry(&["<CR>"], "pick: a branch's actions, then the action"),
             entry(&["<Esc>"], "back to the list; from the list, close"),

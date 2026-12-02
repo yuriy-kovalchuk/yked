@@ -39,7 +39,7 @@ const DETAILS_WIDTH: u16 = 44;
 const MAX_GRAPH_WIDTH: usize = 24;
 /// Author and date, right of the subject.
 const AUTHOR_WIDTH: usize = 14;
-const HINTS: &str = " Tab pane   Enter open   / filter   Space this branch only   u Update   p Push   f Fetch   c Commit…   q close";
+const HINTS: &str = " Tab pane   Enter open   / filter   Space branch/tag only   t Tag commit   u Update   p Push   f Fetch   c Commit…   q close";
 
 /// Draws the panel over `screen` (all of it but the status and message lines).
 pub fn render(frame: &mut Frame, panel: &GitPanel, screen: Rect) {
@@ -120,7 +120,20 @@ fn shown_lines(
 
 fn render_branches(frame: &mut Frame, panel: &GitPanel, area: Rect) {
     let has_focus = panel.pane == Pane::Branches;
-    let rows = header(frame, area, "Branches", has_focus);
+    let is_filtering = panel.filtering() == Some(Pane::Branches);
+    let query = panel.branches.query();
+    // the whole list has room for its name; while filtering, the filter takes it
+    let title = if is_filtering || !query.is_empty() {
+        format!("Branches / {query}")
+    } else {
+        "Branches, Tags, Remotes".to_string()
+    };
+    let rows = header(frame, area, &title, has_focus);
+    if is_filtering {
+        // in screen columns: a wide char (日) takes two
+        let column = format!(" {title}").width() as u16;
+        frame.set_cursor_position((area.x + column.min(area.width - 1), area.y));
+    }
     let (lines, selected) = branches::list(&panel.branches, usize::from(rows.width));
     let lines = shown_lines(
         lines,
@@ -142,13 +155,13 @@ fn render_log(frame: &mut Frame, panel: &GitPanel, area: Rect) {
     if !panel.is_complete() {
         log.push_str(" (more below)");
     }
-    let title = if panel.is_filtering || !panel.filter().is_empty() {
+    let title = if panel.filtering() == Some(Pane::Log) || !panel.filter().is_empty() {
         format!("{log}  / {}", panel.filter())
     } else {
         log.clone()
     };
     let rows = header(frame, area, &title, has_focus);
-    if panel.is_filtering {
+    if panel.filtering() == Some(Pane::Log) {
         // in screen columns: a wide char (日) takes two
         let column = format!(" {log}  / {}", panel.filter()).width() as u16;
         frame.set_cursor_position((area.x + column.min(area.width - 1), area.y));
@@ -302,7 +315,16 @@ mod tests {
         assert!(row(4).contains("●─╯ start"), "{}", row(4));
         assert!(row(2).contains("a.txt"), "the merge's file");
         assert!(row(height - 4).contains("u Update"), "{}", row(height - 4));
-        assert!(row(height - 4).contains("Space this branch only"));
+        assert!(
+            row(height - 4).contains("Space branch/tag only"),
+            "{}",
+            row(height - 4)
+        );
+        assert!(
+            row(height - 4).contains("t Tag commit"),
+            "{}",
+            row(height - 4)
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 

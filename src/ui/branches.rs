@@ -1,5 +1,7 @@
-//! The Git Branches popup: a filter, New Branch, then Local and Remote
-//! branches with what they follow; a branch's actions, a name being typed, or a question.
+//! The Git Branches popup: Update Project, Push and Fetch, New Branch, New Tag and Add
+//! Remote, then Local, Remote, Tags and Remotes with what they follow; a branch, tag or
+//! remote's actions, a name being typed, or a question. The Git panel's Branches pane shows
+//! the same list.
 
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
@@ -8,7 +10,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Clear, Paragraph};
 
 use super::SELECTION_STYLE;
-use crate::branches::{Branches, Naming, Row, Stage};
+use crate::branches::{Branches, Naming, Row, Stage, Target};
 use crate::git::remote::Operation;
 
 const POPUP_STYLE: Style = Style::new().bg(Color::Rgb(0x2b, 0x2d, 0x30));
@@ -19,6 +21,8 @@ const CURRENT_STYLE: Style = Style::new()
     .fg(Color::Rgb(0xff, 0xc6, 0x6d))
     .add_modifier(Modifier::BOLD);
 const BRANCH_ICON: &str = "\u{e725}";
+const TAG_ICON: &str = "\u{f02b}";
+const REMOTE_ICON: &str = "\u{f0ac}";
 const SEARCH_ICON: &str = "\u{f002}";
 const WIDTH: u16 = 64;
 
@@ -29,7 +33,7 @@ pub fn render(frame: &mut Frame, branches: &Branches, screen: Rect) -> (Rect, us
     let block = Block::bordered()
         .border_type(BorderType::Rounded)
         .border_style(BORDER_STYLE)
-        .title(Span::styled(" Git Branches ", TITLE_STYLE))
+        .title(Span::styled(" Branches, Tags, Remotes ", TITLE_STYLE))
         .style(POPUP_STYLE);
     let inner = block.inner(area);
     frame.render_widget(block, area);
@@ -49,27 +53,40 @@ pub fn render(frame: &mut Frame, branches: &Branches, screen: Rect) -> (Rect, us
             input(frame, header, &format!(" {SEARCH_ICON} "), branches.query());
             list(branches, width)
         }
-        Stage::Commands { branch, selected } => {
-            let name = &branches.branch(*branch).name;
+        Stage::Commands { target, selected } => {
             let title = Line::from(vec![
-                Span::styled(format!(" {BRANCH_ICON} {name}"), TITLE_STYLE),
+                Span::styled(
+                    format!(" {} {}", icon_of(*target), branches.name(*target)),
+                    TITLE_STYLE,
+                ),
                 Span::styled("   Enter: do it   Esc: back", HINT_STYLE),
             ]);
             frame.render_widget(Paragraph::new(title), header);
             let lines = branches
-                .command_labels(*branch)
+                .command_labels(*target)
                 .into_iter()
                 .map(|label| padded(Line::raw(format!("   {label}")), width))
                 .collect();
             (lines, Some(*selected))
         }
         Stage::Name { naming, text } => {
-            let prompt = match naming {
-                Naming::NewBranch { from } => format!(" New branch from '{from}': "),
-                Naming::Rename { from } => format!(" Rename '{from}' to: "),
+            let (prompt, verb) = match naming {
+                Naming::NewBranch { from } => (format!(" New branch from '{from}': "), "create"),
+                Naming::Rename { from } => (format!(" Rename '{from}' to: "), "rename"),
+                Naming::NewTag { at } => (
+                    if at == "HEAD" {
+                        " New tag on the last commit: ".to_string()
+                    } else {
+                        format!(" New tag on '{at}': ")
+                    },
+                    "create",
+                ),
+                Naming::AddRemote => (" New remote named: ".to_string(), "continue"),
+                Naming::RemoteUrl { name } => (format!(" Address of '{name}': "), "add it"),
+                Naming::SetUrl { name } => (format!(" New address of '{name}': "), "change"),
             };
             input(frame, header, &prompt, text);
-            let hint = Line::styled("   Enter: create   Esc: back", HINT_STYLE);
+            let hint = Line::styled(format!("   Enter: {verb}   Esc: back"), HINT_STYLE);
             (vec![hint], None)
         }
         Stage::Confirm { question, .. } => {
@@ -109,10 +126,16 @@ pub(super) fn list(branches: &Branches, width: usize) -> (Vec<Line<'static>>, Op
         .into_iter()
         .map(|row| match row {
             Row::Title(title) => Line::styled(format!(" {title}"), HINT_STYLE),
-            Row::Remote(operation) => {
+            Row::More(left) => padded(
+                // short: the Git panel's Branches pane is narrow
+                Line::styled(format!("    … {left} more — type"), HINT_STYLE),
+                width,
+            ),
+            Row::Operation(operation) => {
                 let icon = match operation {
                     Operation::Update => "↓",
                     Operation::Push => "↑",
+                    Operation::PushTags => "⇑",
                     Operation::Fetch => "⟳",
                 };
                 padded(
@@ -121,6 +144,8 @@ pub(super) fn list(branches: &Branches, width: usize) -> (Vec<Line<'static>>, Op
                 )
             }
             Row::NewBranch => padded(Line::raw("   + New Branch…"), width),
+            Row::NewTag => padded(Line::raw(format!("   + {TAG_ICON} New Tag…")), width),
+            Row::AddRemote => padded(Line::raw(format!("   + {REMOTE_ICON} Add Remote…")), width),
             Row::Branch(index) => {
                 let branch = branches.branch(index);
                 let (mark, style) = if branch.is_current {
@@ -129,17 +154,46 @@ pub(super) fn list(branches: &Branches, width: usize) -> (Vec<Line<'static>>, Op
                     (" ", Style::new())
                 };
                 let name = format!("   {mark} {BRANCH_ICON} {}", branch.name);
-                let upstream = format!("{} ", branch.upstream);
-                let gap = width.saturating_sub(name.chars().count() + upstream.chars().count());
-                Line::from(vec![
-                    Span::styled(name, style),
-                    Span::raw(" ".repeat(gap)),
-                    Span::styled(upstream, HINT_STYLE),
-                ])
+                right(vec![Span::styled(name, style)], &branch.upstream, width)
+            }
+            Row::Tag(index) => {
+                let tag = branches.tag(index);
+                right(
+                    vec![Span::raw(format!("   {TAG_ICON} {}", tag.name))],
+                    &tag.commit,
+                    width,
+                )
+            }
+            Row::Remote(index) => {
+                let remote = branches.remote(index);
+                right(
+                    vec![Span::raw(format!("   {REMOTE_ICON} {}", remote.name))],
+                    &remote.url,
+                    width,
+                )
             }
         })
         .collect();
     (lines, selected)
+}
+
+/// A row: its name, then `note` (what it follows, its commit, its address) at the right edge.
+fn right(name: Vec<Span<'static>>, note: &str, width: usize) -> Line<'static> {
+    let used: usize = name.iter().map(Span::width).sum();
+    let gap = width.saturating_sub(used + note.chars().count());
+    let mut spans = name;
+    spans.push(Span::raw(" ".repeat(gap)));
+    spans.push(Span::styled(note.to_string(), HINT_STYLE));
+    Line::from(spans)
+}
+
+/// The icon of a branch, tag or remote.
+fn icon_of(target: Target) -> &'static str {
+    match target {
+        Target::Branch(_) => BRANCH_ICON,
+        Target::Tag(_) => TAG_ICON,
+        Target::Remote(_) => REMOTE_ICON,
+    }
 }
 
 /// A prompt and what is typed after it, with the cursor at its end.
@@ -169,4 +223,73 @@ fn popup_area(screen: Rect) -> Rect {
     let x = screen.x + (screen.width - width) / 2;
     let y = screen.y + (screen.height / 8).min(screen.height - height);
     Rect::new(x, y, width, height)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::git::branch::Branch;
+    use crate::git::remotes::Remote;
+    use crate::git::tag::Tag;
+
+    fn one_of_each() -> Branches {
+        Branches::new(
+            vec![Branch {
+                name: "main".into(),
+                is_remote: false,
+                is_current: true,
+                upstream: "origin/main".into(),
+            }],
+            vec![Tag {
+                name: "v1.0".into(),
+                commit: "1a2b3c4".into(),
+            }],
+            vec![Remote {
+                name: "origin".into(),
+                url: "https://example.org/yked".into(),
+            }],
+        )
+    }
+
+    #[test]
+    fn a_cut_group_says_to_type() {
+        let many: Vec<Branch> = (0..45)
+            .map(|n| Branch {
+                name: format!("branch-{n}"),
+                is_remote: false,
+                is_current: false,
+                upstream: String::new(),
+            })
+            .collect();
+        let popup = Branches::new(many, Vec::new(), Vec::new());
+        let (lines, _) = list(&popup, 30);
+        assert!(format!("{lines:?}").contains("5 more"), "{lines:?}");
+    }
+
+    #[test]
+    fn the_list_groups_its_rows_and_notes_their_commit_and_address() {
+        let (lines, selected) = list(&one_of_each(), 40);
+        let text: Vec<String> = lines
+            .iter()
+            .map(|line| {
+                line.spans
+                    .iter()
+                    .map(|span| span.content.as_ref())
+                    .collect()
+            })
+            .collect();
+        assert_eq!(selected, Some(0), "Update Project is first");
+        for expected in ["main", "v1.0", "1a2b3c4", "https://example.org/yked"] {
+            assert!(
+                text.iter().any(|line| line.contains(expected)),
+                "{expected} missing from {text:?}"
+            );
+        }
+        for group in ["Local", "Tags", "Remotes"] {
+            assert!(
+                text.iter().any(|line| line.trim() == group),
+                "{group} missing from {text:?}"
+            );
+        }
+    }
 }

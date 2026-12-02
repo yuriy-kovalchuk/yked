@@ -1,6 +1,6 @@
 //! Talking to remotes: Update Project (fetch, put local changes away, merge
-//! or rebase, bring them back), Push and Fetch. They run on a worker thread and report git's
-//! progress lines as they come; git never gets the terminal to ask for a password.
+//! or rebase, bring them back), Push, Push Tags and Fetch. They run on a worker thread and
+//! report git's progress lines as they come; git never gets the terminal to ask for a password.
 
 use std::io::{self, Read};
 use std::path::Path;
@@ -13,6 +13,8 @@ use super::{git, run};
 pub enum Operation {
     Update,
     Push,
+    /// Every tag, which Push deliberately does not send.
+    PushTags,
     Fetch,
 }
 
@@ -21,6 +23,7 @@ impl Operation {
         match self {
             Operation::Update => "Update Project",
             Operation::Push => "Push",
+            Operation::PushTags => "Push Tags",
             Operation::Fetch => "Fetch",
         }
     }
@@ -55,6 +58,7 @@ impl Task {
         Self::spawn(operation.label(), move |sender| match operation {
             Operation::Update => update(&root, sender),
             Operation::Push => push(&root, sender),
+            Operation::PushTags => push_tags(&root, sender),
             Operation::Fetch => fetch(&root, sender),
         })
     }
@@ -159,7 +163,7 @@ fn push(root: &Path, progress: &Sender<Event>) -> Outcome {
     let (args, target): (Vec<String>, String) = match upstream(root) {
         Some(upstream) => (vec!["push".into(), "--progress".into()], upstream),
         None => {
-            let Some(remote) = default_remote(root) else {
+            let Some(remote) = super::remotes::default_remote(root) else {
                 return Outcome::Failed("Push: the repository has no remote".to_string());
             };
             let target = format!("{remote}/{branch}");
@@ -178,6 +182,123 @@ fn push(root: &Path, progress: &Sender<Event>) -> Outcome {
         Ok(_) if is_new => Outcome::Done(format!("Pushed '{branch}' to {target}")),
         Ok(_) if count == 0 => Outcome::Done("Push: everything is up to date".to_string()),
         Ok(_) => Outcome::Done(format!("Pushed {count} {} to {target}", commits(count))),
+    }
+}
+
+/// Push every tag to the remote the branches go to; a separate operation, because Push sends
+/// the branch only.
+fn push_tags(root: &Path, progress: &Sender<Event>) -> Outcome {
+    let Some(remote) = super::remotes::default_remote(root) else {
+        return Outcome::Failed("Push Tags: the repository has no remote".to_string());
+    };
+    if super::revision(&remote).is_err() {
+        return Outcome::Failed(format!("Push Tags: '{remote}' is not a name git accepts"));
+    }
+    let args = ["push", "--progress", remote.as_str(), "--tags"];
+    pushed("Tags", &remote, streaming(root, &args, progress))
+}
+
+/// Fetch one remote in the background, as the Branches popup's Remotes ask.
+pub fn fetch_remote(root: &Path, remote: &str) -> Task {
+    let (root, remote) = (root.to_path_buf(), remote.to_string());
+    Task::spawn("Fetch", move |progress| {
+        let Some(remote) = super::revision(&remote).ok() else {
+            return Outcome::Failed(format!("Fetch: '{remote}' is not a name git accepts"));
+        };
+        let args = ["fetch", "--progress", remote];
+        match streaming(&root, &args, progress) {
+            Ok(_) => Outcome::Done(format!("Fetched from '{remote}'")),
+            Err(error) => Outcome::Failed(format!("Fetch '{remote}': {}", explain(&error))),
+        }
+    })
+}
+
+/// Push the current branch to one remote.
+pub fn push_remote(root: &Path, remote: &str) -> Task {
+    let (root, remote) = (root.to_path_buf(), remote.to_string());
+    Task::spawn("Push", move |progress| {
+        let Some(remote) = super::revision(&remote).ok() else {
+            return Outcome::Failed(format!("Push: '{remote}' is not a name git accepts"));
+        };
+        let args = ["push", "--progress", remote];
+        pushed(
+            "The current branch",
+            remote,
+            streaming(&root, &args, progress),
+        )
+    })
+}
+
+/// Send one tag to the remote the branch follows, or to the repository's remote.
+pub fn push_tag(root: &Path, tag: &str) -> Task {
+    let (root, tag) = (root.to_path_buf(), tag.to_string());
+    Task::spawn("Push Tag", move |progress| {
+        let Some(tag) = super::revision(&tag).ok() else {
+            return Outcome::Failed(format!("Push Tag: '{tag}' is not a name git accepts"));
+        };
+        let reference = format!("refs/tags/{tag}");
+        let args = ["push", "--progress", reference.as_str()];
+        match send(&root, &args, progress) {
+            Some((remote, result)) => pushed("Tag", &remote, result),
+            None => Outcome::Failed("Push Tag: the repository has no remote".to_string()),
+        }
+    })
+}
+
+/// Take a branch off a remote; local branches that follow it stay.
+pub fn delete_remote_branch(root: &Path, remote: &str, branch: &str) -> Task {
+    let (root, remote, branch) = (root.to_path_buf(), remote.to_string(), branch.to_string());
+    Task::spawn("Delete Branch", move |progress| {
+        let (Ok(remote), Ok(branch)) = (super::revision(&remote), super::revision(&branch)) else {
+            return Outcome::Failed(format!(
+                "Delete Branch: '{branch}' is not a name git accepts"
+            ));
+        };
+        let args = ["push", "--progress", remote, "--delete", branch];
+        match streaming(&root, &args, progress) {
+            Ok(_) => Outcome::Done(format!("'{branch}' taken off '{remote}'")),
+            Err(error) => Outcome::Failed(format!(
+                "Delete Branch '{branch}' on '{remote}': {}",
+                explain(&error)
+            )),
+        }
+    })
+}
+
+/// Forget a remote's branches that no longer exist there (asks the remote, so it runs in the
+/// background like the others).
+pub fn prune_remote(root: &Path, remote: &str) -> Task {
+    let (root, remote) = (root.to_path_buf(), remote.to_string());
+    Task::spawn("Prune", move |_| {
+        match super::remotes::prune(&root, &remote) {
+            Ok(()) => Outcome::Done(format!("Pruned '{remote}': gone branches forgotten")),
+            Err(reason) => Outcome::Failed(format!("Prune '{remote}': {reason}")),
+        }
+    })
+}
+
+/// Push to the default remote, if there is one: its name with git's result, or None.
+fn send(
+    root: &Path,
+    args: &[&str],
+    progress: &Sender<Event>,
+) -> Option<(String, io::Result<String>)> {
+    let remote = super::remotes::default_remote(root)?;
+    // a name read from the repository must not read to git as an option
+    if super::revision(&remote).is_err() {
+        return None;
+    }
+    let mut with_remote = args.to_vec();
+    with_remote.insert(2, remote.as_str());
+    let result = streaming(root, &with_remote, progress);
+    Some((remote, result))
+}
+
+/// How a push to `remote` ended, in words for the message line.
+fn pushed(what: &str, remote: &str, result: io::Result<String>) -> Outcome {
+    match result {
+        Ok(_) => Outcome::Done(format!("{what} sent to '{remote}'")),
+        Err(error) => Outcome::Failed(format!("{what} to '{remote}': {}", explain(&error))),
     }
 }
 
@@ -275,17 +396,6 @@ fn current_branch(root: &Path) -> String {
 }
 
 /// `origin`, or the only remote there is.
-fn default_remote(root: &Path) -> Option<String> {
-    let output = run(root, &["remote"]).ok()?;
-    let output = String::from_utf8_lossy(&output);
-    let remotes: Vec<&str> = output.lines().collect();
-    remotes
-        .iter()
-        .find(|remote| **remote == "origin")
-        .or(remotes.first())
-        .map(|remote| remote.to_string())
-}
-
 fn is_rebase(root: &Path) -> bool {
     run(root, &["config", "--bool", "pull.rebase"])
         .is_ok_and(|value| String::from_utf8_lossy(&value).trim() == "true")
@@ -337,6 +447,71 @@ mod tests {
 
     fn task(root: &Path, operation: Operation) -> Outcome {
         Task::start(root, operation).wait()
+    }
+
+    #[test]
+    fn push_sends_the_branch_only_and_push_tags_sends_the_tags() {
+        let (mine, _theirs) = with_remote("push-tags");
+        let bare = mine.with_extension("remote.git");
+        git_in(&mine, &["tag", "v1"]);
+        std::fs::write(mine.join("a.txt"), "mine\n2\n3\n").unwrap();
+        git_in(&mine, &["commit", "-qam", "mine"]);
+
+        assert_eq!(
+            task(&mine, Operation::Push),
+            Outcome::Done("Pushed 1 commit to origin/main".into())
+        );
+        assert_eq!(
+            git_in(&bare, &["tag", "-l"]).trim(),
+            "",
+            "Push leaves tags for Push Tags"
+        );
+
+        assert_eq!(
+            task(&mine, Operation::PushTags),
+            Outcome::Done("Tags sent to 'origin'".into())
+        );
+        assert_eq!(git_in(&bare, &["tag", "-l"]).trim(), "v1");
+        clean_up(&mine);
+    }
+
+    #[test]
+    fn a_tag_is_sent_and_a_branch_taken_off_a_named_remote() {
+        let (mine, _theirs) = with_remote("named-remote");
+        let bare = mine.with_extension("remote.git");
+
+        git_in(&mine, &["tag", "v1"]);
+        assert_eq!(
+            push_tag(&mine, "v1").wait(),
+            Outcome::Done("Tag sent to 'origin'".into())
+        );
+        assert_eq!(git_in(&bare, &["tag", "-l"]).trim(), "v1");
+
+        // a branch everyone can see, taken off again
+        git_in(&mine, &["branch", "topic"]);
+        git_in(&mine, &["push", "-q", "origin", "topic"]);
+        assert_eq!(
+            delete_remote_branch(&mine, "origin", "topic").wait(),
+            Outcome::Done("'topic' taken off 'origin'".into())
+        );
+        assert_eq!(git_in(&bare, &["branch", "--list", "topic"]).trim(), "");
+
+        // one named remote: fetch and push go there and only there
+        assert_eq!(
+            fetch_remote(&mine, "origin").wait(),
+            Outcome::Done("Fetched from 'origin'".into())
+        );
+        std::fs::write(mine.join("a.txt"), "mine\n2\n3\n").unwrap();
+        git_in(&mine, &["commit", "-qam", "mine"]);
+        assert_eq!(
+            push_remote(&mine, "origin").wait(),
+            Outcome::Done("The current branch sent to 'origin'".into())
+        );
+        assert_eq!(
+            prune_remote(&mine, "origin").wait(),
+            Outcome::Done("Pruned 'origin': gone branches forgotten".into())
+        );
+        clean_up(&mine);
     }
 
     #[test]

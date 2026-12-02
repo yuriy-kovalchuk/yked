@@ -9,7 +9,9 @@ pub mod graph;
 pub mod log;
 pub mod merge;
 pub mod remote;
+pub mod remotes;
 mod status;
+pub mod tag;
 
 pub use diff::{
     ChangeBlock, ChangedChars, DiffLine, DiffLineKind, DiffRow, Hunk, HunkKind, LineChanges,

@@ -40,6 +40,20 @@ refuses a tag with no section or an empty one rather than publishing notes nobod
 - **`>>` on disk**: in the diff viewer opened from the Commit dialog, it rolls the change back
   in the file.
 - **Long histories**: the Git Log reads more than 10,000 commits as you scroll.
+- **Tags**: `t` on a commit in the Git panel marks it, New Tag… in the Branches popup marks the
+  last one; the Tags group lists them with the commit they mark, and a tag can be looked at (no
+  branch checked out), branched from, sent to the remote or deleted (after asking). `<Space>` on
+  a tag limits the Git Log to its commits. Push sends the branch only; **Push Tags** (`<Space>gt`,
+  or its line at the top of the popup) sends the tags.
+- **Remotes**: the Branches popup lists the remotes with their addresses; Fetch one, Push the
+  current branch there, forget the branches that no longer exist there, change its address or
+  remove it (after asking); Add Remote… asks for a name and then an address; a remote branch can
+  be taken off the remote (after asking).
+- **Filtering the branch, tag and remote list**: `/` in the Git panel's Branches pane types a
+  filter there (the title shows `Branches / …`, `<CR>` keeps it, `<Esc>` clears it, and it survives
+  the lists being read again); `/` in the Log or Files pane still filters the Log. A group longer
+  than 40 lines is cut short with "… N more — type", so a repository with thousands of refs stays
+  readable and typing narrows it.
 
 ### Changed
 
@@ -52,6 +66,7 @@ refuses a tag with no section or an empty one rather than publishing notes nobod
   with `-c core.fsmonitor=false`.
 - A branch named like a git option (`--exec=…`, `--output=…`, which a clone can bring) is
   refused before rebase, merge, checkout, rename, delete, the Log filter or Update Project.
+- So are tag names, remote names and addresses, and the branch taken off a remote.
 - Markdown links open in the browser only for `http`, `https` and `mailto`; file links open
   only inside the project.
 - The Project tree's New and Rename can't create or move files outside the project.

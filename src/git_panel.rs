@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use crate::branches::{Branches, Row};
 use crate::git::graph::{self, Cell as GraphCell};
 use crate::git::log::{self, Commit};
-use crate::git::{Change, branch};
+use crate::git::{Change, branch, remotes, tag};
 
 /// How close to the last commit read the selection gets before more are read.
 const LOAD_AHEAD: usize = 100;
@@ -42,8 +42,8 @@ pub struct GitPanel {
     commits: Vec<Commit>,
     graph: Vec<Vec<GraphCell>>,
     filter: String,
-    /// Whether keys type into the filter.
-    pub is_filtering: bool,
+    /// The pane whose list `/` is typing into, while it is.
+    filtering: Option<Pane>,
     /// The commits the filter lets through, as indexes into `commits`.
     shown: Vec<usize>,
     /// Index into `shown`.
@@ -72,11 +72,11 @@ impl GitPanel {
             limit: page,
             page,
             pane: Pane::Log,
-            branches: Branches::new(Vec::new()),
+            branches: Branches::new(Vec::new(), Vec::new(), Vec::new()),
             commits: Vec::new(),
             graph: Vec::new(),
             filter: String::new(),
-            is_filtering: false,
+            filtering: None,
             shown: Vec::new(),
             selected: 0,
             details: None,
@@ -88,21 +88,33 @@ impl GitPanel {
         Ok(panel)
     }
 
-    /// Reads branches and log again (after a commit, checkout, fetch ...); the same commit
-    /// stays selected if it is still there.
+    /// Reads branches, tags, remotes and log again (after a commit, checkout, fetch ...);
+    /// the same commit and the same line of the Branches pane stay selected.
     pub fn reload(&mut self) -> Result<(), String> {
         let list = branch::branches(&self.root).map_err(|error| error.to_string())?;
-        let selected_row = self.branches.selected_row();
-        self.branches = Branches::new(list);
+        let (selected_row, query) = (
+            self.branches.selected_row(),
+            self.branches.query().to_string(),
+        );
+        self.branches = Branches::new(list, tag::tags(&self.root)?, remotes::remotes(&self.root)?);
+        // reading again keeps the filter typed in the Branches pane
+        self.branches.set_query(&query);
         if let Some(row) = selected_row
             && let Some(index) = self.branches.rows().iter().position(|&r| r == row)
         {
             self.branches.select(index);
         }
         let selected = self.selected_commit().map(|commit| commit.hash.clone());
-        let (path, branch) = (self.path.as_deref(), self.branch.as_deref());
-        self.commits =
-            log::log(&self.root, path, branch, self.limit).map_err(|error| error.to_string())?;
+        let (path, branch) = (self.path.as_deref(), self.branch.clone());
+        self.commits = match log::log(&self.root, path, branch.as_deref(), self.limit) {
+            Ok(commits) => commits,
+            // the branch or tag the Log was limited to is gone: read every branch again
+            Err(_) if branch.is_some() => {
+                self.branch = None;
+                log::log(&self.root, path, None, self.limit).map_err(|error| error.to_string())?
+            }
+            Err(error) => return Err(error.to_string()),
+        };
         self.graph = graph::rows(&self.commits);
         self.apply_filter();
         if let Some(at) = selected.and_then(|hash| {
@@ -132,13 +144,14 @@ impl GitPanel {
         self.branch.as_deref()
     }
 
-    /// `<Space>` in the Branches pane: the log shows only the selected branch, or every
-    /// branch again when it already did.
+    /// `<Space>` in the Branches pane: the log shows only the selected branch or tag, or
+    /// every branch again when it already did.
     pub fn toggle_branch_filter(&mut self) -> Result<(), String> {
-        let Some(Row::Branch(index)) = self.branches.selected_row() else {
-            return Ok(());
+        let name = match self.branches.selected_row() {
+            Some(Row::Branch(index)) => self.branches.branch(index).name.clone(),
+            Some(Row::Tag(index)) => self.branches.tag(index).name.clone(),
+            _ => return Ok(()),
         };
-        let name = self.branches.branch(index).name.clone();
         self.branch = (self.branch.as_ref() != Some(&name)).then_some(name);
         self.selected = 0;
         self.reload()
@@ -262,27 +275,50 @@ impl GitPanel {
         self.commits.len() < self.limit
     }
 
-    /// `/`: typing filters the log by message, author, hash or branch.
+    /// `/`: typing filters the refs in the Branches pane, or the log from any other pane.
     pub fn start_filter(&mut self) {
-        self.pane = Pane::Log;
-        self.is_filtering = true;
+        if self.pane == Pane::Branches {
+            self.filtering = Some(Pane::Branches);
+        } else {
+            self.pane = Pane::Log;
+            self.filtering = Some(Pane::Log);
+        }
+    }
+
+    /// The pane `/` is typing a filter for, if any.
+    pub fn filtering(&self) -> Option<Pane> {
+        self.filtering
     }
 
     /// `<CR>` keeps the filter, `<Esc>` clears it.
     pub fn stop_filter(&mut self, is_kept: bool) {
-        self.is_filtering = false;
-        if !is_kept {
-            self.filter.clear();
-            self.refilter();
+        let filtered = self.filtering.take();
+        if is_kept {
+            return;
+        }
+        match filtered {
+            Some(Pane::Branches) => self.branches.set_query(""),
+            _ => {
+                self.filter.clear();
+                self.refilter();
+            }
         }
     }
 
     pub fn type_char(&mut self, c: char) {
+        if self.filtering == Some(Pane::Branches) {
+            self.branches.type_char(c);
+            return;
+        }
         self.filter.push(c);
         self.refilter();
     }
 
     pub fn backspace(&mut self) {
+        if self.filtering == Some(Pane::Branches) {
+            self.branches.backspace();
+            return;
+        }
         self.filter.pop();
         self.refilter();
     }
@@ -441,6 +477,105 @@ mod tests {
         let history = GitPanel::open(&dir, Some(&dir.join("b.txt"))).unwrap();
         assert_eq!(history.shown().count(), 2);
         assert_eq!(history.title(), "History: b.txt");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn the_log_forgets_a_filter_whose_branch_or_tag_went_away() {
+        let dir = git_repository("filter-gone", &[("a.txt", "1\n")]);
+        std::fs::write(dir.join("a.txt"), "2\n").unwrap();
+        commit_all(&dir, "change a");
+        tag::create(&dir, "v1", "HEAD").unwrap();
+        let mut panel = GitPanel::open(&dir, None).unwrap();
+        let at = panel
+            .branches
+            .rows()
+            .iter()
+            .position(|row| matches!(row, Row::Tag(_)))
+            .unwrap();
+        panel.branches.select(at);
+        panel.toggle_branch_filter().unwrap();
+        assert_eq!(panel.branch(), Some("v1"));
+
+        tag::delete(&dir, "v1").unwrap();
+        panel.reload().unwrap();
+        assert_eq!(
+            panel.branch(),
+            None,
+            "the filter that no longer exists goes"
+        );
+        assert_eq!(panel.shown().count(), 2);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn the_branches_pane_filters_its_own_list_and_the_log_keeps_its_own() {
+        let dir = git_repository("refs-filter", &[("a.txt", "1\n")]);
+        std::fs::write(dir.join("a.txt"), "2\n").unwrap();
+        commit_all(&dir, "change a");
+        tag::create(&dir, "v1", "HEAD").unwrap();
+        branch::new_branch(&dir, "topic", "main").unwrap();
+        let mut panel = GitPanel::open(&dir, None).unwrap();
+        panel.pane = Pane::Branches;
+        panel.start_filter();
+        assert_eq!(panel.filtering(), Some(Pane::Branches), "the ref list");
+
+        "v1".chars().for_each(|c| panel.type_char(c));
+        assert_eq!(panel.branches.query(), "v1");
+        assert_eq!(
+            panel.branches.rows(),
+            [Row::Title("Tags"), Row::Tag(0)],
+            "the top rows and the other groups go while typing"
+        );
+        assert_eq!(panel.shown().count(), 2, "the log is not filtered");
+        assert_eq!(panel.filter(), "", "the log's own filter stays empty");
+        "z".chars().for_each(|c| panel.type_char(c));
+        assert!(panel.branches.rows().is_empty(), "no ref matches v1z");
+
+        panel.stop_filter(true);
+        assert_eq!(panel.filtering(), None);
+        assert_eq!(panel.branches.query(), "v1z", "<CR> keeps the filter");
+        // reading the lists again (a commit, a fetch) keeps it
+        panel.reload().unwrap();
+        assert_eq!(panel.branches.query(), "v1z");
+        // <Esc> clears it
+        panel.start_filter();
+        panel.backspace();
+        assert_eq!(panel.branches.query(), "v1");
+        panel.stop_filter(false);
+        assert_eq!((panel.filtering(), panel.branches.query()), (None, ""));
+        assert!(
+            panel.branches.rows().contains(&Row::NewBranch),
+            "the popup's top rows are back"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn space_on_a_tag_limits_the_log_to_the_commits_it_marks() {
+        let dir = git_repository("tag-filter", &[("a.txt", "1\n")]);
+        std::fs::write(dir.join("a.txt"), "2\n").unwrap();
+        commit_all(&dir, "change a");
+        tag::create(&dir, "v1", "HEAD").unwrap();
+        std::fs::write(dir.join("a.txt"), "3\n").unwrap();
+        commit_all(&dir, "later");
+
+        let mut panel = GitPanel::open(&dir, None).unwrap();
+        assert_eq!(panel.shown().count(), 3);
+        let at = panel
+            .branches
+            .rows()
+            .iter()
+            .position(|row| matches!(row, Row::Tag(_)))
+            .expect("the tag is listed");
+        panel.branches.select(at);
+        panel.toggle_branch_filter().unwrap();
+        assert_eq!(panel.branch(), Some("v1"));
+        assert_eq!(panel.shown().count(), 2, "up to the tag");
+
+        panel.toggle_branch_filter().unwrap();
+        assert_eq!(panel.branch(), None);
+        assert_eq!(panel.shown().count(), 3, "every branch again");
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

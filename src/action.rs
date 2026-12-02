@@ -89,8 +89,10 @@ pub enum GitAction {
     Open,
     /// `/`: typing filters the log.
     Filter,
-    /// `<Space>` on a branch: the log shows only it (again: every branch).
+    /// `<Space>` on a branch or tag: the log shows only its commits (again: every branch).
     FilterBranch,
+    /// `t` on a commit: give it a tag; its name is typed in the Branches popup.
+    TagCommit,
     /// `<CR>` / `<Esc>` while filtering: keep the filter, or clear it.
     StopFilter { is_kept: bool },
     /// `<BS>` while filtering.

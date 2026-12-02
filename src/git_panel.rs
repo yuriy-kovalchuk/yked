@@ -334,6 +334,26 @@ impl GitPanel {
         }
     }
 
+    /// A click on the `line`-th row drawn in `pane`: that pane takes focus and the row under
+    /// the mouse is selected (a group title or a "keep typing" hint selects nothing).
+    pub fn click(&mut self, pane: Pane, line: usize) {
+        self.pane = pane;
+        match pane {
+            Pane::Branches => self.branches.select(line),
+            Pane::Log => {
+                self.selected = line.min(self.shown.len().saturating_sub(1));
+                self.load_details();
+            }
+            Pane::Files => {
+                let count = self
+                    .details
+                    .as_ref()
+                    .map_or(0, |details| details.files.len());
+                self.file = line.min(count.saturating_sub(1));
+            }
+        }
+    }
+
     /// Whether every commit is read, or more may follow.
     pub fn is_complete(&self) -> bool {
         self.commits.len() < self.limit

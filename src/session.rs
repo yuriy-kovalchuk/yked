@@ -93,6 +93,12 @@ pub enum MouseTarget {
         divider: crate::git_panel::Divider,
         at: u16,
     },
+    /// A line of one of the Git panel's panes; `line` counts from the start of that pane's list,
+    /// which is the row the panel itself numbers.
+    GitRow {
+        pane: crate::git_panel::Pane,
+        line: usize,
+    },
     /// A file in the Commit dialog, or its checkbox.
     CommitFile {
         row: usize,
@@ -718,6 +724,11 @@ impl Session {
         if self.editor.mode() == Mode::Command {
             return;
         }
+        // the second press of a double click: the same place, pressed again in time
+        let is_double_click = kind == MouseKind::Press
+            && self
+                .last_press
+                .is_some_and(|(at, last)| last == target && now - at < DOUBLE_CLICK);
         // the leader's guide: a click on a key types it; a click anywhere else drops the keys
         if let Some(guide) = self.which_key(now).filter(|_| kind == MouseKind::Press) {
             match target {
@@ -761,6 +772,24 @@ impl Session {
             }
             return;
         }
+
+        // a click on a line of the Git panel: that pane takes focus and the line under the
+        // mouse is selected; a double click opens it, as <Enter> does. The wheel and a drag are
+        // left to the panel below.
+        if kind == MouseKind::Press
+            && let MouseTarget::GitRow { pane, line } = target
+        {
+            self.dispatcher.cancel();
+            if let Some(panel) = &mut self.git_panel {
+                panel.click(pane, line);
+            }
+            if is_double_click {
+                self.git_action(GitAction::Open);
+            }
+            // a double click ends the run, so a third press starts over
+            self.last_press = (!is_double_click).then_some((now, target));
+            return;
+        }
         if let Some(view) = &mut self.merge_view {
             match kind {
                 MouseKind::ScrollUp => view.scroll_by(-SCROLL_LINES),
@@ -789,10 +818,6 @@ impl Session {
             }
             return;
         }
-        let is_double_click = kind == MouseKind::Press
-            && self
-                .last_press
-                .is_some_and(|(at, last)| last == target && now - at < DOUBLE_CLICK);
         match (kind, target) {
             (MouseKind::Press, MouseTarget::Text(window, pos)) => {
                 self.dispatcher.cancel();
@@ -2001,22 +2026,20 @@ impl Session {
 
     /// `<CR>` on a branch in the Git panel: its actions in the Git Branches popup.
     fn open_branch_actions(&mut self) {
-        let (Some(root), Some(panel)) = (self.git_root(), &self.git_panel) else {
-            return;
-        };
-        let Some(row) = panel.branches.selected_row().and_then(|selected| {
-            panel
-                .branches
-                .rows()
-                .iter()
-                .position(|&row| row == selected)
-        }) else {
+        let (Some(root), Some(row)) = (
+            self.git_root(),
+            self.git_panel
+                .as_ref()
+                .and_then(|panel| panel.branches.selected_row()),
+        ) else {
             return;
         };
         match branch_popup(root) {
             Ok(mut popup) => {
-                popup.select(row);
-                let request = popup.open();
+                // the panel's list may be filtered: find the same line by what it is
+                popup.opened_over_a_list();
+                let is_there = popup.select_row(row);
+                let request = is_there.then(|| popup.open()).flatten();
                 self.open_popup(Popup::Branches(popup));
                 if let Some(request) = request {
                     self.run_branch_request(request);
@@ -3259,6 +3282,155 @@ mod tests {
             (38, 18),
             "a drag that did not start on a divider moves nothing"
         );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn one_esc_from_typing_a_new_name_is_back_at_the_panel() {
+        fn type_keys(session: &mut Session, notation: &str) {
+            for key in keys(notation) {
+                session.handle_key(key);
+            }
+        }
+        let dir = crate::testing::git_repository("panel-new-names", &[("a.txt", "1\n")]);
+        let editor = Editor::for_test(Buffer::default());
+        let mut session = Session::new(editor)
+            .with_project(ProjectTree::open(&dir).unwrap())
+            .with_git();
+        session.wait_for_background();
+        type_keys(&mut session, " gg<Tab><Tab>");
+        // New Branch…, New Tag… and Add Remote… are the fifth, sixth and seventh line
+        for down in ["jjjj", "jjjjj", "jjjjjj"] {
+            type_keys(&mut session, &format!("gg{down}<CR>na<Esc>"));
+            assert!(session.popup().is_none(), "{down}: one <Esc> is enough");
+            assert!(
+                session.git_panel().is_some(),
+                "{down}: the panel stays open"
+            );
+            assert_eq!(session.focus(), Focus::Git, "{down}");
+        }
+        assert_eq!(
+            crate::git::branch::branches(&dir).unwrap().len(),
+            1,
+            "nothing was created"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn one_esc_from_a_refs_actions_view_is_back_at_the_panel() {
+        fn type_keys(session: &mut Session, notation: &str) {
+            for key in keys(notation) {
+                session.handle_key(key);
+            }
+        }
+        let dir = crate::testing::git_repository("panel-one-esc", &[("a.txt", "1\n")]);
+        let editor = Editor::for_test(Buffer::default());
+        let mut session = Session::new(editor)
+            .with_project(ProjectTree::open(&dir).unwrap())
+            .with_git();
+        session.wait_for_background();
+        // the Branches pane, narrowed to the branch, then <Enter> on it
+        type_keys(&mut session, " gg<Tab><Tab>/main<CR><CR>");
+        let Some(Popup::Branches(popup)) = session.popup() else {
+            panic!("the branch's actions opened");
+        };
+        assert!(matches!(
+            popup.stage(),
+            crate::branches::Stage::Commands { .. }
+        ));
+        type_keys(&mut session, "<Esc>");
+        assert!(session.popup().is_none(), "one <Esc> is enough");
+        assert!(session.git_panel().is_some(), "the panel stays open");
+        assert_eq!(session.focus(), Focus::Git);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn clicking_a_panel_commit_selects_it_and_a_double_click_shows_its_files() {
+        use MouseKind::*;
+        let dir = crate::testing::git_repository("panel-click-log", &[("a.txt", "1\n")]);
+        std::fs::write(dir.join("a.txt"), "2\n").unwrap();
+        crate::testing::commit_all(&dir, "later");
+        let editor = Editor::for_test(Buffer::default());
+        let mut session = Session::new(editor)
+            .with_project(ProjectTree::open(&dir).unwrap())
+            .with_git();
+        session.wait_for_background();
+        for key in keys(" gg") {
+            session.handle_key(key);
+        }
+        let commit = |line| MouseTarget::GitRow {
+            pane: Pane::Log,
+            line,
+        };
+        let start = Instant::now();
+        session.handle_mouse(Press, commit(1), start, 10);
+        let panel = session.git_panel().unwrap();
+        assert_eq!(
+            (panel.selected(), panel.pane),
+            (1, Pane::Log),
+            "under the mouse"
+        );
+        // a second press in the same place: the double click opens it, as <Enter> does
+        session.handle_mouse(Press, commit(1), start + Duration::from_millis(50), 10);
+        assert_eq!(session.git_panel().unwrap().pane, Pane::Files);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn clicking_a_panel_ref_selects_it_and_a_double_click_shows_its_actions() {
+        use MouseKind::*;
+        let dir = crate::testing::git_repository("panel-click-ref", &[("a.txt", "1\n")]);
+        let editor = Editor::for_test(Buffer::default());
+        let mut session = Session::new(editor)
+            .with_project(ProjectTree::open(&dir).unwrap())
+            .with_git();
+        session.wait_for_background();
+        for key in keys(" gg<Tab><Tab>") {
+            session.handle_key(key);
+        }
+        // the first branch line: after the seven operations and the Local group title
+        let branch = MouseTarget::GitRow {
+            pane: Pane::Branches,
+            line: 8,
+        };
+        let start = Instant::now();
+        session.handle_mouse(Press, branch, start, 10);
+        let panel = session.git_panel().unwrap();
+        assert_eq!(panel.branches.selected_row(), Some(Row::Branch(0)));
+        session.handle_mouse(Press, branch, start + Duration::from_millis(50), 10);
+        let Some(Popup::Branches(popup)) = session.popup() else {
+            panic!("the double click opened its actions");
+        };
+        assert!(matches!(
+            popup.stage(),
+            crate::branches::Stage::Commands { .. }
+        ));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn enter_on_a_filtered_ref_opens_that_ref_and_not_the_line_it_fell_on() {
+        let dir = crate::testing::git_repository("refs-filter-enter", &[("a.txt", "1\n")]);
+        crate::git::tag::create(&dir, "v1", "HEAD").unwrap();
+        let editor = Editor::for_test(Buffer::default());
+        let mut session = Session::new(editor)
+            .with_project(ProjectTree::open(&dir).unwrap())
+            .with_git();
+        session.wait_for_background();
+        // filter to the tag (its first line, where "Update Project" was) and open it
+        for key in keys(" gg<Tab><Tab>/v1<CR><CR>") {
+            session.handle_key(key);
+        }
+        let Some(Popup::Branches(popup)) = session.popup() else {
+            panic!("the tag's actions opened");
+        };
+        let crate::branches::Stage::Commands { target, .. } = popup.stage() else {
+            panic!("one <Enter> reached the actions");
+        };
+        let labels = popup.command_labels(*target);
+        assert!(labels.iter().any(|l| l == "Delete the tag"), "{labels:?}");
         std::fs::remove_dir_all(dir).unwrap();
     }
 

@@ -12,8 +12,36 @@ pub struct Branch {
     pub name: String,
     pub is_remote: bool,
     pub is_current: bool,
-    /// The remote branch a local one follows, with how far apart they are: `origin/main ↑1`.
+    /// The remote branch a local one follows; empty when it follows none.
     pub upstream: String,
+    /// Commits to send to it, and to take from it.
+    pub ahead: usize,
+    pub behind: usize,
+}
+
+impl Branch {
+    /// ` ↑1 ↓2`: what pushing and pulling would do; empty when in step or following nothing.
+    pub fn counts(&self) -> String {
+        if self.upstream.is_empty() {
+            return String::new();
+        }
+        let mut counts = String::new();
+        if self.ahead > 0 {
+            counts.push_str(&format!(" ↑{}", self.ahead));
+        }
+        if self.behind > 0 {
+            counts.push_str(&format!(" ↓{}", self.behind));
+        }
+        counts
+    }
+
+    /// `origin/main ↑1 ↓2`: what it follows and how far apart they are.
+    pub fn upstream_label(&self) -> String {
+        if self.upstream.is_empty() {
+            return String::new();
+        }
+        format!("{}{}", self.upstream, self.counts())
+    }
 }
 
 /// Why a branch operation didn't happen.
@@ -85,7 +113,9 @@ pub fn branches(root: &Path) -> Result<Vec<Branch>, BranchError> {
                 name: name.to_string(),
                 is_remote: reference.starts_with("refs/remotes/"),
                 is_current: head == "*",
-                upstream: upstream_label(upstream, track),
+                upstream: upstream.to_string(),
+                ahead: tracked(track, "ahead"),
+                behind: tracked(track, "behind"),
             })
         })
         .collect();
@@ -190,20 +220,13 @@ fn valid_name(root: &Path, name: &str) -> Done {
         .map_err(|_| BranchError::Failed(format!("'{name}' is not a valid branch name")))
 }
 
-/// `origin/main ↑1 ↓2` from git's `ahead 1, behind 2`.
-fn upstream_label(upstream: &str, track: &str) -> String {
-    if upstream.is_empty() {
-        return String::new();
-    }
-    let counts: String = track
+/// How many commits `track` (`ahead 1, behind 2`) says are ahead of, or behind, `which`.
+fn tracked(track: &str, which: &str) -> usize {
+    track
         .split(", ")
-        .filter_map(|part| match part.split_once(' ') {
-            Some(("ahead", count)) => Some(format!(" ↑{count}")),
-            Some(("behind", count)) => Some(format!(" ↓{count}")),
-            _ => None,
-        })
-        .collect();
-    format!("{upstream}{counts}")
+        .find_map(|part| part.strip_prefix(&format!("{which} ")))
+        .and_then(|count| count.parse().ok())
+        .unwrap_or(0)
 }
 
 fn first_line(message: &str) -> String {
@@ -349,10 +372,19 @@ mod tests {
 
     #[test]
     fn upstreams_show_how_far_apart_they_are() {
-        assert_eq!(upstream_label("", ""), "");
-        assert_eq!(upstream_label("origin/main", ""), "origin/main");
+        let following = |upstream: &str, track: &str| Branch {
+            name: "main".into(),
+            is_remote: false,
+            is_current: true,
+            upstream: upstream.into(),
+            ahead: tracked(track, "ahead"),
+            behind: tracked(track, "behind"),
+        };
+        assert_eq!(following("", "").upstream_label(), "", "follows nothing");
+        assert_eq!(following("origin/main", "").counts(), "", "in step");
+        assert_eq!(following("origin/main", "behind 4").counts(), " ↓4");
         assert_eq!(
-            upstream_label("origin/main", "ahead 1, behind 2"),
+            following("origin/main", "ahead 1, behind 2").upstream_label(),
             "origin/main ↑1 ↓2"
         );
         let remote = Branch {
@@ -360,6 +392,8 @@ mod tests {
             is_remote: true,
             is_current: false,
             upstream: String::new(),
+            ahead: 0,
+            behind: 0,
         };
         assert_eq!(local_name(&remote), "feature/x");
     }

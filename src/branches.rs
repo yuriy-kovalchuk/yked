@@ -169,6 +169,8 @@ pub struct Branches {
     /// Index into the pickable rows of the list.
     selected: usize,
     stage: Stage,
+    /// Whether a list of the same refs is on screen behind this popup.
+    over_a_list: bool,
 }
 
 /// How many lines one group shows at most, so a repository with thousands of branches or tags
@@ -184,6 +186,7 @@ impl Branches {
             query: String::new(),
             selected: 0,
             stage: Stage::List,
+            over_a_list: false,
         }
     }
 
@@ -221,6 +224,25 @@ impl Branches {
             Target::Branch(index) => &self.branches[index].name,
             Target::Tag(index) => &self.tags[index].name,
             Target::Remote(index) => &self.remotes[index].name,
+        }
+    }
+
+    /// A grey line under a branch, tag or remote's actions: what a branch follows and how far
+    /// apart they are, the commit a tag marks, a remote's address. Empty for nothing to say.
+    pub fn detail(&self, target: Target) -> String {
+        match target {
+            Target::Tag(index) => format!("marks {}", self.tag(index).commit),
+            Target::Remote(index) => self.remote(index).url.clone(),
+            Target::Branch(index) => {
+                let branch = self.branch(index);
+                if branch.is_remote {
+                    return String::new();
+                }
+                if branch.upstream.is_empty() {
+                    return "follows no remote branch".to_string();
+                }
+                format!("follows {}", branch.upstream_label())
+            }
         }
     }
 
@@ -410,6 +432,18 @@ impl Branches {
         }
     }
 
+    /// Moves the selection to `row`, found by what it is and not by its place in a list: the
+    /// Git panel's Branches pane can be filtered, so its row numbers mean nothing here.
+    pub fn select_row(&mut self, row: Row) -> bool {
+        match self.rows().iter().position(|candidate| *candidate == row) {
+            Some(at) => {
+                self.select(at);
+                self.selected_row() == Some(row)
+            }
+            None => false,
+        }
+    }
+
     /// Enter: one step further; the request when there is one to carry out.
     pub fn open(&mut self) -> Option<Request> {
         match std::mem::replace(&mut self.stage, Stage::List) {
@@ -496,9 +530,25 @@ impl Branches {
         }
     }
 
-    /// Esc: back to the list; true when already there, so the popup closes.
+    /// The Git panel's Branches pane is this popup's list, still on screen behind it.
+    pub fn opened_over_a_list(&mut self) {
+        self.over_a_list = true;
+    }
+
+    /// Whether this popup opened over such a list.
+    pub fn is_over_a_list(&self) -> bool {
+        self.over_a_list
+    }
+
+    /// `<Esc>`: one step back, and `true` when the popup should close. A branch, tag or remote's
+    /// actions and a name being typed close at once over a list: that list is the Git panel
+    /// behind the popup.
     pub fn back(&mut self) -> bool {
-        let is_list = self.stage == Stage::List;
+        let is_list = match self.stage {
+            Stage::List => true,
+            Stage::Commands { .. } | Stage::Name { .. } => self.over_a_list,
+            Stage::Confirm { .. } => false,
+        };
         self.stage = Stage::List;
         is_list
     }
@@ -640,6 +690,8 @@ mod tests {
             is_remote,
             is_current,
             upstream: String::new(),
+            ahead: 0,
+            behind: 0,
         }
     }
 
@@ -673,6 +725,41 @@ mod tests {
     fn goto(popup: &mut Branches, row: &Row) {
         let at = popup.rows().iter().position(|r| r == row).unwrap();
         popup.select(at);
+    }
+
+    #[test]
+    fn one_esc_closes_the_actions_when_its_list_is_already_behind_the_popup() {
+        let mut popup = example();
+        goto(&mut popup, &Row::Branch(0));
+        popup.open();
+        assert!(matches!(popup.stage(), Stage::Commands { .. }));
+        // the Git Branches popup opened on its own: <Esc> goes back to its own list
+        assert!(!popup.back(), "<Esc> keeps the popup");
+        assert!(matches!(popup.stage(), Stage::List));
+
+        // the Git panel's Branches pane is the list, on screen behind the popup
+        let mut popup = example();
+        popup.opened_over_a_list();
+        goto(&mut popup, &Row::Tag(0));
+        popup.open();
+        assert!(matches!(popup.stage(), Stage::Commands { .. }));
+        assert!(popup.back(), "one <Esc> closes the popup");
+
+        // typing a name: the same over a list, and a step back in the popup on its own
+        let mut popup = example();
+        popup.opened_over_a_list();
+        goto(&mut popup, &Row::NewBranch);
+        popup.open();
+        assert!(matches!(popup.stage(), Stage::Name { .. }));
+        assert!(
+            popup.back(),
+            "<Esc> closes it: the list is the panel behind"
+        );
+        let mut popup = example();
+        goto(&mut popup, &Row::NewTag);
+        popup.open();
+        assert!(matches!(popup.stage(), Stage::Name { .. }));
+        assert!(!popup.back(), "<Esc> keeps the popup and its list");
     }
 
     #[test]

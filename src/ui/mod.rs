@@ -107,8 +107,8 @@ pub struct ScreenLayout {
     commit_diff: Option<(Rect, usize)>,
     /// The leader's guide's rows, one per key, while it shows.
     which_key: Option<Rect>,
-    /// The Git panel's two divider columns, which a drag moves, while nothing covers it.
-    git_dividers: Option<[Rect; 2]>,
+    /// Where the Git panel drew its dividers and rows, while nothing covers it.
+    git: Option<git::Drawn>,
 }
 
 /// Where one window's parts were drawn.
@@ -131,19 +131,27 @@ impl ScreenLayout {
         if let Some(rows) = self.which_key.filter(|rows| rows.contains(point)) {
             return MouseTarget::WhichKey(usize::from(y - rows.y));
         }
-        if let Some([left, right]) = self.git_dividers {
-            // the panel counts as its rows, so the dividers are asked about first
-            if left.contains(point) {
+        if let Some(drawn) = &self.git {
+            // the panel counts as its rows, so its own parts are asked about first
+            if drawn.dividers[0].contains(point) {
                 return MouseTarget::GitEdge {
                     divider: Divider::Left,
                     at: x,
                 };
             }
-            if right.contains(point) {
+            if drawn.dividers[1].contains(point) {
                 return MouseTarget::GitEdge {
                     divider: Divider::Right,
                     at: x,
                 };
+            }
+            for rows in &drawn.rows {
+                if rows.area.contains(point) {
+                    return MouseTarget::GitRow {
+                        pane: rows.pane,
+                        line: rows.first + usize::from(y - rows.area.y),
+                    };
+                }
             }
         }
         // the popup covers everything else while it is open
@@ -444,7 +452,7 @@ pub fn render(frame: &mut Frame, screen: &Screen) -> ScreenLayout {
         layout.which_key = Some(which_key::render(frame, guide, main_area));
     }
     if let Some(panel) = git_panel {
-        layout.git_dividers = Some(git::render(frame, panel, frame.area()));
+        layout.git = Some(git::render(frame, panel, frame.area()));
         layout.popup_rows = Some((frame.area(), 0));
     }
     if let Some(view) = commit {
@@ -475,9 +483,9 @@ pub fn render(frame: &mut Frame, screen: &Screen) -> ScreenLayout {
         merge::render(frame, view, frame.area());
         layout.popup_rows = Some((frame.area(), 0));
     }
-    // what covers the panel takes the mouse: its dividers are no longer reachable
+    // what covers the panel takes the mouse: its parts are no longer reachable
     if commit.is_some() || diff.is_some() || popup.is_some() || merge.is_some() {
-        layout.git_dividers = None;
+        layout.git = None;
     }
     layout
 }
@@ -1055,7 +1063,7 @@ mod tests {
     }
 
     #[test]
-    fn a_press_on_a_git_panel_divider_grabs_it() {
+    fn a_press_on_a_git_panel_divider_or_row_is_understood() {
         let dir = crate::testing::git_repository("panel-mouse", &[("a.txt", "1\n")]);
         let panel = crate::git_panel::GitPanel::open(&dir, None).unwrap();
         let editor = editor_after(Buffer::from_text("a"), "");
@@ -1087,9 +1095,25 @@ mod tests {
             }
         );
         assert_eq!(
-            on(30, 5),
-            MouseTarget::PopupRow(5),
-            "next to it is the pane itself"
+            on(10, 5),
+            MouseTarget::GitRow {
+                pane: crate::git_panel::Pane::Branches,
+                line: 3,
+            },
+            "a row of the Branches pane"
+        );
+        assert_eq!(
+            on(60, 6),
+            MouseTarget::GitRow {
+                pane: crate::git_panel::Pane::Log,
+                line: 4,
+            },
+            "a row of the Log"
+        );
+        assert_eq!(
+            on(10, 1),
+            MouseTarget::PopupRow(1),
+            "a pane's title row is not one of its list"
         );
         std::fs::remove_dir_all(dir).unwrap();
     }

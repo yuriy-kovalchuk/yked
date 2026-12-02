@@ -857,6 +857,10 @@ pub const SECTIONS: &[Section] = &[
                 &["click a link"],
                 "on a Markdown preview: follow it; on an annotation: its commit in the Git panel",
             ),
+            entry(
+                &["click a Git panel row"],
+                "selects that line; a double click opens it, as <Enter> does",
+            ),
             entry(&["drag"], "select text in the editor (VISUAL mode)"),
             entry(
                 &["drag the │"],

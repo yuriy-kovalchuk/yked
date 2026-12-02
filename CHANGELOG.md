@@ -58,11 +58,22 @@ refuses a tag with no section or an empty one rather than publishing notes nobod
   the lists being read again); `/` in the Log or Files pane still filters the Log. A group longer
   than 40 lines is cut short with "… N more — type", so a repository with thousands of refs stays
   readable and typing narrows it.
+- **The Git panel answers the mouse**: a click on a line of the Branches, Log or Files pane moves
+  that pane's selection to it, and a double click opens it as `<Enter>` does; the wheel and
+  dragging the `│` keep working.
+- **Ahead and behind without the remote's name**: the Branches pane marks a branch `main ↑1 ↓2`
+  instead of `main origin/main ↑1 ↓2`, which was cut off. What it follows is in the branch's
+  actions, on a line of its own above them (`follows origin/main ↑1 ↓2`, `follows no remote
+  branch`; a tag says `marks 1a2b3c4`, a remote its address).
 
 ### Changed
 
 - **Commits run in the background**: a slow pre-commit hook no longer freezes the screen; the
   status line shows the commit running, and a refused commit keeps the dialog open.
+- **One `<Esc>` is enough to leave a branch, tag or remote's actions**, or the New Branch…,
+  New Tag… and Add Remote… name prompt, opened from the Git panel: the list they came from is on
+  screen behind the popup, so `<Esc>` closes it and lands back on the Log. The Branches popup
+  opened on its own (`<Space>gb`) still goes back to its own list.
 
 ### Security
 
@@ -77,6 +88,9 @@ refuses a tag with no section or an empty one rather than publishing notes nobod
 
 ### Fixed
 
+- `<Enter>` on a branch, tag or remote found by filtering the Git panel's Branches pane opened the
+  actions of whatever sat on that line number of the full list, and could run a Push or an Update
+  Project instead.
 - Rolling back one file no longer saves every other unsaved file.
 - The Git Log filter's cursor lines up after a branch name with wide characters.
 - A table column squeezed narrow keeps room for a wide character.

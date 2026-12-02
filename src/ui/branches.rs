@@ -51,7 +51,7 @@ pub fn render(frame: &mut Frame, branches: &Branches, screen: Rect) -> (Rect, us
     let (lines, selected) = match branches.stage() {
         Stage::List => {
             input(frame, header, &format!(" {SEARCH_ICON} "), branches.query());
-            list(branches, width)
+            list(branches, width, true)
         }
         Stage::Commands { target, selected } => {
             let title = Line::from(vec![
@@ -59,15 +59,26 @@ pub fn render(frame: &mut Frame, branches: &Branches, screen: Rect) -> (Rect, us
                     format!(" {} {}", icon_of(*target), branches.name(*target)),
                     TITLE_STYLE,
                 ),
-                Span::styled("   Enter: do it   Esc: back", HINT_STYLE),
+                Span::styled(
+                    format!("   Enter: do it   Esc: {}", back_word(branches)),
+                    HINT_STYLE,
+                ),
             ]);
             frame.render_widget(Paragraph::new(title), header);
-            let lines = branches
-                .command_labels(*target)
-                .into_iter()
-                .map(|label| padded(Line::raw(format!("   {label}")), width))
-                .collect();
-            (lines, Some(*selected))
+            // what the list does not have room for: the remote it follows, the commit it marks
+            let detail = branches.detail(*target);
+            let mut lines: Vec<Line> = Vec::new();
+            if !detail.is_empty() {
+                lines.push(Line::styled(format!("   {detail}"), HINT_STYLE));
+            }
+            lines.extend(
+                branches
+                    .command_labels(*target)
+                    .into_iter()
+                    .map(|label| padded(Line::raw(format!("   {label}")), width)),
+            );
+            let first_command = usize::from(!detail.is_empty());
+            (lines, Some(*selected + first_command))
         }
         Stage::Name { naming, text } => {
             let (prompt, verb) = match naming {
@@ -86,7 +97,10 @@ pub fn render(frame: &mut Frame, branches: &Branches, screen: Rect) -> (Rect, us
                 Naming::SetUrl { name } => (format!(" New address of '{name}': "), "change"),
             };
             input(frame, header, &prompt, text);
-            let hint = Line::styled(format!("   Enter: {verb}   Esc: back"), HINT_STYLE);
+            let hint = Line::styled(
+                format!("   Enter: {verb}   Esc: {}", back_word(branches)),
+                HINT_STYLE,
+            );
             (vec![hint], None)
         }
         Stage::Confirm { question, .. } => {
@@ -117,8 +131,22 @@ pub fn render(frame: &mut Frame, branches: &Branches, screen: Rect) -> (Rect, us
     (rows, top)
 }
 
-/// The list's lines, and which one is selected.
-pub(super) fn list(branches: &Branches, width: usize) -> (Vec<Line<'static>>, Option<usize>) {
+/// The word for `<Esc>`: the popup closes when its list is on screen behind it already.
+fn back_word(branches: &Branches) -> &'static str {
+    if branches.is_over_a_list() {
+        "close"
+    } else {
+        "back"
+    }
+}
+
+/// The list's lines, and which one is selected. `name_the_upstream` writes out the remote a
+/// branch follows; a narrow pane shows only the ↑ ↓ counts.
+pub(super) fn list(
+    branches: &Branches,
+    width: usize,
+    name_the_upstream: bool,
+) -> (Vec<Line<'static>>, Option<usize>) {
     let selected_row = branches.selected_row();
     let rows = branches.rows();
     let selected = rows.iter().position(|row| Some(*row) == selected_row);
@@ -154,7 +182,12 @@ pub(super) fn list(branches: &Branches, width: usize) -> (Vec<Line<'static>>, Op
                     (" ", Style::new())
                 };
                 let name = format!("   {mark} {BRANCH_ICON} {}", branch.name);
-                right(vec![Span::styled(name, style)], &branch.upstream, width)
+                let note = if name_the_upstream {
+                    branch.upstream_label()
+                } else {
+                    branch.counts()
+                };
+                right(vec![Span::styled(name, style)], &note, width)
             }
             Row::Tag(index) => {
                 let tag = branches.tag(index);
@@ -228,6 +261,9 @@ fn popup_area(screen: Rect) -> Rect {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+
     use crate::git::branch::Branch;
     use crate::git::remotes::Remote;
     use crate::git::tag::Tag;
@@ -239,6 +275,8 @@ mod tests {
                 is_remote: false,
                 is_current: true,
                 upstream: "origin/main".into(),
+                ahead: 1,
+                behind: 2,
             }],
             vec![Tag {
                 name: "v1.0".into(),
@@ -259,16 +297,88 @@ mod tests {
                 is_remote: false,
                 is_current: false,
                 upstream: String::new(),
+                ahead: 0,
+                behind: 0,
             })
             .collect();
         let popup = Branches::new(many, Vec::new(), Vec::new());
-        let (lines, _) = list(&popup, 30);
+        let (lines, _) = list(&popup, 30, true);
         assert!(format!("{lines:?}").contains("5 more"), "{lines:?}");
     }
 
     #[test]
+    fn a_branchs_actions_tell_which_remote_branch_it_follows() {
+        let mut popup = one_of_each();
+        popup.opened_over_a_list();
+        popup.select_row(Row::Branch(0));
+        popup.open();
+        let mut terminal = Terminal::new(TestBackend::new(64, 14)).unwrap();
+        terminal
+            .draw(|frame| {
+                render(frame, &popup, frame.area());
+            })
+            .unwrap();
+        let screen = terminal.backend().buffer();
+        let rows: Vec<String> = (0..14)
+            .map(|y| (0..64).map(|x| screen[(x, y)].symbol()).collect())
+            .collect();
+        assert!(
+            rows.concat().contains("follows origin/main ↑1 ↓2"),
+            "{rows:?}"
+        );
+    }
+
+    #[test]
+    fn the_hint_says_esc_closes_when_the_list_is_behind_the_popup() {
+        let mut popup = one_of_each();
+        popup.opened_over_a_list();
+        popup.select_row(Row::NewBranch);
+        popup.open();
+        let mut terminal = Terminal::new(TestBackend::new(64, 14)).unwrap();
+        terminal
+            .draw(|frame| {
+                render(frame, &popup, frame.area());
+            })
+            .unwrap();
+        let screen = terminal.backend().buffer();
+        let rows: Vec<String> = (0..14)
+            .map(|y| (0..64).map(|x| screen[(x, y)].symbol()).collect())
+            .collect();
+        assert!(rows.concat().contains("Esc: close"), "{rows:?}");
+    }
+
+    #[test]
+    fn the_narrow_list_keeps_only_the_counts_of_what_it_follows() {
+        let as_text = |lines: Vec<Line<'static>>| -> Vec<String> {
+            lines
+                .iter()
+                .map(|line| {
+                    line.spans
+                        .iter()
+                        .map(|span| span.content.as_ref())
+                        .collect()
+                })
+                .collect()
+        };
+        let wide = as_text(list(&one_of_each(), 40, true).0);
+        let row = wide
+            .iter()
+            .find(|line| line.contains("main"))
+            .expect("the branch row");
+        assert!(row.contains("origin/main ↑1 ↓2"), "{row}");
+
+        let narrow = as_text(list(&one_of_each(), 28, false).0);
+        let row = narrow
+            .iter()
+            .find(|line| line.contains("main"))
+            .expect("the branch row");
+        assert!(row.contains("↑1 ↓2"), "{row}");
+        assert!(!row.contains("origin/"), "the name is too long here: {row}");
+    }
+
+    #[test]
     fn the_list_groups_its_rows_and_notes_their_commit_and_address() {
-        let (lines, selected) = list(&one_of_each(), 40);
+        let (lines, selected) = list(&one_of_each(), 40, true);
         let text: Vec<String> = lines
             .iter()
             .map(|line| {

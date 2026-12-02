@@ -13,6 +13,8 @@ use super::{git, run};
 pub enum Operation {
     Update,
     Push,
+    /// Send the branch over what is on the remote: their new commits there go.
+    ForcePush,
     /// Every tag, which Push deliberately does not send.
     PushTags,
     Fetch,
@@ -23,6 +25,7 @@ impl Operation {
         match self {
             Operation::Update => "Update Project",
             Operation::Push => "Push",
+            Operation::ForcePush => "Force Push",
             Operation::PushTags => "Push Tags",
             Operation::Fetch => "Fetch",
         }
@@ -57,7 +60,8 @@ impl Task {
         let root = root.to_path_buf();
         Self::spawn(operation.label(), move |sender| match operation {
             Operation::Update => update(&root, sender),
-            Operation::Push => push(&root, sender),
+            Operation::Push => push(&root, sender, false),
+            Operation::ForcePush => push(&root, sender, true),
             Operation::PushTags => push_tags(&root, sender),
             Operation::Fetch => fetch(&root, sender),
         })
@@ -117,7 +121,7 @@ fn update(root: &Path, progress: &Sender<Event>) -> Outcome {
     if let Err(error) = streaming(root, &["fetch", "--progress"], progress) {
         return Outcome::Failed(format!("Update Project: {}", explain(&error)));
     }
-    let before = head(root);
+    let before = super::head(root).unwrap_or_default();
     let has_local_changes = run(root, &["status", "--porcelain", "--untracked-files=no"])
         .is_ok_and(|changes| !changes.is_empty());
     if has_local_changes {
@@ -157,10 +161,11 @@ fn update(root: &Path, progress: &Sender<Event>) -> Outcome {
 }
 
 /// Push: the current branch to its upstream; a branch with none goes to `origin` (or the only
-/// remote) and follows it from then on.
-fn push(root: &Path, progress: &Sender<Event>) -> Outcome {
+/// remote) and follows it from then on. `force` overwrites what is on the remote, but only if we
+/// have seen it (`--force-with-lease`): a remote nobody fetched is not thrown away.
+fn push(root: &Path, progress: &Sender<Event>, force: bool) -> Outcome {
     let branch = current_branch(root);
-    let (args, target): (Vec<String>, String) = match upstream(root) {
+    let (mut args, target): (Vec<String>, String) = match upstream(root) {
         Some(upstream) => (vec!["push".into(), "--progress".into()], upstream),
         None => {
             let Some(remote) = super::remotes::default_remote(root) else {
@@ -171,16 +176,20 @@ fn push(root: &Path, progress: &Sender<Event>) -> Outcome {
             (args.to_vec(), target)
         }
     };
+    if force {
+        args.insert(1, "--force-with-lease".to_string());
+    }
+    let what = if force { "Force Push" } else { "Push" };
     let is_new = !target_exists(root, &target);
     let count = commits_between(root, &target, "HEAD");
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     match streaming(root, &args, progress) {
         Err(error) if is_rejected(&error) => Outcome::Failed(format!(
-            "Push rejected: {target} has commits you don't have; Update Project first"
+            "{what} rejected: {target} has commits you don't have; Update Project first"
         )),
-        Err(error) => Outcome::Failed(format!("Push: {}", explain(&error))),
+        Err(error) => Outcome::Failed(format!("{what}: {}", explain(&error))),
         Ok(_) if is_new => Outcome::Done(format!("Pushed '{branch}' to {target}")),
-        Ok(_) if count == 0 => Outcome::Done("Push: everything is up to date".to_string()),
+        Ok(_) if count == 0 => Outcome::Done(format!("{what}: everything is up to date")),
         Ok(_) => Outcome::Done(format!("Pushed {count} {} to {target}", commits(count))),
     }
 }
@@ -401,11 +410,6 @@ fn is_rebase(root: &Path) -> bool {
         .is_ok_and(|value| String::from_utf8_lossy(&value).trim() == "true")
 }
 
-fn head(root: &Path) -> String {
-    let output = run(root, &["rev-parse", "HEAD"]).unwrap_or_default();
-    String::from_utf8_lossy(&output).trim().to_string()
-}
-
 fn target_exists(root: &Path, target: &str) -> bool {
     run(root, &["rev-parse", "--verify", "-q", target]).is_ok()
 }
@@ -592,6 +596,40 @@ mod tests {
             panic!("rejected");
         };
         assert!(reason.starts_with("Push rejected"), "{reason}");
+        clean_up(&mine);
+    }
+
+    #[test]
+    fn a_force_push_overwrites_the_remote_once_its_new_commits_are_seen() {
+        let (mine, theirs) = with_remote("force-push");
+        let bare = mine.with_extension("remote.git");
+        std::fs::write(theirs.join("b.txt"), "b\n").unwrap();
+        git_in(&theirs, &["add", "b.txt"]);
+        git_in(&theirs, &["commit", "-qm", "theirs"]);
+        git_in(&theirs, &["push", "-q"]);
+        std::fs::write(mine.join("a.txt"), "mine\n2\n3\n").unwrap();
+        git_in(&mine, &["commit", "-qam", "mine"]);
+
+        let Outcome::Failed(reason) = task(&mine, Operation::Push) else {
+            panic!("a plain push is refused");
+        };
+        assert!(reason.starts_with("Push rejected"), "{reason}");
+
+        // without having looked at the remote, git's lease protects their work
+        let Outcome::Failed(reason) = task(&mine, Operation::ForcePush) else {
+            panic!("a remote nobody fetched is not overwritten");
+        };
+        assert!(reason.starts_with("Force Push rejected"), "{reason}");
+
+        // having seen it, forcing sends ours and their commit goes
+        git_in(&mine, &["fetch", "-q"]);
+        assert_eq!(
+            task(&mine, Operation::ForcePush),
+            Outcome::Done("Pushed 1 commit to origin/main".into())
+        );
+        let subjects = git_in(&bare, &["log", "--format=%s"]);
+        assert!(subjects.contains("mine"), "{subjects}");
+        assert!(!subjects.contains("theirs"), "{subjects}");
         clean_up(&mine);
     }
 

@@ -453,7 +453,7 @@ pub const SECTIONS: &[Section] = &[
             "Everything git in one place: Branches on the left,",
             "the Log of every branch with its graph in the middle (read 10,000 commits at a time,",
             "more as you scroll), the selected commit's files and message on the right.",
-            "The Commit dialog, branch actions and diffs open over it;",
+            "The Commit dialog, branch and commit actions and diffs open over it;",
             "closing them comes back here. It follows commits, checkouts and fetches as they happen.",
         ],
         entries: &[
@@ -467,7 +467,7 @@ pub const SECTIONS: &[Section] = &[
             ),
             entry(
                 &["<CR>"],
-                "a branch, tag or remote's actions; a commit's files; a file's diff in that commit",
+                "a branch, tag or remote's actions; a commit's actions; a file's diff in that commit",
             ),
             entry(
                 &["/"],
@@ -482,6 +482,10 @@ pub const SECTIONS: &[Section] = &[
                 "on a commit: give it a tag (type its name, Enter marks it)",
             ),
             entry(&["u", "p", "f"], "Update Project, Push, Fetch"),
+            entry(
+                &["P"],
+                "Force Push: your branch over what is on the remote (asked about first)",
+            ),
             entry(&["c"], "the Commit dialog"),
             entry(&["q", "<Esc>"], "close the Git panel"),
         ],
@@ -859,7 +863,7 @@ pub const SECTIONS: &[Section] = &[
             ),
             entry(
                 &["click a Git panel row"],
-                "selects that line; a double click opens it, as <Enter> does",
+                "selects that line; a Log line asks what to do with its commit, elsewhere a double click opens it",
             ),
             entry(&["drag"], "select text in the editor (VISUAL mode)"),
             entry(

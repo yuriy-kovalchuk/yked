@@ -93,6 +93,8 @@ pub enum GitAction {
     FilterBranch,
     /// `t` on a commit: give it a tag; its name is typed in the Branches popup.
     TagCommit,
+    /// `P`: send the branch over what is on the remote, after asking.
+    ForcePush,
     /// `<CR>` / `<Esc>` while filtering: keep the filter, or clear it.
     StopFilter { is_kept: bool },
     /// `<BS>` while filtering.

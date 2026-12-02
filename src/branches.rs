@@ -65,6 +65,14 @@ pub enum Request {
         name: String,
         url: String,
     },
+    /// Take the last commit off the branch, keeping its changes as uncommitted ones.
+    UndoCommit {
+        hash: String,
+    },
+    /// A new commit doing the opposite of this one.
+    RevertCommit {
+        hash: String,
+    },
     FetchRemote {
         name: String,
     },
@@ -80,6 +88,10 @@ pub enum Request {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Command {
     Checkout,
+    /// Take the last commit off the branch; its changes come back.
+    Undo,
+    /// A new commit doing the opposite of this one.
+    Revert,
     NewBranchFrom,
     Merge,
     Rebase,
@@ -96,12 +108,23 @@ enum Command {
     RemoveRemote,
 }
 
-/// What the actions belong to: a branch, a tag or a remote, by index into the popup's lists.
+/// What the actions belong to: a branch, a tag or a remote by index into the popup's lists, or
+/// the commit picked in the Git panel's Log (not one of those lists, so it is kept apart).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Target {
     Branch(usize),
     Tag(usize),
     Remote(usize),
+    Commit,
+}
+
+/// The commit the Git panel's Log picked, with what its line said.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Commit {
+    hash: String,
+    subject: String,
+    /// Whether it is the current branch's last commit: only that one can be undone.
+    is_head: bool,
 }
 
 /// What a typed name is for.
@@ -171,6 +194,8 @@ pub struct Branches {
     stage: Stage,
     /// Whether a list of the same refs is on screen behind this popup.
     over_a_list: bool,
+    /// The commit picked in the Git panel's Log, while its actions are shown.
+    commit: Option<Commit>,
 }
 
 /// How many lines one group shows at most, so a repository with thousands of branches or tags
@@ -187,6 +212,7 @@ impl Branches {
             selected: 0,
             stage: Stage::List,
             over_a_list: false,
+            commit: None,
         }
     }
 
@@ -224,6 +250,10 @@ impl Branches {
             Target::Branch(index) => &self.branches[index].name,
             Target::Tag(index) => &self.tags[index].name,
             Target::Remote(index) => &self.remotes[index].name,
+            Target::Commit => match &self.commit {
+                Some(commit) => &commit.hash[..commit.hash.len().min(8)],
+                None => "",
+            },
         }
     }
 
@@ -233,6 +263,10 @@ impl Branches {
         match target {
             Target::Tag(index) => format!("marks {}", self.tag(index).commit),
             Target::Remote(index) => self.remote(index).url.clone(),
+            Target::Commit => self
+                .commit
+                .as_ref()
+                .map_or(String::new(), |commit| commit.subject.clone()),
             Target::Branch(index) => {
                 let branch = self.branch(index);
                 if branch.is_remote {
@@ -337,6 +371,21 @@ impl Branches {
         };
     }
 
+    /// A commit's actions, picked in the Git panel's Log: its list is the Branches pane, on
+    /// screen behind this popup.
+    pub fn open_commit(&mut self, hash: &str, subject: &str, is_head: bool) {
+        self.over_a_list = true;
+        self.commit = Some(Commit {
+            hash: hash.to_string(),
+            subject: subject.to_string(),
+            is_head,
+        });
+        self.stage = Stage::Commands {
+            target: Target::Commit,
+            selected: 0,
+        };
+    }
+
     /// A branch, tag or remote's actions, as labels.
     pub fn command_labels(&self, target: Target) -> Vec<String> {
         let current = self.current();
@@ -359,6 +408,10 @@ impl Branches {
                 Command::Prune => format!("Forget '{name}' branches that are gone"),
                 Command::SetUrl => "Change its address…".to_string(),
                 Command::RemoveRemote => "Remove this remote".to_string(),
+                Command::Undo => "Undo it: the commit goes, its changes come back".to_string(),
+                Command::Revert => {
+                    "Revert it: its opposite comes back, for you to commit".to_string()
+                }
             })
             .collect()
     }
@@ -417,6 +470,12 @@ impl Branches {
 
     /// A click on row `row` of what is shown.
     pub fn select(&mut self, row: usize) {
+        // the grey line above a branch, tag or remote's actions is a row of the list, but not one
+        // of the actions
+        let above_actions = match &self.stage {
+            Stage::Commands { target, .. } => self.first_command(*target),
+            _ => 0,
+        };
         match &mut self.stage {
             Stage::List => {
                 let rows = self.rows();
@@ -427,9 +486,15 @@ impl Branches {
                     self.selected = index;
                 }
             }
-            Stage::Commands { selected, .. } => *selected = row,
+            Stage::Commands { selected, .. } => *selected = row.saturating_sub(above_actions),
             Stage::Name { .. } | Stage::Confirm { .. } => {}
         }
+    }
+
+    /// Where a target's actions begin in the drawn list: one row below the grey line that says
+    /// what the branch follows, what the tag marks, or where the remote is.
+    pub fn first_command(&self, target: Target) -> usize {
+        usize::from(!self.detail(target).is_empty())
     }
 
     /// Moves the selection to `row`, found by what it is and not by its place in a list: the
@@ -541,13 +606,12 @@ impl Branches {
     }
 
     /// `<Esc>`: one step back, and `true` when the popup should close. A branch, tag or remote's
-    /// actions and a name being typed close at once over a list: that list is the Git panel
-    /// behind the popup.
+    /// actions, a name being typed and a question close at once over a list: that list is the Git
+    /// panel behind the popup.
     pub fn back(&mut self) -> bool {
         let is_list = match self.stage {
             Stage::List => true,
-            Stage::Commands { .. } | Stage::Name { .. } => self.over_a_list,
-            Stage::Confirm { .. } => false,
+            Stage::Commands { .. } | Stage::Name { .. } | Stage::Confirm { .. } => self.over_a_list,
         };
         self.stage = Stage::List;
         is_list
@@ -566,6 +630,13 @@ impl Branches {
                 Target::Branch(index) => Request::Checkout(self.branches[index].clone()),
                 _ => return None,
             },
+            Command::Undo | Command::Revert => {
+                let hash = self.commit.as_ref().map(|commit| commit.hash.clone())?;
+                match command {
+                    Command::Undo => Request::UndoCommit { hash },
+                    _ => Request::RevertCommit { hash },
+                }
+            }
             Command::CheckoutDetached => Request::CheckoutTag { name },
             Command::Merge => Request::Merge(name),
             Command::Rebase => Request::Rebase(name),
@@ -661,6 +732,11 @@ impl Branches {
                 Command::SetUrl,
                 Command::RemoveRemote,
             ],
+            // only the branch's last commit can be taken off it
+            Target::Commit if self.commit.as_ref().is_some_and(|commit| commit.is_head) => {
+                vec![Command::Undo, Command::Revert]
+            }
+            Target::Commit => vec![Command::Revert],
         }
     }
 
@@ -745,6 +821,18 @@ mod tests {
         assert!(matches!(popup.stage(), Stage::Commands { .. }));
         assert!(popup.back(), "one <Esc> closes the popup");
 
+        // a question over the Log too: saying no is back at the Log
+        let mut popup = example();
+        popup.opened_over_a_list();
+        popup.confirm(
+            "Delete the tag 'v1.0' from this repository?".to_string(),
+            Request::DeleteTag {
+                name: "v1.0".to_string(),
+            },
+        );
+        assert!(matches!(popup.stage(), Stage::Confirm { .. }));
+        assert!(popup.back(), "<Esc> says no and is back at the Log");
+
         // typing a name: the same over a list, and a step back in the popup on its own
         let mut popup = example();
         popup.opened_over_a_list();
@@ -760,6 +848,68 @@ mod tests {
         popup.open();
         assert!(matches!(popup.stage(), Stage::Name { .. }));
         assert!(!popup.back(), "<Esc> keeps the popup and its list");
+    }
+
+    #[test]
+    fn clicking_an_action_counts_the_grey_line_above_them() {
+        let mut popup = example();
+        goto(&mut popup, &Row::Tag(0));
+        popup.open();
+        // the grey "marks …" line is the first row, so the first action is the second one
+        popup.select(1);
+        assert_eq!(
+            popup.open(),
+            Some(Request::CheckoutTag {
+                name: "v1.0".to_string()
+            })
+        );
+
+        // a remote branch has no grey line: its first action is the first row
+        let mut popup = example();
+        goto(&mut popup, &Row::Branch(2));
+        popup.open();
+        popup.select(0);
+        let request = popup.open();
+        assert!(matches!(request, Some(Request::Checkout(_))), "{request:?}");
+    }
+
+    #[test]
+    fn a_commit_offers_undo_only_when_it_is_the_branchs_last_one() {
+        let mut popup = example();
+        popup.open_commit("1a2b3c4d5e6f", "added a line", true);
+        assert_eq!(popup.name(Target::Commit), "1a2b3c4d");
+        assert_eq!(popup.detail(Target::Commit), "added a line");
+        assert_eq!(
+            popup.command_labels(Target::Commit),
+            [
+                "Undo it: the commit goes, its changes come back",
+                "Revert it: its opposite comes back, for you to commit"
+            ]
+        );
+        assert_eq!(
+            popup.open(),
+            Some(Request::UndoCommit {
+                hash: "1a2b3c4d5e6f".into()
+            })
+        );
+
+        let mut popup = example();
+        popup.open_commit("1a2b3c4d5e6f", "older work", false);
+        assert_eq!(
+            popup.command_labels(Target::Commit),
+            ["Revert it: its opposite comes back, for you to commit"]
+        );
+        assert_eq!(
+            popup.open(),
+            Some(Request::RevertCommit {
+                hash: "1a2b3c4d5e6f".into()
+            })
+        );
+
+        // the Git panel's Log is the list behind these actions: one <Esc> closes them
+        let mut popup = example();
+        popup.open_commit("1a2b3c4d5e6f", "added a line", true);
+        assert!(popup.back(), "<Esc> is back at the Log");
     }
 
     #[test]

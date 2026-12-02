@@ -23,6 +23,8 @@ const CURRENT_STYLE: Style = Style::new()
 const BRANCH_ICON: &str = "\u{e725}";
 const TAG_ICON: &str = "\u{f02b}";
 const REMOTE_ICON: &str = "\u{f0ac}";
+/// The dot the Git panel's Log puts before a commit.
+const COMMIT_ICON: &str = "\u{25cf}";
 const SEARCH_ICON: &str = "\u{f002}";
 const WIDTH: u16 = 64;
 
@@ -30,10 +32,18 @@ const WIDTH: u16 = 64;
 pub fn render(frame: &mut Frame, branches: &Branches, screen: Rect) -> (Rect, usize) {
     let area = popup_area(screen);
     frame.render_widget(Clear, area);
+    // a commit picked in the Git panel's Log is not one of the popup's lists: say what it is
+    let title = match branches.stage() {
+        Stage::Commands {
+            target: Target::Commit,
+            ..
+        } => " Commit ",
+        _ => " Branches, Tags, Remotes ",
+    };
     let block = Block::bordered()
         .border_type(BorderType::Rounded)
         .border_style(BORDER_STYLE)
-        .title(Span::styled(" Branches, Tags, Remotes ", TITLE_STYLE))
+        .title(Span::styled(title, TITLE_STYLE))
         .style(POPUP_STYLE);
     let inner = block.inner(area);
     frame.render_widget(block, area);
@@ -77,7 +87,7 @@ pub fn render(frame: &mut Frame, branches: &Branches, screen: Rect) -> (Rect, us
                     .into_iter()
                     .map(|label| padded(Line::raw(format!("   {label}")), width)),
             );
-            let first_command = usize::from(!detail.is_empty());
+            let first_command = branches.first_command(*target);
             (lines, Some(*selected + first_command))
         }
         Stage::Name { naming, text } => {
@@ -163,6 +173,7 @@ pub(super) fn list(
                 let icon = match operation {
                     Operation::Update => "↓",
                     Operation::Push => "↑",
+                    Operation::ForcePush => "↥",
                     Operation::PushTags => "⇑",
                     Operation::Fetch => "⟳",
                 };
@@ -226,6 +237,7 @@ fn icon_of(target: Target) -> &'static str {
         Target::Branch(_) => BRANCH_ICON,
         Target::Tag(_) => TAG_ICON,
         Target::Remote(_) => REMOTE_ICON,
+        Target::Commit => COMMIT_ICON,
     }
 }
 

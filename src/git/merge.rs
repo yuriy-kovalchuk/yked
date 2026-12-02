@@ -129,6 +129,8 @@ pub enum Operation {
     Merge,
     /// Finished by continuing the rebase.
     Rebase,
+    /// Finished by continuing the revert (`git revert --continue`).
+    Revert,
     /// Unstashed local changes (after Update Project or Smart Checkout): nothing to finish.
     Other,
 }
@@ -141,6 +143,8 @@ pub fn operation(root: &Path) -> Operation {
     };
     if exists("rebase-merge") || exists("rebase-apply") {
         Operation::Rebase
+    } else if exists("REVERT_HEAD") {
+        Operation::Revert
     } else if exists("MERGE_HEAD") {
         Operation::Merge
     } else {
@@ -222,6 +226,7 @@ pub fn continue_rebase(root: &Path) -> Result<(), String> {
 pub fn abort(root: &Path) -> Result<(), String> {
     let args: &[&str] = match operation(root) {
         Operation::Rebase => &["rebase", "--abort"],
+        Operation::Revert => &["revert", "--abort"],
         Operation::Merge => &["merge", "--abort"],
         Operation::Other => return Err("Nothing to abort".to_string()),
     };
@@ -247,7 +252,8 @@ fn relative(root: &Path, path: &Path) -> Result<String, String> {
 mod tests {
     use super::*;
     use crate::git::branch;
-    use crate::testing::git_repository;
+    use crate::git::history;
+    use crate::testing::{commit_all, git_repository};
 
     fn kinds(base: &str, ours: &str, theirs: &str) -> Vec<(RegionKind, Range<usize>)> {
         regions(base, ours, theirs)
@@ -324,6 +330,58 @@ mod tests {
         commit(&dir, "yours");
         assert!(branch::merge(&dir, "other").is_err());
         dir
+    }
+
+    /// A repository whose last-but-one commit cannot be reverted cleanly: the revert stopped at
+    /// conflicts, and with it the commit it wanted to undo.
+    fn conflicted_revert(name: &str) -> (PathBuf, String) {
+        let dir = git_repository(name, &[("a.txt", "1\n")]);
+        std::fs::write(dir.join("a.txt"), "1\n2\n").unwrap();
+        commit_all(&dir, "added a line");
+        let added = String::from_utf8(run(&dir, &["rev-parse", "HEAD"]).unwrap()).unwrap();
+        std::fs::write(dir.join("a.txt"), "1\n2\n3\n").unwrap();
+        commit_all(&dir, "and another");
+        assert!(history::revert(&dir, added.trim()).is_err());
+        (dir, added.trim().to_string())
+    }
+
+    #[test]
+    fn a_revert_stops_at_conflicts_and_is_finished_without_a_commit_when_resolved() {
+        let (dir, _) = conflicted_revert("revert-continue");
+        assert_eq!(operation(&dir), Operation::Revert);
+
+        resolve(&dir, &dir.join("a.txt"), "1\n3\n").unwrap();
+        let message = history::finish_revert(&dir).unwrap();
+
+        assert_eq!(operation(&dir), Operation::Other);
+        assert!(message.starts_with("Revert \"added a line\""), "{message}");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("a.txt")).unwrap(),
+            "1\n3\n",
+            "the resolved text stays"
+        );
+        let subjects = String::from_utf8(run(&dir, &["log", "--format=%s"]).unwrap()).unwrap();
+        assert!(!subjects.contains("Revert"), "{subjects}");
+        let changes = String::from_utf8(run(&dir, &["status", "--porcelain"]).unwrap()).unwrap();
+        assert!(changes.contains("a.txt"), "left to commit: {changes}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_revert_stopped_at_conflicts_can_be_aborted() {
+        let (dir, _) = conflicted_revert("revert-abort");
+
+        abort(&dir).unwrap();
+
+        assert_eq!(operation(&dir), Operation::Other);
+        assert_eq!(
+            std::fs::read_to_string(dir.join("a.txt")).unwrap(),
+            "1\n2\n3\n",
+            "nothing changed"
+        );
+        let subjects = String::from_utf8(run(&dir, &["log", "--format=%s"]).unwrap()).unwrap();
+        assert!(!subjects.contains("Revert"), "{subjects}");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

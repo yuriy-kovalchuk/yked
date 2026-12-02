@@ -168,6 +168,9 @@ fn entry(record: &[u8]) -> Option<(u8, &[u8], FileStatus)> {
     let changes = parts.nth(1)?;
     let path = parts.nth(fields - 2)?;
     let status = status.unwrap_or(match changes {
+        // what counts is the file on disk against the last commit, so a difference sitting only
+        // in git's index is no change: staged as new and then deleted on disk leaves nothing
+        [b'A', b'D'] => return None,
         [b'A', _] => FileStatus::Added,
         [b'D', _] | [_, b'D'] => FileStatus::Deleted,
         _ => FileStatus::Modified,
@@ -194,6 +197,14 @@ mod tests {
 
     fn path(relative: &str) -> PathBuf {
         Path::new(ROOT).join(relative)
+    }
+
+    #[test]
+    fn a_staged_new_file_deleted_on_disk_is_no_change() {
+        // `AD`: staged as new and then deleted from disk (an undone commit, the file deleted in
+        // the Project tree); there is nothing left of it to commit
+        let record = b"1 AD N... 000000 100644 000000 0000 aaaa bbbb gone.txt";
+        assert_eq!(entry(record), None);
     }
 
     #[test]

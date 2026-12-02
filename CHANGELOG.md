@@ -49,6 +49,10 @@ refuses a tag with no section or an empty one rather than publishing notes nobod
   current branch there, forget the branches that no longer exist there, change its address or
   remove it (after asking); Add Remote… asks for a name and then an address; a remote branch can
   be taken off the remote (after asking).
+- **The Git panel's panes are resizable**: drag the `│` between Branches / Log / Files, as the
+  window splits are; a pane and the Log never go under their minimum.
+- **Long lines are not cut**: a commit message that does not fit the Details pane continues on
+  the next row; in a narrow Log the author and date step out so the subject gets the room.
 - **Filtering the branch, tag and remote list**: `/` in the Git panel's Branches pane types a
   filter there (the title shows `Branches / …`, `<CR>` keeps it, `<Esc>` clears it, and it survives
   the lists being read again); `/` in the Log or Files pane still filters the Log. A group longer

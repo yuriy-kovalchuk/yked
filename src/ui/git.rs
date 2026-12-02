@@ -5,7 +5,7 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Clear, Paragraph};
+use ratatui::widgets::{Block, BorderType, Clear, Paragraph, Wrap};
 
 use unicode_width::UnicodeWidthStr;
 
@@ -33,16 +33,17 @@ const LANE_COLORS: [Color; 7] = [
     Color::Rgb(0x29, 0x99, 0x99),
     Color::Rgb(0xc7, 0x54, 0x50),
 ];
-const BRANCHES_WIDTH: u16 = 30;
-const DETAILS_WIDTH: u16 = 44;
 /// The graph's columns at most; a wider graph is cut, as the subject matters more.
 const MAX_GRAPH_WIDTH: usize = 24;
 /// Author and date, right of the subject.
 const AUTHOR_WIDTH: usize = 14;
+/// A subject shorter than this is not worth reading: the author and date step out instead.
+const MIN_SUBJECT_WIDTH: usize = 12;
 const HINTS: &str = " Tab pane   Enter open   / filter   Space branch/tag only   t Tag commit   u Update   p Push   f Fetch   c Commit…   q close";
 
-/// Draws the panel over `screen` (all of it but the status and message lines).
-pub fn render(frame: &mut Frame, panel: &GitPanel, screen: Rect) {
+/// Draws the panel over `screen` (all of it but the status and message lines), and returns
+/// the two columns a drag of which resizes the panes.
+pub fn render(frame: &mut Frame, panel: &GitPanel, screen: Rect) -> [Rect; 2] {
     let area = Rect::new(
         screen.x,
         screen.y,
@@ -59,14 +60,17 @@ pub fn render(frame: &mut Frame, panel: &GitPanel, screen: Rect) {
     frame.render_widget(block, area);
     let [body, hints] = Layout::vertical([Constraint::Fill(1), Constraint::Length(1)]).areas(inner);
     frame.render_widget(Paragraph::new(Span::styled(HINTS, HINT_STYLE)), hints);
+    let (branches_width, details_width) = panel.widths();
     let [branch_area, divider, log_area, divider_2, details_area] = Layout::horizontal([
-        Constraint::Length(BRANCHES_WIDTH),
+        Constraint::Length(branches_width),
         Constraint::Length(1),
         Constraint::Fill(1),
         Constraint::Length(1),
-        Constraint::Length(DETAILS_WIDTH),
+        Constraint::Length(details_width),
     ])
     .areas(body);
+    // a drag of a divider works in screen columns of this area
+    panel.panes_area.set(body);
     for column in [divider, divider_2] {
         let line = vec![Line::raw("│"); column.height.into()];
         frame.render_widget(Paragraph::new(line).style(BORDER_STYLE), column);
@@ -74,6 +78,7 @@ pub fn render(frame: &mut Frame, panel: &GitPanel, screen: Rect) {
     render_branches(frame, panel, branch_area);
     render_log(frame, panel, log_area);
     render_details(frame, panel, details_area);
+    [divider, divider_2]
 }
 
 /// A pane's first row; the focused pane's in bold.
@@ -220,6 +225,13 @@ fn log_line(
     let right = format!(" {author:<AUTHOR_WIDTH$} {} ", commit.date);
     let used: usize = spans.iter().map(Span::width).sum();
     let room = width.saturating_sub(used + right.chars().count());
+    // a pane this narrow is only worth reading for the subject: author and date step out
+    let right = if room < MIN_SUBJECT_WIDTH {
+        String::new()
+    } else {
+        right
+    };
+    let room = width.saturating_sub(used + right.chars().count());
     let subject: String = commit.subject.chars().take(room).collect();
     let gap = room - subject.chars().count();
     spans.push(Span::raw(subject));
@@ -277,15 +289,93 @@ fn render_details(frame: &mut Frame, panel: &GitPanel, area: Rect) {
         let about = format!(" {} {} {}", commit.short_hash(), commit.author, commit.date);
         message.push(Line::styled(about, HINT_STYLE));
     }
-    frame.render_widget(Paragraph::new(message), message_area);
+    frame.render_widget(
+        // a long message line continues on the next row instead of being cut
+        Paragraph::new(message).wrap(Wrap { trim: false }),
+        message_area,
+    );
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::git_panel::Divider;
     use crate::testing::{commit_all, git_repository};
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
+
+    /// The whole screen drawn `width` wide: its rows, and the columns a drag resizes.
+    fn drawn(panel: &GitPanel, width: u16) -> (Vec<String>, [Rect; 2]) {
+        let mut terminal = Terminal::new(TestBackend::new(width, 12)).unwrap();
+        let mut dividers = [Rect::default(); 2];
+        terminal
+            .draw(|frame| dividers = render(frame, panel, frame.area()))
+            .unwrap();
+        let screen = terminal.backend().buffer();
+        let rows = (0..12)
+            .map(|y| (0..width).map(|x| screen[(x, y)].symbol()).collect())
+            .collect();
+        (rows, dividers)
+    }
+
+    #[test]
+    fn the_panel_says_which_columns_a_drag_resizes() {
+        let dir = git_repository("panel-dividers", &[("a.txt", "1\n")]);
+        let panel = GitPanel::open(&dir, None).unwrap();
+        let (rows, [left, right]) = drawn(&panel, 140);
+        assert_eq!(left.x, 31, "after the Branches pane");
+        assert_eq!(right.x, 94, "before the Details pane");
+        assert_eq!(
+            (left.height, right.height),
+            (7, 7),
+            "the whole column can be grabbed"
+        );
+        let row = |x: u16| rows[2].chars().nth(usize::from(x)).unwrap();
+        assert_eq!((row(31), row(94)), ('│', '│'));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_narrow_log_gives_its_room_to_the_subject() {
+        let dir = git_repository("narrow-log", &[("a.txt", "1\n")]);
+        std::fs::write(dir.join("a.txt"), "2\n").unwrap();
+        commit_all(&dir, "a subject long enough to need most of the row");
+        let mut panel = GitPanel::open(&dir, None).unwrap();
+        let date = panel.shown().next().unwrap().0.date.clone();
+
+        panel.panes_area.set(Rect::new(1, 1, 138, 7));
+        panel.drag_divider(Divider::Left, 61);
+        panel.drag_divider(Divider::Right, 79);
+        let (rows, _) = drawn(&panel, 140);
+        assert_eq!(panel.widths(), (60, 56), "the Log is left 20 columns");
+        assert!(rows[2].contains("a subject lo"), "{}", rows[2]);
+        assert!(
+            !rows[2].contains(&date),
+            "author and date step out: {}",
+            rows[2]
+        );
+
+        panel.panes_area.set(Rect::new(1, 1, 138, 7));
+        panel.drag_divider(Divider::Left, 11);
+        panel.drag_divider(Divider::Right, 128);
+        let (rows, _) = drawn(&panel, 140);
+        assert!(rows[2].contains(&date), "they come back: {}", rows[2]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_long_commit_message_continues_on_the_next_row() {
+        let dir = git_repository("wrap-message", &[("a.txt", "1\n")]);
+        std::fs::write(dir.join("a.txt"), "2\n").unwrap();
+        commit_all(&dir, &format!("{}tail", "word ".repeat(12)));
+        let panel = GitPanel::open(&dir, None).unwrap();
+        let (rows, _) = drawn(&panel, 140);
+        assert!(
+            rows[4..].iter().any(|row| row.contains("tail")),
+            "the message is not cut at the pane's edge: {rows:?}"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn the_panel_shows_branches_the_log_with_its_graph_and_the_commit() {
@@ -304,7 +394,9 @@ mod tests {
         let (width, height) = (140, 12);
         let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
         terminal
-            .draw(|frame| render(frame, &panel, frame.area()))
+            .draw(|frame| {
+                render(frame, &panel, frame.area());
+            })
             .unwrap();
         let screen = terminal.backend().buffer();
         let row = |y: u16| -> String { (0..width).map(|x| screen[(x, y)].symbol()).collect() };
@@ -347,7 +439,9 @@ mod tests {
         panel.type_char('x');
         let mut terminal = Terminal::new(TestBackend::new(140, 12)).unwrap();
         terminal
-            .draw(|frame| render(frame, &panel, frame.area()))
+            .draw(|frame| {
+                render(frame, &panel, frame.area());
+            })
             .unwrap();
         let cursor = terminal.get_cursor_position().unwrap();
         let screen = terminal.backend().buffer();

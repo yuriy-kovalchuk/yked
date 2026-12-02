@@ -860,7 +860,7 @@ pub const SECTIONS: &[Section] = &[
             entry(&["drag"], "select text in the editor (VISUAL mode)"),
             entry(
                 &["drag the │"],
-                "the Project tool window's right edge: make it wider or narrower",
+                "a divider: the Project tool window's right edge, or between the Git panel's panes",
             ),
             entry(&["double-click"], "select a word, or open a file / result"),
             entry(&["wheel"], "scroll"),

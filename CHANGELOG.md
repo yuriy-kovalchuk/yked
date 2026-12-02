@@ -40,11 +40,49 @@ refuses a tag with no section or an empty one rather than publishing notes nobod
 - **`>>` on disk**: in the diff viewer opened from the Commit dialog, it rolls the change back
   in the file.
 - **Long histories**: the Git Log reads more than 10,000 commits as you scroll.
+- **Tags**: `t` on a commit in the Git panel marks it, New Tag… in the Branches popup marks the
+  last one; the Tags group lists them with the commit they mark, and a tag can be looked at (no
+  branch checked out), branched from, sent to the remote or deleted (after asking). `<Space>` on
+  a tag limits the Git Log to its commits. Push sends the branch only; **Push Tags** (`<Space>gt`,
+  or its line at the top of the popup) sends the tags.
+- **Remotes**: the Branches popup lists the remotes with their addresses; Fetch one, Push the
+  current branch there, forget the branches that no longer exist there, change its address or
+  remove it (after asking); Add Remote… asks for a name and then an address; a remote branch can
+  be taken off the remote (after asking).
+- **The Git panel's panes are resizable**: drag the `│` between Branches / Log / Files, as the
+  window splits are; a pane and the Log never go under their minimum.
+- **Long lines are not cut**: a commit message that does not fit the Details pane continues on
+  the next row; in a narrow Log the author and date step out so the subject gets the room.
+- **Filtering the branch, tag and remote list**: `/` in the Git panel's Branches pane types a
+  filter there (the title shows `Branches / …`, `<CR>` keeps it, `<Esc>` clears it, and it survives
+  the lists being read again); `/` in the Log or Files pane still filters the Log. A group longer
+  than 40 lines is cut short with "… N more — type", so a repository with thousands of refs stays
+  readable and typing narrows it.
+- **The Git panel answers the mouse**: a click on a line of the Branches, Log or Files pane moves
+  that pane's selection to it, and a double click opens it as `<Enter>` does; the wheel and
+  dragging the `│` keep working.
+- **Ahead and behind without the remote's name**: the Branches pane marks a branch `main ↑1 ↓2`
+  instead of `main origin/main ↑1 ↓2`, which was cut off. What it follows is in the branch's
+  actions, on a line of its own above them (`follows origin/main ↑1 ↓2`, `follows no remote
+  branch`; a tag says `marks 1a2b3c4`, a remote its address).
+- **A commit's actions in the Git Log**: `<Enter>` on a commit line, or a click on it, asks what
+  to do — **Undo** takes the branch's last commit off and brings its changes back as uncommitted,
+  unstaged ones (what it added is unversioned again, and nothing of it is left in git's index);
+  **Revert** puts the opposite of any commit in the Log back into your files and opens the Commit
+  window with git's own `Revert "subject"` ready, so you record it yourself (it can stop at
+  conflicts, which are resolved as after a merge, and `a` aborts the revert). `<Esc>` from them is
+  back at the Log.
+- **Force Push**: `P` in the Git panel, asked about first. It sends your branch over what is on
+  the remote, but only what you have seen: a remote nobody fetched is not overwritten.
 
 ### Changed
 
 - **Commits run in the background**: a slow pre-commit hook no longer freezes the screen; the
   status line shows the commit running, and a refused commit keeps the dialog open.
+- **One `<Esc>` is enough to leave a branch, tag or remote's actions**, a commit's actions, the
+  New Branch…, New Tag… and Add Remote… name prompt, or a question, opened from the Git panel: the
+  list they came from is on screen behind the popup, so `<Esc>` closes it and lands back on the
+  Log. The Branches popup opened on its own (`<Space>gb`) still goes back to its own list.
 
 ### Security
 
@@ -52,12 +90,19 @@ refuses a tag with no section or an empty one rather than publishing notes nobod
   with `-c core.fsmonitor=false`.
 - A branch named like a git option (`--exec=…`, `--output=…`, which a clone can bring) is
   refused before rebase, merge, checkout, rename, delete, the Log filter or Update Project.
+- So are tag names, remote names and addresses, and the branch taken off a remote.
 - Markdown links open in the browser only for `http`, `https` and `mailto`; file links open
   only inside the project.
 - The Project tree's New and Rename can't create or move files outside the project.
 
 ### Fixed
 
+- `<Enter>` on a branch, tag or remote found by filtering the Git panel's Branches pane opened the
+  actions of whatever sat on that line number of the full list, and could run a Push or an Update
+  Project instead.
+- **A file gone from disk is not offered for a commit**: the Commit window lists what is on disk
+  against the last commit, so a difference sitting only in git's index — a file staged as new and
+  then deleted, what git calls `AD` — is no longer listed as a tracked change ready to commit.
 - Rolling back one file no longer saves every other unsaved file.
 - The Git Log filter's cursor lines up after a branch name with wide characters.
 - A table column squeezed narrow keeps room for a wide character.

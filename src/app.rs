@@ -202,6 +202,14 @@ fn mouse_target(
             at,
         };
     }
+    if kind == MouseKind::Drag
+        && let Some(divider) = session.resizing_git()
+    {
+        return MouseTarget::GitEdge {
+            divider,
+            at: mouse.column,
+        };
+    }
     if kind == MouseKind::Drag && session.is_selecting_text() {
         let window = editor.active_window();
         let pos = layout.text_position(editor, window, mouse.column, mouse.row);

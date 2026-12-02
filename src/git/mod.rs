@@ -6,10 +6,13 @@ pub mod blame;
 pub mod branch;
 mod diff;
 pub mod graph;
+pub mod history;
 pub mod log;
 pub mod merge;
 pub mod remote;
+pub mod remotes;
 mod status;
+pub mod tag;
 
 pub use diff::{
     ChangeBlock, ChangedChars, DiffLine, DiffLineKind, DiffRow, Hunk, HunkKind, LineChanges,
@@ -245,6 +248,12 @@ pub fn conflicted_files(root: &Path) -> Vec<PathBuf> {
 pub fn last_message(root: &Path) -> Option<String> {
     let output = run(root, &["log", "-1", "--format=%B"]).ok()?;
     Some(String::from_utf8_lossy(&output).trim_end().to_string())
+}
+
+/// The commit HEAD points at, in full.
+pub fn head(root: &Path) -> io::Result<String> {
+    let output = run(root, &["rev-parse", "HEAD"])?;
+    Ok(String::from_utf8_lossy(&output).trim().to_string())
 }
 
 /// The repository's status, read again whenever its files change.

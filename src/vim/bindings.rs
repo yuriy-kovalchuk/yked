@@ -427,7 +427,11 @@ fn bind_commit(keymap: &mut Keymap) {
         keymap.bind(mode, &chars(&keys), actions([Action::ToggleCommit]));
         let branches = format!("{LEADER}gb");
         keymap.bind(mode, &chars(&branches), actions([Action::OpenBranches]));
-        for (keys, operation) in [("gu", Operation::Update), ("gp", Operation::Push)] {
+        for (keys, operation) in [
+            ("gu", Operation::Update),
+            ("gp", Operation::Push),
+            ("gt", Operation::PushTags),
+        ] {
             let keys = chars(&format!("{LEADER}{keys}"));
             keymap.bind(mode, &keys, actions([Action::Remote(operation)]));
         }
@@ -625,6 +629,8 @@ fn bind_git(keymap: &mut Keymap) {
         (vec![Key::plain(KeyCode::Enter)], Action::Git(Open)),
         (chars("/"), Action::Git(Filter)),
         (chars(" "), Action::Git(FilterBranch)),
+        (chars("t"), Action::Git(TagCommit)),
+        (chars("P"), Action::Git(ForcePush)),
         (chars("q"), Action::Git(Close)),
         (vec![Key::plain(KeyCode::Esc)], Action::Git(Close)),
         (chars("u"), Action::Remote(Operation::Update)),

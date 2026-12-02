@@ -37,7 +37,7 @@ use crate::diff_view::DiffView;
 use crate::editor::{Area, Editor, Flash, Preview, WindowId};
 use crate::git::blame::Blame;
 use crate::git::{FileStatus, Hunk, HunkKind, LineChanges, Status as GitStatus};
-use crate::git_panel::GitPanel;
+use crate::git_panel::{Divider, GitPanel};
 use crate::input::Key;
 use crate::merge_view::MergeView;
 use crate::popup::Popup;
@@ -107,6 +107,8 @@ pub struct ScreenLayout {
     commit_diff: Option<(Rect, usize)>,
     /// The leader's guide's rows, one per key, while it shows.
     which_key: Option<Rect>,
+    /// Where the Git panel drew its dividers and rows, while nothing covers it.
+    git: Option<git::Drawn>,
 }
 
 /// Where one window's parts were drawn.
@@ -128,6 +130,29 @@ impl ScreenLayout {
         let point = ratatui::layout::Position::new(x, y);
         if let Some(rows) = self.which_key.filter(|rows| rows.contains(point)) {
             return MouseTarget::WhichKey(usize::from(y - rows.y));
+        }
+        if let Some(drawn) = &self.git {
+            // the panel counts as its rows, so its own parts are asked about first
+            if drawn.dividers[0].contains(point) {
+                return MouseTarget::GitEdge {
+                    divider: Divider::Left,
+                    at: x,
+                };
+            }
+            if drawn.dividers[1].contains(point) {
+                return MouseTarget::GitEdge {
+                    divider: Divider::Right,
+                    at: x,
+                };
+            }
+            for rows in &drawn.rows {
+                if rows.area.contains(point) {
+                    return MouseTarget::GitRow {
+                        pane: rows.pane,
+                        line: rows.first + usize::from(y - rows.area.y),
+                    };
+                }
+            }
         }
         // the popup covers everything else while it is open
         if let Some((rows, top)) = self.popup_rows {
@@ -427,7 +452,7 @@ pub fn render(frame: &mut Frame, screen: &Screen) -> ScreenLayout {
         layout.which_key = Some(which_key::render(frame, guide, main_area));
     }
     if let Some(panel) = git_panel {
-        git::render(frame, panel, frame.area());
+        layout.git = Some(git::render(frame, panel, frame.area()));
         layout.popup_rows = Some((frame.area(), 0));
     }
     if let Some(view) = commit {
@@ -457,6 +482,10 @@ pub fn render(frame: &mut Frame, screen: &Screen) -> ScreenLayout {
     if let Some(view) = merge {
         merge::render(frame, view, frame.area());
         layout.popup_rows = Some((frame.area(), 0));
+    }
+    // what covers the panel takes the mouse: its parts are no longer reachable
+    if commit.is_some() || diff.is_some() || popup.is_some() || merge.is_some() {
+        layout.git = None;
     }
     layout
 }
@@ -1031,6 +1060,62 @@ mod tests {
             .iter()
             .map(|span| span.content.as_ref())
             .collect()
+    }
+
+    #[test]
+    fn a_press_on_a_git_panel_divider_or_row_is_understood() {
+        let dir = crate::testing::git_repository("panel-mouse", &[("a.txt", "1\n")]);
+        let panel = crate::git_panel::GitPanel::open(&dir, None).unwrap();
+        let editor = editor_after(Buffer::from_text("a"), "");
+        let mut terminal = Terminal::new(TestBackend::new(140, 12)).unwrap();
+        let mut layout = ScreenLayout::default();
+        terminal
+            .draw(|frame| {
+                let screen = Screen {
+                    git_panel: Some(&panel),
+                    ..Screen::of(&editor)
+                };
+                layout = render(frame, &screen);
+            })
+            .unwrap();
+        let on = |x, y| layout.target_at(&editor, x, y);
+        use crate::git_panel::Divider::*;
+        assert_eq!(
+            on(31, 5),
+            MouseTarget::GitEdge {
+                divider: Left,
+                at: 31
+            }
+        );
+        assert_eq!(
+            on(94, 5),
+            MouseTarget::GitEdge {
+                divider: Right,
+                at: 94
+            }
+        );
+        assert_eq!(
+            on(10, 5),
+            MouseTarget::GitRow {
+                pane: crate::git_panel::Pane::Branches,
+                line: 3,
+            },
+            "a row of the Branches pane"
+        );
+        assert_eq!(
+            on(60, 6),
+            MouseTarget::GitRow {
+                pane: crate::git_panel::Pane::Log,
+                line: 4,
+            },
+            "a row of the Log"
+        );
+        assert_eq!(
+            on(10, 1),
+            MouseTarget::PopupRow(1),
+            "a pane's title row is not one of its list"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// The screen as text, one string per row.

@@ -21,20 +21,21 @@ const GROUPS: [(&str, &str); 5] = [
 ];
 
 /// Short names for what each leader and window sequence does (the help says more).
-const LABELS: [(&str, &str); 37] = [
+const LABELS: [(&str, &str); 38] = [
     ("<Space><Space>", "Search Everywhere"),
     ("<Space>/", "Find in Files"),
     ("<Space>-", "Split Below"),
     ("<Space>|", "Split Right"),
     ("<Space>e", "Project Tree"),
     ("<Space>ff", "Find Files"),
-    ("<Space>gb", "Branches"),
+    ("<Space>gb", "Branches, Tags, Remotes"),
     ("<Space>gc", "Commit"),
     ("<Space>gd", "Diff File"),
     ("<Space>gf", "File History"),
     ("<Space>gg", "Git Panel"),
     ("<Space>gm", "Conflicts"),
     ("<Space>gp", "Push"),
+    ("<Space>gt", "Push Tags"),
     ("<Space>gu", "Update Project"),
     ("<Space>ghb", "Blame Line"),
     ("<Space>ghB", "Blame File"),

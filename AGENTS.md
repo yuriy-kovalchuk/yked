@@ -315,8 +315,10 @@ assert_eq!(editor.layout().windows().len(), 2);
 
 - Session tests (tree, popups, focus, mouse) are in `src/session.rs`: `on_folder(name, keys)`
   creates a temp project; `after_mouse(text, events)` replays mouse events.
-- Files on disk: create a folder under `std::env::temp_dir()` with the process id in its
-  name, and `remove_dir_all` it at the end.
+- Files on disk: create a folder under `std::env::temp_dir()` with the process id in its name,
+  and `remove_dir_all` it at the end. `canonicalize()` it before comparing paths with what yked
+  gives back: yked keeps canonical paths, and on macOS the temp folder is a symlink
+  (`/var/folders/…` where the real path is `/private/var/folders/…`).
 - Name tests after the behaviour: `closing_a_tab_activates_its_neighbour`.
 
 ## 8. Before you say "done"

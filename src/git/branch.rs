@@ -70,7 +70,7 @@ impl std::fmt::Display for BranchError {
 }
 
 impl BranchError {
-    fn from_git(error: std::io::Error) -> Self {
+    pub(crate) fn from_git(error: std::io::Error) -> Self {
         let message = error.to_string();
         if message.contains("would be overwritten") {
             BranchError::LocalChanges
@@ -193,7 +193,7 @@ pub fn rebase(root: &Path, branch: &str) -> Done {
 
 /// After a merge, rebase or unstash failed: conflicts if it left unmerged files, else what
 /// git said.
-fn conflicts_or(root: &Path, error: std::io::Error) -> BranchError {
+pub(crate) fn conflicts_or(root: &Path, error: std::io::Error) -> BranchError {
     let unmerged = run(root, &["diff", "--name-only", "--diff-filter=U"]).unwrap_or_default();
     if unmerged.is_empty() {
         BranchError::from_git(error)

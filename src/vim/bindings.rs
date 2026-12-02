@@ -630,6 +630,7 @@ fn bind_git(keymap: &mut Keymap) {
         (chars("/"), Action::Git(Filter)),
         (chars(" "), Action::Git(FilterBranch)),
         (chars("t"), Action::Git(TagCommit)),
+        (chars("P"), Action::Git(ForcePush)),
         (chars("q"), Action::Git(Close)),
         (vec![Key::plain(KeyCode::Esc)], Action::Git(Close)),
         (chars("u"), Action::Remote(Operation::Update)),

@@ -39,7 +39,7 @@ const MAX_GRAPH_WIDTH: usize = 24;
 const AUTHOR_WIDTH: usize = 14;
 /// A subject shorter than this is not worth reading: the author and date step out instead.
 const MIN_SUBJECT_WIDTH: usize = 12;
-const HINTS: &str = " Tab pane   Enter open   / filter   Space branch/tag only   t Tag commit   u Update   p Push   f Fetch   c Commit…   q close";
+const HINTS: &str = " Tab pane   Enter open   / filter   Space branch/tag only   t Tag commit   u Update   p Push   P Force   f Fetch   c Commit…   q close";
 
 /// Where the panel drew what the mouse can point at: the two divider columns a drag moves,
 /// and each pane's rows with the first line shown, so a click finds its line.
@@ -483,6 +483,7 @@ mod tests {
             "{}",
             row(height - 4)
         );
+        assert!(row(height - 4).contains("P Force"), "{}", row(height - 4));
         std::fs::remove_dir_all(dir).unwrap();
     }
 

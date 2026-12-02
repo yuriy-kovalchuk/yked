@@ -23,7 +23,9 @@ use crate::git::blame::Blame;
 use crate::git::branch::{self, BranchError};
 use crate::git::merge;
 use crate::git::remote::{self, Operation, Outcome, Task};
-use crate::git::{self, FileStatus, GitWatch, LineChanges, Status as GitStatus, log, remotes, tag};
+use crate::git::{
+    self, FileStatus, GitWatch, LineChanges, Status as GitStatus, history, log, remotes, tag,
+};
 use crate::git_panel::{GitPanel, Pane};
 use crate::help::Help;
 use crate::input::{Dispatcher, Key, Lookup};
@@ -774,14 +776,18 @@ impl Session {
         }
 
         // a click on a line of the Git panel: that pane takes focus and the line under the
-        // mouse is selected; a double click opens it, as <Enter> does. The wheel and a drag are
-        // left to the panel below.
+        // mouse is selected. A log line is asked about at once, as its actions are the only
+        // thing a click there can do; elsewhere a double click opens it, as <Enter> does.
         if kind == MouseKind::Press
             && let MouseTarget::GitRow { pane, line } = target
         {
             self.dispatcher.cancel();
             if let Some(panel) = &mut self.git_panel {
                 panel.click(pane, line);
+            }
+            if pane == Pane::Log {
+                self.git_action(GitAction::Open);
+                return;
             }
             if is_double_click {
                 self.git_action(GitAction::Open);
@@ -1747,16 +1753,30 @@ impl Session {
             return;
         }
         self.close_popup();
-        if operation == merge::Operation::Merge {
-            if let Some(message) = merge::merge_message(&root) {
-                self.commit.suggest_message(message);
+        match operation {
+            merge::Operation::Merge => {
+                if let Some(message) = merge::merge_message(&root) {
+                    self.commit.suggest_message(message);
+                }
+                self.editor.show_message(
+                    "All conflicts are resolved: commit to finish the merge".to_string(),
+                );
+                self.toggle_commit();
             }
-            self.editor
-                .show_message("All conflicts are resolved: commit to finish the merge".to_string());
-            self.toggle_commit();
-        } else {
-            self.editor
-                .show_message("All conflicts are resolved".to_string());
+            merge::Operation::Revert => {
+                // a revert yked applied is not committed by git: the Commit window does it
+                if let Some(message) = history::finish_revert(&root) {
+                    self.commit.suggest_message(message);
+                }
+                self.editor.show_message(
+                    "All conflicts are resolved: commit to finish the revert".to_string(),
+                );
+                self.toggle_commit();
+            }
+            _ => {
+                self.editor
+                    .show_message("All conflicts are resolved".to_string());
+            }
         }
     }
 
@@ -2015,10 +2035,11 @@ impl Session {
             GitAction::StopFilter { is_kept } => panel.stop_filter(is_kept),
             GitAction::Backspace => panel.backspace(),
             GitAction::TagCommit => self.tag_commit(),
+            GitAction::ForcePush => self.ask_force_push(),
             GitAction::Close => self.focus = Focus::Editor,
             GitAction::Open => match panel.pane {
                 Pane::Branches => self.open_branch_actions(),
-                Pane::Log => panel.pane = Pane::Files,
+                Pane::Log => self.open_commit_actions(),
                 Pane::Files => self.open_commit_file_diff(),
             },
         }
@@ -2046,6 +2067,48 @@ impl Session {
                 }
             }
             Err(error) => self.editor.show_message(format!("Branches: {error}")),
+        }
+    }
+
+    /// `P` in the Git panel: Force Push, asked about first: what the others put on the remote
+    /// while we weren't looking goes.
+    fn ask_force_push(&mut self) {
+        let Some(root) = self.git_root().map(Path::to_path_buf) else {
+            self.editor
+                .show_message("Force Push: not in a git repository".to_string());
+            return;
+        };
+        match branch_popup(&root) {
+            Ok(mut popup) => {
+                popup.opened_over_a_list();
+                popup.confirm(
+                    "Force Push overwrites the remote: its new commits go. Do it?".to_string(),
+                    Request::Remote(Operation::ForcePush),
+                );
+                self.open_popup(Popup::Branches(popup));
+            }
+            Err(error) => self.editor.show_message(format!("Force Push: {error}")),
+        }
+    }
+
+    /// `<CR>` on a commit line of the Git panel's Log, or a click on it: its actions in the
+    /// Branches popup.
+    fn open_commit_actions(&mut self) {
+        let (Some(root), Some(commit)) = (
+            self.git_root().map(Path::to_path_buf),
+            self.git_panel.as_ref().and_then(GitPanel::selected_commit),
+        ) else {
+            return;
+        };
+        let (hash, subject) = (commit.hash.clone(), commit.subject.clone());
+        // only the branch's last commit can be taken off it, and the log may be out of date
+        let is_head = git::head(&root).is_ok_and(|head| head == hash);
+        match branch_popup(&root) {
+            Ok(mut popup) => {
+                popup.open_commit(&hash, &subject, is_head);
+                self.open_popup(Popup::Branches(popup));
+            }
+            Err(error) => self.editor.show_message(format!("Commit: {error}")),
         }
     }
 
@@ -2128,6 +2191,8 @@ impl Session {
             Request::RemoveRemote { name } => {
                 remotes::remove(&root, name).map_err(BranchError::Failed)
             }
+            Request::UndoCommit { hash } => history::undo_last(&root, hash),
+            Request::RevertCommit { hash } => history::revert(&root, hash),
             Request::SetRemoteUrl { name, url } => {
                 remotes::set_url(&root, name, url).map_err(BranchError::Failed)
             }
@@ -2144,6 +2209,7 @@ impl Session {
             Some(Popup::Branches(branches)) => branches.current().to_string(),
             _ => String::new(),
         };
+        let is_revert = result.is_ok() && matches!(request, Request::RevertCommit { .. });
         let message = match (result, request) {
             (Err(BranchError::LocalChanges), Request::Checkout(target)) => {
                 let question = format!(
@@ -2171,6 +2237,13 @@ impl Session {
             (Ok(()), request) => done_message(&request, &current),
         };
         self.close_popup();
+        if is_revert {
+            // git applied the opposite without committing it: the Commit window records it
+            if let Some(message) = history::finish_revert(&root) {
+                self.commit.suggest_message(message);
+            }
+            self.toggle_commit();
+        }
         self.editor.show_message(message);
     }
 
@@ -2402,7 +2475,22 @@ fn done_message(request: &Request, current: &str) -> String {
         Request::DeleteRemoteBranch { remote, branch } => {
             format!("Taking '{branch}' off '{remote}' started")
         }
+        Request::UndoCommit { hash } => format!(
+            "Undone: '{}' is off the branch and its changes are here again",
+            short(hash)
+        ),
+        Request::RevertCommit { hash } => {
+            format!(
+                "Reverted '{}': its opposite is ready to commit",
+                short(hash)
+            )
+        }
     }
+}
+
+/// `hash` as the message line shows it.
+fn short(hash: &str) -> &str {
+    &hash[..hash.len().min(8)]
 }
 
 /// `path` as shown in titles: from the repository's top folder.
@@ -2842,6 +2930,62 @@ mod tests {
     }
 
     #[test]
+    fn an_undone_commit_and_a_deleted_file_leave_the_commit_window() {
+        let dir = crate::testing::git_repository("commit-undone-deleted", &[("a.txt", "a\n")]);
+        let editor = Editor::for_test(Buffer::default());
+        let mut session = Session::new(editor)
+            .with_project(ProjectTree::open(&dir).unwrap())
+            .with_git();
+        session.wait_for_background();
+        let type_keys = |session: &mut Session, notation: &str| {
+            for key in keys(notation) {
+                session.handle_key(key);
+            }
+        };
+        let listed = |session: &Session| -> Vec<String> {
+            session
+                .commit_panel()
+                .unwrap()
+                .rows()
+                .iter()
+                .map(|change| {
+                    change
+                        .path
+                        .file_name()
+                        .unwrap()
+                        .to_string_lossy()
+                        .into_owned()
+                })
+                .collect()
+        };
+
+        // a new file made in the Project tree, committed, and that commit undone in the Git panel
+        type_keys(&mut session, "anew.txt<CR>");
+        type_keys(&mut session, " gcj <Tab>the bad one<C-c>");
+        session.wait_for_background();
+        assert_eq!(git::last_message(&dir).as_deref(), Some("the bad one"));
+        type_keys(&mut session, " gg<CR><CR><Esc>");
+        session.wait_for_background();
+        assert_eq!(git::last_message(&dir).as_deref(), Some("start"));
+
+        // undone, its changes come back: the file is offered for a commit
+        type_keys(&mut session, " gc");
+        assert_eq!(listed(&session), ["new.txt"]);
+        // deleted in the Project tree, so nothing of it is left
+        type_keys(&mut session, "<Esc> ed<CR>");
+        assert!(!dir.join("new.txt").exists(), "the tree deleted it");
+        session.wait_for_background();
+
+        type_keys(&mut session, " gc");
+        assert_eq!(
+            listed(&session),
+            Vec::<String>::new(),
+            "a file that is not there is not offered"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn the_diff_viewer_opens_from_the_editor_and_the_commit_dialog() {
         let dir = crate::testing::git_repository("diff-view", &[("a.txt", "one\ntwo\n")]);
         std::fs::write(dir.join("b.txt"), "new\n").unwrap();
@@ -2915,7 +3059,7 @@ mod tests {
         assert_eq!(selected(&session), "second");
 
         // a commit's file, then its diff in that commit; q comes back to the panel
-        type_keys(&mut session, "<CR><CR>");
+        type_keys(&mut session, "<Tab><CR>");
         let view = session.diff_view().unwrap();
         assert_eq!(view.title, "a.txt");
         assert_eq!(view.old_side(0).unwrap().text, "one");
@@ -3286,6 +3430,137 @@ mod tests {
     }
 
     #[test]
+    fn force_push_from_the_panel_asks_first_and_then_sends_the_branch() {
+        let (dir, _theirs) = crate::testing::git_repository_with_remote("panel-force-push");
+        let bare = dir.with_extension("remote.git");
+        std::fs::write(dir.join("a.txt"), "1\n2\n3\nmine\n").unwrap();
+        crate::testing::commit_all(&dir, "mine");
+        let editor = Editor::for_test(Buffer::default());
+        let mut session = Session::new(editor)
+            .with_project(ProjectTree::open(&dir).unwrap())
+            .with_git();
+        session.wait_for_background();
+        let subjects = || {
+            let said = crate::git::run(&bare, &["log", "--format=%s"]).unwrap();
+            String::from_utf8(said).unwrap()
+        };
+        // `P` asks first, and <Esc> says no: the remote keeps what it has
+        for key in keys(" ggP<Esc>") {
+            session.handle_key(key);
+        }
+        assert!(session.popup().is_none(), "one <Esc> is back at the panel");
+        assert!(!subjects().contains("mine"), "nothing was sent");
+        for key in keys("P<CR>") {
+            session.handle_key(key);
+        }
+        session.wait_for_background();
+        assert!(subjects().contains("mine"), "{}", subjects());
+        crate::testing::clean_up_remote(&dir);
+    }
+
+    #[test]
+    fn clicking_a_panel_operation_picks_it_and_runs_nothing() {
+        use MouseKind::*;
+        let dir = crate::testing::git_repository("panel-click-operation", &[("a.txt", "1\n")]);
+        let editor = Editor::for_test(Buffer::default());
+        let mut session = Session::new(editor)
+            .with_project(ProjectTree::open(&dir).unwrap())
+            .with_git();
+        session.wait_for_background();
+        for key in keys(" gg<Tab><Tab>") {
+            session.handle_key(key);
+        }
+        session.handle_mouse(
+            Press,
+            MouseTarget::GitRow {
+                pane: Pane::Branches,
+                line: 0,
+            },
+            Instant::now(),
+            10,
+        );
+        assert!(session.popup().is_none(), "an operation waits for <Enter>");
+        assert_eq!(
+            session.git_panel().unwrap().branches.selected_row(),
+            Some(Row::Operation(Operation::Update)),
+            "the line under the mouse is picked all the same"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn undoing_the_last_commit_from_the_log_keeps_its_changes() {
+        let dir = crate::testing::git_repository("undo-from-log", &[("a.txt", "1\n")]);
+        std::fs::write(dir.join("a.txt"), "1\n2\n").unwrap();
+        crate::testing::commit_all(&dir, "added a line");
+        let editor = Editor::for_test(Buffer::default());
+        let mut session = Session::new(editor)
+            .with_project(ProjectTree::open(&dir).unwrap())
+            .with_git();
+        session.wait_for_background();
+        // the panel opens on the Log; Enter asks about the commit under its cursor, Enter again
+        // takes Undo
+        for key in keys(" gg<CR><CR>") {
+            session.handle_key(key);
+        }
+        let subject = subject_of_head(&dir);
+        assert_eq!(subject, "start", "the commit is off the branch");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("a.txt")).unwrap(),
+            "1\n2\n",
+            "its changes are here again"
+        );
+        assert!(session.git_panel().is_some(), "the panel stays open");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn reverting_a_commit_from_the_log_leaves_it_to_be_committed() {
+        let dir = crate::testing::git_repository("revert-from-log", &[("a.txt", "1\n")]);
+        std::fs::write(dir.join("a.txt"), "1\n2\n").unwrap();
+        crate::testing::commit_all(&dir, "added a line");
+        std::fs::write(dir.join("b.txt"), "b\n").unwrap();
+        crate::git::run(&dir, &["add", "b.txt"]).unwrap();
+        crate::testing::commit_all(&dir, "and a file");
+        let editor = Editor::for_test(Buffer::default());
+        let mut session = Session::new(editor)
+            .with_project(ProjectTree::open(&dir).unwrap())
+            .with_git();
+        session.wait_for_background();
+        // one line down: the older commit, which can only be reverted
+        for key in keys(" ggj<CR><CR>") {
+            session.handle_key(key);
+        }
+        assert_eq!(subject_of_head(&dir), "and a file", "nothing was committed");
+        assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "1\n");
+        assert_eq!(std::fs::read_to_string(dir.join("b.txt")).unwrap(), "b\n");
+        // the Commit window is open with the change ticked and git's own message ready
+        let panel = session.commit_panel().unwrap();
+        assert_eq!(panel.rows().len(), 1, "the reverted file is offered");
+        assert!(
+            panel
+                .message_box()
+                .text()
+                .starts_with("Revert \"added a line\""),
+            "{}",
+            panel.message_box().text()
+        );
+        // and it is the Commit window that makes the commit
+        for key in keys("<C-c>") {
+            session.handle_key(key);
+        }
+        session.wait_for_background();
+        assert_eq!(subject_of_head(&dir), "Revert \"added a line\"");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The last commit's subject, as git has it.
+    fn subject_of_head(dir: &std::path::Path) -> String {
+        let one = crate::git::run(dir, &["log", "-1", "--format=%s"]).unwrap();
+        String::from_utf8(one).unwrap().trim().to_string()
+    }
+
+    #[test]
     fn one_esc_from_typing_a_new_name_is_back_at_the_panel() {
         fn type_keys(session: &mut Session, notation: &str) {
             for key in keys(notation) {
@@ -3347,7 +3622,7 @@ mod tests {
     }
 
     #[test]
-    fn clicking_a_panel_commit_selects_it_and_a_double_click_shows_its_files() {
+    fn clicking_a_panel_commit_selects_it_and_asks_what_to_do_with_it() {
         use MouseKind::*;
         let dir = crate::testing::git_repository("panel-click-log", &[("a.txt", "1\n")]);
         std::fs::write(dir.join("a.txt"), "2\n").unwrap();
@@ -3360,21 +3635,38 @@ mod tests {
         for key in keys(" gg") {
             session.handle_key(key);
         }
-        let commit = |line| MouseTarget::GitRow {
-            pane: Pane::Log,
-            line,
-        };
         let start = Instant::now();
-        session.handle_mouse(Press, commit(1), start, 10);
+        session.handle_mouse(
+            Press,
+            MouseTarget::GitRow {
+                pane: Pane::Log,
+                line: 1,
+            },
+            start,
+            10,
+        );
         let panel = session.git_panel().unwrap();
         assert_eq!(
             (panel.selected(), panel.pane),
             (1, Pane::Log),
             "under the mouse"
         );
-        // a second press in the same place: the double click opens it, as <Enter> does
-        session.handle_mouse(Press, commit(1), start + Duration::from_millis(50), 10);
-        assert_eq!(session.git_panel().unwrap().pane, Pane::Files);
+        // the older commit: one line down, and only Revert is offered there
+        let Some(Popup::Branches(popup)) = session.popup() else {
+            panic!("the click asked what to do with the commit");
+        };
+        assert!(matches!(
+            popup.stage(),
+            crate::branches::Stage::Commands {
+                target: crate::branches::Target::Commit,
+                ..
+            }
+        ));
+        assert_eq!(
+            popup.command_labels(crate::branches::Target::Commit).len(),
+            1,
+            "an older commit is only reverted"
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 

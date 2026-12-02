@@ -2412,6 +2412,9 @@ mod tests {
         std::fs::create_dir_all(root.join("docs")).unwrap();
         std::fs::write(root.join("docs/guide.md"), "# Guide\n").unwrap();
         std::fs::write(root.join("notes.txt"), "note\n").unwrap();
+        // the project works with canonical paths, and a temp folder can be a symlink: on macOS
+        // it is /var/folders/… where the real path is /private/var/folders/…
+        let root = root.canonicalize().unwrap();
         let editor = Editor::for_test(Buffer::default());
         let mut session = Session::new(editor).with_project(ProjectTree::open(&root).unwrap());
         for key in keys(notation) {
@@ -3835,11 +3838,17 @@ mod tests {
     #[test]
     fn links_open_only_web_pages_and_files_inside_the_project() {
         let base = std::env::temp_dir().join(format!("yked-unsafe-links-{}", std::process::id()));
+        std::fs::create_dir_all(base.join("project/docs")).unwrap();
+        let base = base.canonicalize().unwrap();
         let dir = base.join("project");
-        std::fs::create_dir_all(dir.join("docs")).unwrap();
         std::fs::write(base.join("outside.md"), "secret\n").unwrap();
         std::fs::write(dir.join("top.md"), "# Top\n").unwrap();
-        let page = "[a](evil://x) [b](file:///etc/hostname) [c](/etc/hostname) [d](../../outside.md) [e](../top.md)\n";
+        // the absolute path outside the project is a file that exists on every system, so the
+        // answer is "outside the project" and not "there is no such file"
+        let outside = base.join("outside.md").display().to_string();
+        let page = format!(
+            "[a](evil://x) [b](file:///etc/hostname) [c]({outside}) [d](../../outside.md) [e](../top.md)\n"
+        );
         std::fs::write(dir.join("docs/a.md"), page).unwrap();
         let editor = Editor::for_test(Buffer::open(&dir.join("docs/a.md")).unwrap());
         let mut session = Session::new(editor).with_project(ProjectTree::open(&dir).unwrap());
@@ -3891,6 +3900,7 @@ mod tests {
     fn links_on_a_markdown_preview_open_pages_headings_and_files() {
         let dir = std::env::temp_dir().join(format!("yked-links-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
+        let dir = dir.canonicalize().unwrap();
         let page = "[site](https://x.dev) [b](b.md) [down](#usage)\n\n## Usage\n\ntext\n";
         std::fs::write(dir.join("a.md"), page).unwrap();
         std::fs::write(dir.join("b.md"), "# B\n").unwrap();

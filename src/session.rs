@@ -87,6 +87,12 @@ pub enum MouseTarget {
         vertical: bool,
         at: u16,
     },
+    /// The Git panel's divider between the Log and the pane on `divider`'s side, or the column
+    /// a drag of it has reached.
+    GitEdge {
+        divider: crate::git_panel::Divider,
+        at: u16,
+    },
     /// A file in the Commit dialog, or its checkbox.
     CommitFile {
         row: usize,
@@ -130,6 +136,8 @@ pub struct Session {
     followed: Option<PathBuf>,
     /// The window whose edge (left when true, otherwise top) is being dragged.
     resizing_window: Option<(WindowId, bool)>,
+    /// The Git panel's divider being dragged, and which side of the Log it is.
+    resizing_git: Option<crate::git_panel::Divider>,
     /// The last press, to tell a double click.
     last_press: Option<(Instant, MouseTarget)>,
     /// Keys since the editor was last idle in Normal mode, each marked if it was a count digit.
@@ -183,6 +191,7 @@ impl Session {
             open_url: open_in_browser,
             followed: None,
             resizing_window: None,
+            resizing_git: None,
             last_press: None,
             recording: Vec::new(),
             recording_revision: 0,
@@ -688,6 +697,11 @@ impl Session {
         self.resizing_window
     }
 
+    /// The Git panel's divider being dragged, if any.
+    pub fn resizing_git(&self) -> Option<crate::git_panel::Divider> {
+        self.resizing_git
+    }
+
     /// A mouse event over `target`; `text_height` is how many lines of text are shown.
     pub fn handle_mouse(
         &mut self,
@@ -718,6 +732,33 @@ impl Session {
         }
         if self.popup.is_some() {
             self.popup_mouse(kind, target, now);
+            return;
+        }
+        // a press on one of the Git panel's dividers grabs it; the drag that follows moves it,
+        // wherever the mouse goes
+        if kind == MouseKind::Press
+            && let MouseTarget::GitEdge { divider, .. } = target
+        {
+            self.dispatcher.cancel();
+            self.resizing_git = Some(divider);
+            return;
+        }
+        if self.resizing_git.is_some() {
+            match (kind, target) {
+                (
+                    MouseKind::Drag,
+                    MouseTarget::GitEdge {
+                        divider: grabbed,
+                        at,
+                    },
+                ) if Some(grabbed) == self.resizing_git => {
+                    if let Some(panel) = &mut self.git_panel {
+                        panel.drag_divider(grabbed, at);
+                    }
+                }
+                (MouseKind::Release, _) => self.resizing_git = None,
+                _ => {}
+            }
             return;
         }
         if let Some(view) = &mut self.merge_view {
@@ -849,6 +890,7 @@ impl Session {
             self.drag_anchor = None;
             self.is_resizing_tree = false;
             self.resizing_window = None;
+            self.resizing_git = None;
         }
         if kind == MouseKind::Press {
             // a double click ends the run, so a third press starts over
@@ -2358,6 +2400,7 @@ mod tests {
     use super::*;
     use crate::branches::Row;
     use crate::editor::Layout;
+    use crate::git_panel::Divider;
     use crate::input::Key;
     use crate::testing::{assert_normal, keys};
     use crate::text::{Buffer, Position};
@@ -3115,6 +3158,104 @@ mod tests {
         let at_head = git::run(&dir, &["show", "HEAD:f.txt"]).unwrap();
         assert_eq!(String::from_utf8(at_head).unwrap(), "1\nTWO\n3\n");
         assert_eq!(std::fs::read_to_string(dir.join("f.txt")).unwrap(), edited);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn dragging_a_git_panel_divider_resizes_its_panes() {
+        use MouseKind::*;
+        let dir = crate::testing::git_repository("panel-drag", &[("a.txt", "1\n")]);
+        let editor = Editor::for_test(Buffer::default());
+        let mut session = Session::new(editor)
+            .with_project(ProjectTree::open(&dir).unwrap())
+            .with_git();
+        session.wait_for_background();
+        for key in keys(" gg") {
+            session.handle_key(key);
+        }
+        assert_eq!(session.git_panel().unwrap().widths(), (30, 44));
+        let start = Instant::now();
+        let right = Divider::Right;
+        let left = Divider::Left;
+        // a usual terminal: 78 columns between the panel's borders
+        session.handle_mouse(
+            Press,
+            MouseTarget::GitEdge {
+                divider: right,
+                at: 60,
+            },
+            start,
+            10,
+        );
+        session.handle_mouse(
+            Drag,
+            MouseTarget::GitEdge {
+                divider: right,
+                at: 60,
+            },
+            start,
+            10,
+        );
+        session.handle_mouse(
+            Release,
+            MouseTarget::GitEdge {
+                divider: right,
+                at: 60,
+            },
+            start,
+            10,
+        );
+        assert_eq!(
+            session.git_panel().unwrap().widths(),
+            (30, 18),
+            "the Details pane follows the mouse"
+        );
+        session.handle_mouse(
+            Press,
+            MouseTarget::GitEdge {
+                divider: left,
+                at: 45,
+            },
+            start,
+            10,
+        );
+        session.handle_mouse(
+            Drag,
+            MouseTarget::GitEdge {
+                divider: left,
+                at: 45,
+            },
+            start,
+            10,
+        );
+        session.handle_mouse(
+            Release,
+            MouseTarget::GitEdge {
+                divider: left,
+                at: 45,
+            },
+            start,
+            10,
+        );
+        assert_eq!(
+            session.git_panel().unwrap().widths(),
+            (38, 18),
+            "the Log keeps its columns"
+        );
+        session.handle_mouse(
+            Drag,
+            MouseTarget::GitEdge {
+                divider: left,
+                at: 5,
+            },
+            start,
+            10,
+        );
+        assert_eq!(
+            session.git_panel().unwrap().widths(),
+            (38, 18),
+            "a drag that did not start on a divider moves nothing"
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 

@@ -4,6 +4,8 @@
 use std::cell::Cell;
 use std::path::{Path, PathBuf};
 
+use ratatui::layout::Rect;
+
 use crate::branches::{Branches, Row};
 use crate::git::graph::{self, Cell as GraphCell};
 use crate::git::log::{self, Commit};
@@ -19,6 +21,30 @@ pub enum Pane {
     Log,
     Files,
 }
+
+/// Which side of the Log a drag moves its divider to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Divider {
+    /// Between the Branches pane and the Log.
+    Left,
+    /// Between the Log and the commit's files.
+    Right,
+}
+
+/// The panes' widths as the panel opens; the Log takes the rest, and a drag changes them.
+const BRANCHES_WIDTH: u16 = 30;
+const DETAILS_WIDTH: u16 = 44;
+/// The least a dragged pane may be narrowed to, and what the Log keeps in between.
+const MIN_PANE_WIDTH: u16 = 10;
+const MIN_LOG_WIDTH: u16 = 20;
+/// Where the panes are until the panel is first drawn: a usual terminal's, less the border,
+/// the pane headers and the hint line.
+const FIRST_PANES_AREA: Rect = Rect {
+    x: 1,
+    y: 1,
+    width: 78,
+    height: 19,
+};
 
 /// The selected commit: its whole message and the files it changed.
 pub struct Details {
@@ -53,6 +79,10 @@ pub struct GitPanel {
     file: usize,
     /// The first log row shown; drawing keeps the selection in view.
     pub top: Cell<usize>,
+    /// The Branches and Files panes' widths; the Log takes the rest.
+    widths: (u16, u16),
+    /// Where the three panes were drawn, so a drag of a divider works in screen columns.
+    pub panes_area: Cell<Rect>,
     /// What the log was read at (branch, commit, ahead, behind), to know when to read again.
     pub read_at: String,
 }
@@ -82,10 +112,44 @@ impl GitPanel {
             details: None,
             file: 0,
             top: Cell::new(0),
+            widths: (BRANCHES_WIDTH, DETAILS_WIDTH),
+            panes_area: Cell::new(FIRST_PANES_AREA),
             read_at: String::new(),
         };
         panel.reload()?;
         Ok(panel)
+    }
+
+    /// The Branches and Files panes' widths; the Log takes the rest.
+    pub fn widths(&self) -> (u16, u16) {
+        self.widths
+    }
+
+    /// A drag moves `divider` to the mouse column. Neither the dragged pane nor the Log may
+    /// go under their minimum, so the drag stops at the limit.
+    pub fn drag_divider(&mut self, divider: Divider, at: u16) {
+        let area = self.panes_area.get();
+        let (branches, details) = self.widths;
+        // the other pane and the Log keep their columns
+        let other = if divider == Divider::Left {
+            details
+        } else {
+            branches
+        };
+        let widest = area.width.saturating_sub(2 + MIN_LOG_WIDTH + other);
+        if widest < MIN_PANE_WIDTH {
+            return;
+        }
+        let width = match divider {
+            Divider::Left => at.saturating_sub(area.x),
+            Divider::Right => (area.x + area.width).saturating_sub(at + 1),
+        }
+        .clamp(MIN_PANE_WIDTH, widest);
+        self.widths = if divider == Divider::Left {
+            (width, details)
+        } else {
+            (branches, width)
+        };
     }
 
     /// Reads branches, tags, remotes and log again (after a commit, checkout, fetch ...);
@@ -376,6 +440,36 @@ impl GitPanel {
 mod tests {
     use super::*;
     use crate::testing::{commit_all, git_repository};
+
+    #[test]
+    fn dragging_a_divider_resizes_the_panes_and_leaves_the_log_room() {
+        let dir = git_repository("panel-widths", &[("a.txt", "1\n")]);
+        let mut panel = GitPanel::open(&dir, None).unwrap();
+        panel.panes_area.set(Rect::new(1, 1, 100, 20));
+        assert_eq!(panel.widths(), (30, 44), "as they start");
+
+        // the dragged pane ends at the mouse column
+        panel.drag_divider(Divider::Left, 33);
+        assert_eq!(panel.widths(), (32, 44));
+        // ... but not past what leaves the Log its minimum
+        panel.drag_divider(Divider::Left, 99);
+        assert_eq!(panel.widths(), (34, 44));
+        // ... nor narrower than the pane can be read in
+        panel.drag_divider(Divider::Left, 0);
+        assert_eq!(panel.widths(), (10, 44));
+
+        // the right divider: the Details pane starts after it
+        panel.drag_divider(Divider::Right, 1);
+        assert_eq!(panel.widths(), (10, 68), "the Log keeps 20 columns");
+        panel.drag_divider(Divider::Left, 40);
+        assert_eq!(panel.widths(), (10, 68), "no room left to take");
+
+        // too narrow for both minimums: the panes stay as they are
+        panel.panes_area.set(Rect::new(0, 0, 30, 20));
+        panel.drag_divider(Divider::Right, 29);
+        assert_eq!(panel.widths(), (10, 68));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn the_log_selects_commits_shows_their_files_and_filters() {

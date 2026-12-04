@@ -19,6 +19,9 @@ pub struct Language {
     /// When two rules match the same text, whether the later one wins. Grammars written for
     /// Neovim expect this; the others expect the first rule to win, as tree-sitter's tools do.
     pub later_rules_win: bool,
+    /// How `gc` comments a line out, as Neovim's 'commentstring': the text around `%s`
+    /// (`// %s`); empty when the language has no comments.
+    pub comment: &'static str,
 }
 
 impl Language {
@@ -56,6 +59,7 @@ pub fn all() -> Vec<Language> {
             highlights: &[tree_sitter_rust::HIGHLIGHTS_QUERY],
             injections: "",
             later_rules_win: false,
+            comment: "// %s",
         },
         #[cfg(feature = "lang-go")]
         Language {
@@ -66,6 +70,7 @@ pub fn all() -> Vec<Language> {
             highlights: &[tree_sitter_go::HIGHLIGHTS_QUERY],
             injections: "",
             later_rules_win: false,
+            comment: "// %s",
         },
         #[cfg(feature = "lang-python")]
         Language {
@@ -76,6 +81,7 @@ pub fn all() -> Vec<Language> {
             highlights: &[tree_sitter_python::HIGHLIGHTS_QUERY],
             injections: "",
             later_rules_win: false,
+            comment: "# %s",
         },
         #[cfg(feature = "lang-javascript")]
         Language {
@@ -89,6 +95,7 @@ pub fn all() -> Vec<Language> {
             ],
             injections: "",
             later_rules_win: false,
+            comment: "// %s",
         },
         #[cfg(feature = "lang-typescript")]
         Language {
@@ -102,6 +109,7 @@ pub fn all() -> Vec<Language> {
             ],
             injections: "",
             later_rules_win: false,
+            comment: "// %s",
         },
         #[cfg(feature = "lang-typescript")]
         Language {
@@ -116,6 +124,7 @@ pub fn all() -> Vec<Language> {
             ],
             injections: "",
             later_rules_win: false,
+            comment: "// %s",
         },
         #[cfg(feature = "lang-json")]
         Language {
@@ -126,6 +135,7 @@ pub fn all() -> Vec<Language> {
             highlights: &[tree_sitter_json::HIGHLIGHTS_QUERY],
             injections: "",
             later_rules_win: false,
+            comment: "",
         },
         #[cfg(feature = "lang-toml")]
         Language {
@@ -136,6 +146,7 @@ pub fn all() -> Vec<Language> {
             highlights: &[tree_sitter_toml_ng::HIGHLIGHTS_QUERY],
             injections: "",
             later_rules_win: false,
+            comment: "# %s",
         },
         #[cfg(feature = "lang-bash")]
         Language {
@@ -146,6 +157,7 @@ pub fn all() -> Vec<Language> {
             highlights: &[tree_sitter_bash::HIGHLIGHT_QUERY],
             injections: "",
             later_rules_win: false,
+            comment: "# %s",
         },
         #[cfg(feature = "lang-yaml")]
         Language {
@@ -156,6 +168,7 @@ pub fn all() -> Vec<Language> {
             highlights: &[tree_sitter_yaml::HIGHLIGHTS_QUERY],
             injections: "",
             later_rules_win: true,
+            comment: "# %s",
         },
         #[cfg(feature = "lang-markdown")]
         Language {
@@ -166,6 +179,7 @@ pub fn all() -> Vec<Language> {
             highlights: &[tree_sitter_md::HIGHLIGHT_QUERY_BLOCK],
             injections: tree_sitter_md::INJECTION_QUERY_BLOCK,
             later_rules_win: false,
+            comment: "<!-- %s -->",
         },
         // the text inside Markdown blocks (emphasis, `code`, links); only ever injected
         #[cfg(feature = "lang-markdown")]
@@ -177,6 +191,7 @@ pub fn all() -> Vec<Language> {
             highlights: &[tree_sitter_md::HIGHLIGHT_QUERY_INLINE],
             injections: tree_sitter_md::INJECTION_QUERY_INLINE,
             later_rules_win: false,
+            comment: "",
         },
         #[cfg(feature = "lang-html")]
         Language {
@@ -187,6 +202,7 @@ pub fn all() -> Vec<Language> {
             highlights: &[tree_sitter_html::HIGHLIGHTS_QUERY],
             injections: tree_sitter_html::INJECTIONS_QUERY,
             later_rules_win: false,
+            comment: "<!-- %s -->",
         },
         #[cfg(feature = "lang-css")]
         Language {
@@ -197,6 +213,7 @@ pub fn all() -> Vec<Language> {
             highlights: &[tree_sitter_css::HIGHLIGHTS_QUERY],
             injections: "",
             later_rules_win: false,
+            comment: "/* %s */",
         },
     ]
     .into()

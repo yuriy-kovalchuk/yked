@@ -1,5 +1,6 @@
 //! Operators, `p`/`P` and Visual-mode selection handling.
 
+use super::edit::swap_case;
 use super::{Editor, Flash};
 use crate::text::{Cursor, Position};
 use crate::vim::register::Register;
@@ -160,10 +161,38 @@ impl Editor {
             let line = self.view.cursor.pos.line + usize::from(!before);
             self.insert_lines(line, &text);
         } else {
-            let Position { line, col } = self.view.cursor.pos;
-            let after_cursor = !before && self.doc.buffer.line_len(line) > 0;
-            self.insert_chars(Position::new(line, col + usize::from(after_cursor)), &text);
+            self.put_chars(&text, before);
         }
+    }
+
+    /// Text pasted into the terminal, as Neovim takes it: typed as-is in Insert mode (no
+    /// autoindent), put after the cursor in Normal mode, in place of the selection in Visual.
+    pub(super) fn paste(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        match self.mode {
+            // its own undo step, apart from the typing before and after it, as in Neovim
+            Mode::Insert => {
+                self.doc.buffer.commit_change(self.view.change_start);
+                self.view.change_start = self.view.cursor.pos;
+                self.insert(text);
+                self.view.auto_indent_line = None;
+                self.doc.buffer.commit_change(self.view.change_start);
+            }
+            Mode::Command => self
+                .command_line
+                .extend(text.chars().filter(|&c| c != '\n')),
+            // `P`'s way, so the clipboard keeps the pasted text rather than the replaced one
+            mode if mode.is_visual() => self.replace_selection(text, false, true),
+            _ => self.put_chars(text, false),
+        }
+    }
+
+    fn put_chars(&mut self, text: &str, before: bool) {
+        let Position { line, col } = self.view.cursor.pos;
+        let after_cursor = !before && self.doc.buffer.line_len(line) > 0;
+        self.insert_chars(Position::new(line, col + usize::from(after_cursor)), text);
     }
 
     /// `cw` on a word changes to its end and keeps the space after it, as in vim.
@@ -212,6 +241,10 @@ impl Editor {
         match (operator, range) {
             (Operator::Indent, _) => self.shift_lines(range, false),
             (Operator::Outdent, _) => self.shift_lines(range, true),
+            (Operator::Lowercase, _) => self.map_chars(range, |c| c.to_lowercase().collect()),
+            (Operator::Uppercase, _) => self.map_chars(range, |c| c.to_uppercase().collect()),
+            (Operator::SwapCase, _) => self.map_chars(range, swap_case),
+            (Operator::Comment, _) => self.toggle_comment(range),
             (Operator::Yank, Range::Chars { start, .. }) => self.place_cursor(start),
             (Operator::Yank, Range::Lines { first, .. }) => {
                 self.place_cursor(Position::new(first, self.view.cursor.pos.col));
@@ -385,7 +418,38 @@ impl Editor {
 
 #[cfg(test)]
 mod tests {
-    use crate::testing::assert_normal;
+    use crate::testing::{assert_normal, type_keys};
+    use crate::vim::Mode;
+
+    #[test]
+    fn case_operators_take_a_motion_a_text_object_or_lines() {
+        assert_normal(&[
+            ("|abc def", "gUiw", "|ABC def"),
+            ("a|bc def", "gUw", "a|BC def"),
+            ("|ABC Def", "guiw", "|abc Def"),
+            ("|aBc", "g~$", "|AbC"),
+            ("a|b\ncd\nef", "gUU", "|AB\ncd\nef"),
+            ("a|b\ncd\nef", "gUgU", "|AB\ncd\nef"),
+            ("|ab\ncd\nef", "2guu", "|ab\ncd\nef"),
+            ("|Ab\nCd\nef", "2guu", "|ab\ncd\nef"),
+            ("|ab cd", "g~~", "|AB CD"),
+            ("|abc def", "veU", "|ABC def"),
+            ("|ABC def", "veu", "|abc def"),
+            ("|abc def", "gUiw.", "|ABC def"),
+            ("|abc def", "gUiwwg~iw", "ABC |DEF"),
+        ]);
+    }
+
+    #[test]
+    fn keys_yked_lacks_take_their_char_and_change_nothing() {
+        for keys in ["qa", "@a", "ma", "'a", "`a", "d'a", "v'a<Esc>"] {
+            assert_eq!(
+                type_keys("|abc", keys),
+                ("|abc".to_string(), Mode::Normal),
+                "{keys}"
+            );
+        }
+    }
 
     #[test]
     fn delete_with_char_motions() {

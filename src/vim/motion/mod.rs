@@ -148,6 +148,19 @@ impl Motion {
         Some(Cursor::at(Position::new(target.line, col)))
     }
 
+    /// Whether moving with it is a jump, which `Ctrl+O` comes back from, as in vim.
+    pub fn is_jump(self) -> bool {
+        matches!(
+            self,
+            Motion::FirstLine
+                | Motion::LastLine
+                | Motion::SearchNext { .. }
+                | Motion::MatchingPair
+                | Motion::NextParagraph
+                | Motion::PrevParagraph
+        )
+    }
+
     pub fn kind(self, context: &MotionContext) -> MotionKind {
         match self {
             Motion::Up | Motion::Down | Motion::FirstLine | Motion::LastLine => {

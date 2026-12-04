@@ -128,7 +128,7 @@ impl Editor {
                 "Page: / search   gx follow a link   v y copy   <Tab> back to the text".to_string(),
             );
         } else {
-            self.show_message("<Tab> previews Markdown files only".to_string());
+            self.jump_forward();
         }
     }
 
@@ -356,10 +356,11 @@ mod tests {
         let mut editor = previewing(&["Title"]);
         type_keys(&mut editor, "<Tab>");
         assert!(!editor.is_previewing());
-        let mut text = Editor::for_test(Buffer::from_text("a"));
-        type_keys(&mut text, "<Tab>");
+        // on other files it is Ctrl+I, the key terminals send for it: forward in the jumps
+        let mut text = Editor::for_test(Buffer::from_text("a\nb"));
+        type_keys(&mut text, "G<C-o><Tab>");
         assert!(!text.is_previewing());
-        assert_eq!(text.status(), Some("<Tab> previews Markdown files only"));
+        assert_eq!(text.cursor().pos, Position::new(1, 0));
     }
 
     #[test]

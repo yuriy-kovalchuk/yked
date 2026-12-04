@@ -44,6 +44,9 @@ pub enum CharArgument {
     Register,
     /// `r{char}`.
     Replace,
+    /// A vim key yked doesn't have yet (`q{reg}`, `m{char}`): its char is skipped, so it is
+    /// never taken as a command, and the message says so.
+    Unsupported(&'static str),
 }
 
 /// Commands whose count means something other than "do it again".
@@ -53,6 +56,7 @@ pub enum CountedCommand {
     ToggleCase,
     /// `.`: a count replaces the repeated change's own.
     RepeatChange,
+    Scroll(crate::action::Scroll),
 }
 
 /// What a sequence of keys means in one mode.

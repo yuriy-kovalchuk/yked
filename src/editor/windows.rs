@@ -5,6 +5,7 @@
 use std::path::{Path, PathBuf};
 
 use super::document::{Document, View};
+use super::jumps::JumpList;
 use super::layout::{Area, Direction, Layout, WindowId};
 use super::{Editor, lines_label};
 use crate::text::{Buffer, Position};
@@ -22,6 +23,8 @@ pub struct Tab {
 pub struct Window {
     pub tabs: Vec<Tab>,
     pub active: usize,
+    /// Where `Ctrl+O` goes back to.
+    pub(super) jumps: JumpList,
 }
 
 /// What a window shows, for drawing it.
@@ -244,16 +247,16 @@ impl Editor {
             .find(|(_, doc)| doc.is_file(path))
             .map(|(id, _)| id);
         if let Some(id) = open {
-            let window = &self.windows[&self.active_window];
-            match window.tabs.iter().position(|tab| tab.doc == id) {
-                Some(index) => self.activate(self.active_window, index),
-                None => self.add_tab(id),
+            if id != self.doc_id {
+                self.record_jump();
             }
+            self.show_document(id);
             return;
         }
         match Buffer::open(path) {
             Ok(buffer) => {
                 let lines = lines_label(buffer.line_count());
+                self.record_jump();
                 self.open(buffer);
                 self.status = self
                     .status
@@ -261,6 +264,15 @@ impl Editor {
                     .or(Some(format!("\"{}\" {lines}", path.display())));
             }
             Err(error) => self.status = Some(format!("\"{}\": {error}", path.display())),
+        }
+    }
+
+    /// The window's tab on document `id`, or a new tab on it when the window has none.
+    pub(super) fn show_document(&mut self, id: DocumentId) {
+        let window = &self.windows[&self.active_window];
+        match window.tabs.iter().position(|tab| tab.doc == id) {
+            Some(index) => self.activate(self.active_window, index),
+            None => self.add_tab(id),
         }
     }
 
@@ -300,6 +312,9 @@ impl Editor {
         } else {
             (window.active + count - 1) % count
         };
+        if index != window.active {
+            self.record_jump();
+        }
         self.switch_tab(index);
     }
 
@@ -349,12 +364,15 @@ impl Editor {
             doc: tab.doc,
             view: tab.view.clone(),
         };
+        // the new window starts with this one's jumps, as in vim
+        let jumps = window.jumps.clone();
         let id = self.new_id();
         self.windows.insert(
             id,
             Window {
                 tabs: vec![copy],
                 active: 0,
+                jumps,
             },
         );
         self.layout.split(self.active_window, id, vertical);

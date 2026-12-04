@@ -1,8 +1,9 @@
-//! Line and char commands: new lines with autoindent, `J`, `~`, `r`.
+//! Line and char commands: new lines with autoindent, `J`, `~`, `r`, `gc` comments.
 
 use super::Editor;
+use crate::syntax::Language;
 use crate::text::Position;
-use crate::vim::{Mode, Range};
+use crate::vim::{Mode, Range, comment};
 
 impl Editor {
     /// Enter in Insert mode: the new line starts with the current line's indent, as with
@@ -150,7 +151,7 @@ impl Editor {
     }
 
     /// Rewrites each char of `range` (line breaks included) and leaves the cursor at its start.
-    fn map_chars(&mut self, range: Range, map: impl Fn(char) -> String) {
+    pub(super) fn map_chars(&mut self, range: Range, map: impl Fn(char) -> String) {
         let (start, end) = match range {
             Range::Chars { start, end } => (start, end),
             Range::Lines { first, last } => (
@@ -165,6 +166,33 @@ impl Editor {
             self.doc.buffer.insert(start, &mapped);
         }
         self.place_cursor(start);
+    }
+
+    /// `gc`: the lines `range` touches are commented out, or back in, in the file's style.
+    pub(super) fn toggle_comment(&mut self, range: Range) {
+        let style = self
+            .doc
+            .buffer
+            .path()
+            .and_then(Language::for_path)
+            .map_or("", |language| language.comment);
+        if style.is_empty() {
+            self.status = Some("No comment style is known for this file".to_string());
+            return;
+        }
+        let (first, last) = lines_of(range);
+        let lines: Vec<String> = (first..=last)
+            .map(|line| self.doc.buffer.line(line).to_string())
+            .collect();
+        let toggled = comment::toggle(&lines, style);
+        for (line, (old, new)) in (first..).zip(lines.iter().zip(toggled)) {
+            if *old != new {
+                let end = Position::new(line, self.doc.buffer.line_len(line));
+                self.doc.buffer.remove(Position::new(line, 0), end);
+                self.doc.buffer.insert(Position::new(line, 0), &new);
+            }
+        }
+        self.place_cursor(Position::new(first, self.view.cursor.pos.col));
     }
 
     fn indent_of(&self, line: usize) -> String {
@@ -241,7 +269,7 @@ fn lines_of(range: Range) -> (usize, usize) {
     }
 }
 
-fn swap_case(c: char) -> String {
+pub(super) fn swap_case(c: char) -> String {
     if c.is_lowercase() {
         c.to_uppercase().collect()
     } else if c.is_uppercase() {
@@ -253,8 +281,49 @@ fn swap_case(c: char) -> String {
 
 #[cfg(test)]
 mod tests {
-    use crate::testing::{assert_normal, editor_after};
+    use crate::testing::{assert_normal, editor_after, marked};
     use crate::text::{Buffer, Position};
+
+    /// The marked text after typing `keys` into `text` in a file called `name`.
+    fn in_file(name: &str, text: &str, keys: &str) -> String {
+        let (mut buffer, pos) = crate::testing::parse_marked(text);
+        buffer.set_path(std::path::PathBuf::from(name));
+        let editor = crate::editor::Editor::with_cursor(buffer, pos);
+        let mut session = crate::session::Session::new(editor);
+        for key in crate::testing::keys(keys) {
+            session.handle_key(key);
+        }
+        let editor = session.editor();
+        marked(editor.buffer(), editor.cursor().pos)
+    }
+
+    #[test]
+    fn gc_comments_lines_in_the_files_style_and_back() {
+        assert_eq!(
+            in_file("a.rs", "fn a() {\n  |b();\n}", "gcc"),
+            "fn a() {\n  |// b();\n}"
+        );
+        assert_eq!(in_file("a.rs", "  // |b();", "gcc"), "  b()|;");
+        assert_eq!(in_file("a.py", "|a\n  b\nc", "gcj"), "|# a\n#   b\nc");
+        assert_eq!(in_file("a.py", "|a\n  b\nc", "2gcc"), "|# a\n#   b\nc");
+        assert_eq!(in_file("a.py", "a\n|b\n\nc", "gcip"), "|# a\n# b\n\nc");
+        assert_eq!(in_file("a.html", "|<p>", "gcc"), "|<!-- <p> -->");
+        assert_eq!(in_file("a.rs", "a\n|b\nc", "Vkgc"), "|// a\n// b\nc");
+        assert_eq!(in_file("a.rs", "|a\nb", "gccj."), "// a\n|// b");
+        assert_eq!(in_file("a.rs", "|a", "gccu"), "|a");
+    }
+
+    #[test]
+    fn gc_says_so_when_the_file_has_no_comment_style() {
+        let mut buffer = Buffer::from_text("a");
+        buffer.set_path(std::path::PathBuf::from("a.json"));
+        let editor = editor_after(buffer, "gcc");
+        assert_eq!(editor.buffer().text(), "a");
+        assert_eq!(
+            editor.status(),
+            Some("No comment style is known for this file")
+        );
+    }
 
     #[test]
     fn line_ranges_are_replaced_as_one_undo_step() {

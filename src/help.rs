@@ -152,6 +152,32 @@ pub const SECTIONS: &[Section] = &[
         ],
     },
     Section {
+        title: "Scrolling and jumping back",
+        intro: &[
+            "Jumps are the moves that go far: G gg / ? n N * # % { } :42, and opening a file or tab.",
+            "Each window remembers them, so Ctrl+O takes you back to where you were.",
+        ],
+        entries: &[
+            entry(
+                &["Ctrl+D", "Ctrl+U"],
+                "scroll half a page down / up, the cursor moving along (a count: lines)",
+            ),
+            entry(&["Ctrl+F", "Ctrl+B"], "scroll a page down / up"),
+            entry(
+                &["Ctrl+E", "Ctrl+Y"],
+                "scroll the view a line down / up, the cursor staying on screen",
+            ),
+            entry(
+                &["zz", "zt", "zb"],
+                "put the cursor's line in the middle / at the top / at the bottom",
+            ),
+            entry(
+                &["Ctrl+O", "Ctrl+I", "<Tab>"],
+                "back / forward through the jumps (<Tab> is Ctrl+I, except on Markdown)",
+            ),
+        ],
+    },
+    Section {
         title: "Typing (INSERT mode)",
         intro: &[],
         entries: &[
@@ -199,6 +225,14 @@ pub const SECTIONS: &[Section] = &[
             ),
             entry(&["J"], "join the next line onto this one"),
             entry(&["~"], "swap the case of the character under the cursor"),
+            entry(
+                &["gu", "gU", "g~"],
+                "lowercase / uppercase / swap case (guiw a word, gUU the line)",
+            ),
+            entry(
+                &["gc", "gcc"],
+                "comment out, or back in (gcip a paragraph, gcc the line)",
+            ),
             entry(
                 &["r{char}"],
                 "replace the character under the cursor with {char}",
@@ -264,6 +298,12 @@ pub const SECTIONS: &[Section] = &[
             entry(
                 &[">", "<"],
                 "indent / outdent (the selection stays for another press)",
+            ),
+            entry(&["u", "U"], "lowercase / uppercase the selection"),
+            entry(&["gc"], "comment the selected lines out, or back in"),
+            entry(
+                &[":"],
+                "a command on the selected lines: types '<,'> for you (:'<,'>s/a/b/)",
             ),
             entry(
                 &["p", "P"],
@@ -797,6 +837,9 @@ pub const SECTIONS: &[Section] = &[
         title: "Commands (type : first)",
         intro: &[
             "Type : in NORMAL mode, the command, then <CR>. <Esc> or Ctrl+C cancels, <BS> edits.",
+            "A range before a command picks lines: 3,7  % (all)  . (this one)  $ (the last)  .+2",
+            "In :s, {old} is a pattern as with /. In {new}: & the match, \\1 its first \\( \\) group,",
+            "\\r a line break. After the last /: g every match, i / I ignore / match case, e no error.",
         ],
         entries: &[
             entry(&[":w"], "save (also :write)"),
@@ -838,6 +881,16 @@ pub const SECTIONS: &[Section] = &[
                 "close this window / every other window",
             ),
             entry(&[":noh"], "hide search highlights"),
+            entry(
+                &[":s/{old}/{new}/g"],
+                "replace {old} with {new} on this line (without g: the first one only)",
+            ),
+            entry(&[":%s/{old}/{new}/g"], "the same on every line"),
+            entry(
+                &[":'<,'>s/{old}/{new}/g"],
+                "the same on the selected lines (: in VISUAL types the '<,'>)",
+            ),
+            entry(&[":42", ":$"], "go to line 42 (any number) / the last line"),
             entry(&[":help", ":h"], "this help"),
             entry(
                 &[":sus", ":st"],
@@ -846,6 +899,24 @@ pub const SECTIONS: &[Section] = &[
             entry(
                 &["<CR>", "<Esc>", "Ctrl+C", "<BS>"],
                 "run / cancel / cancel / delete a character",
+            ),
+        ],
+    },
+    Section {
+        title: "Not in yked yet",
+        intro: &["These vim keys only say they are missing; the key after them is skipped."],
+        entries: &[
+            entry(&["q{reg}", "@{reg}"], "macros: record / play"),
+            entry(
+                &["m{char}", "'{char}", "`{char}"],
+                "marks: set / go to (only '< and '> work, in a : range)",
+            ),
+            entry(&["R"], "Replace mode"),
+            entry(&["s", "S"], "LazyVim's flash jump"),
+            entry(&["Ctrl+V"], "VISUAL block mode"),
+            entry(
+                &["Ctrl+A", "Ctrl+X"],
+                "add to / subtract from the number under the cursor",
             ),
         ],
     },

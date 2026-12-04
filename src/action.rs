@@ -176,6 +176,28 @@ pub enum PopupAction {
     ReplaceAll,
 }
 
+/// Vim's scrolling keys, in the active window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Scroll {
+    /// `Ctrl+D` / `Ctrl+U`: half a window (a count: that many lines), the cursor moving as far.
+    HalfPage {
+        down: bool,
+    },
+    /// `Ctrl+F` / `Ctrl+B`: a window less two lines (a count: that many times).
+    Page {
+        down: bool,
+    },
+    /// `Ctrl+E` / `Ctrl+Y`: the view a line (a count: that many), the cursor kept on screen.
+    Line {
+        down: bool,
+    },
+    /// `zt` / `zz` / `zb`: the cursor's line (a count: that line) at the top, middle or
+    /// bottom of the window.
+    CursorToTop,
+    CursorToMiddle,
+    CursorToBottom,
+}
+
 /// Everything the editor can be asked to do. Keys map to these; the editor carries them out.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Action {
@@ -189,6 +211,8 @@ pub enum Action {
     InsertNewline,
     /// The Tab key: spaces up to the next tab stop.
     InsertTab,
+    /// Text pasted into the terminal, all at once and without autoindent.
+    Paste(String),
     /// `o`/`O`: a new line below or above, with the current line's indent, in Insert mode.
     OpenLine {
         above: bool,
@@ -252,7 +276,8 @@ pub enum Action {
     SwapSelectionEnds,
     NextTab,
     PreviousTab,
-    /// `<Tab>` on a Markdown file: its rendered page instead of its text, or the text again.
+    /// `<Tab>` on a Markdown file: its rendered page instead of its text, or the text again;
+    /// on any other file it is `Ctrl+I`, as terminals send the same key for both.
     TogglePreview,
     /// Keys in a Markdown preview.
     Preview(PreviewAction),
@@ -356,6 +381,15 @@ pub enum Action {
     ExecuteCommandLine,
     /// Shows a message in the status bar.
     Notify(&'static str),
+    /// `Ctrl+O`: back to where the last jump came from.
+    JumpBack,
+    /// `Ctrl+I` (and `<Tab>` on a file that isn't Markdown): forward again after `Ctrl+O`.
+    JumpForward,
+    /// Scrolls the active window.
+    Scroll {
+        scroll: Scroll,
+        count: Option<usize>,
+    },
     /// Ctrl+Z and `:suspend`: hands the terminal back to the shell until `fg`.
     Suspend,
 }

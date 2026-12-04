@@ -135,6 +135,9 @@ pub fn git_repository(name: &str, committed: &[(&str, &str)]) -> std::path::Path
     git(&["init", "-q", "-b", "main"]);
     with_identity(&dir);
     for (path, text) in committed {
+        if let Some(parent) = dir.join(path).parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
         std::fs::write(dir.join(path), text).unwrap();
     }
     git(&["add", "."]);

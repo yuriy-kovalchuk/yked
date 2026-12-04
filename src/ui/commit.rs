@@ -2,7 +2,6 @@
 //! message box, then Amend and Commit; drawn over everything else.
 
 use std::ops::Range;
-use std::path::Path;
 
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
@@ -13,7 +12,7 @@ use ratatui::widgets::{Block, BorderType, Clear, Paragraph};
 use super::diff::{ADDED_STYLE, LINE_NUMBER_STYLE, REMOVED_STYLE, code_line};
 use super::project::{SEPARATOR_STYLE, UNFOCUSED_SELECTION_STYLE};
 use super::{SELECTION_STYLE, icons, scrolled_to, selected_cols, theme};
-use crate::commit::{CommitPanel, Tick};
+use crate::commit::{CommitPanel, DisplayRow, Tick};
 use crate::git::{Change, DiffLine, DiffLineKind, FileStatus};
 
 /// Lines the message box takes.
@@ -36,8 +35,6 @@ const BUTTON_STYLE: Style = Style::new()
 #[derive(Clone, Copy)]
 pub struct CommitView<'a> {
     pub panel: &'a CommitPanel,
-    /// The repository's top folder, to show each file's folder from there.
-    pub root: &'a Path,
     pub has_focus: bool,
 }
 
@@ -45,14 +42,23 @@ pub struct CommitView<'a> {
 pub struct Drawn {
     /// The whole dialog: a click outside closes it.
     pub area: Rect,
-    /// The file list, and the file row each of its lines shows (group titles none).
+    /// The file list, and the clickable hit each of its lines is (group titles none).
     pub rows: Rect,
-    pub files: Vec<Option<usize>>,
+    pub hits: Vec<Option<Hit>>,
     /// The diff's lines, and the first shown; None while there is no diff.
     pub diff: Option<(Rect, usize)>,
 }
 
-/// A click on a file row left of this column (on its `[x]`) ticks it.
+/// A clickable line of the file list.
+#[derive(Debug, Clone, Copy)]
+pub struct Hit {
+    /// The display row it is.
+    pub row: usize,
+    /// The row's tick column (its checkbox), from the list's left edge.
+    pub tick: Option<(u16, u16)>,
+}
+
+/// The diff's tick column ends here: a click left of it (on its `[x]`) ticks that line.
 pub const TICK_END: u16 = 6;
 
 /// Draws the dialog over `screen`.
@@ -85,7 +91,7 @@ pub fn render(frame: &mut Frame, view: CommitView, screen: Rect) -> Drawn {
         Constraint::Length(1),
     ])
     .areas(left);
-    let files = render_rows(frame, view, rows);
+    let hits = render_rows(frame, view, rows);
     for area in [rule, button_rule] {
         let line = "─".repeat(area.width.into());
         frame.render_widget(Paragraph::new(line).style(SEPARATOR_STYLE), area);
@@ -95,7 +101,7 @@ pub fn render(frame: &mut Frame, view: CommitView, screen: Rect) -> Drawn {
     Drawn {
         area,
         rows,
-        files,
+        hits,
         diff,
     }
 }
@@ -109,9 +115,9 @@ fn popup_area(screen: Rect) -> Rect {
     Rect::new(x, y, width, height)
 }
 
-/// The two groups, Changes and Unversioned Files, each file with its checkbox; returns the
-/// file row each shown line is.
-fn render_rows(frame: &mut Frame, view: CommitView, area: Rect) -> Vec<Option<usize>> {
+/// The two groups, Changes and Unversioned Files, their files under their folders, each file
+/// with its checkbox; returns the clickable hit each shown line is (group titles none).
+fn render_rows(frame: &mut Frame, view: CommitView, area: Rect) -> Vec<Option<Hit>> {
     let panel = view.panel;
     let tracked = panel.tracked_count();
     if panel.rows().is_empty() {
@@ -121,30 +127,64 @@ fn render_rows(frame: &mut Frame, view: CommitView, area: Rect) -> Vec<Option<us
         );
         return Vec::new();
     }
-    // each shown line, and the file row it is (group titles are none)
-    let mut lines: Vec<(Line, Option<usize>)> = Vec::new();
+    let untracked = panel.rows().len() - tracked;
     let files = |count: usize| if count == 1 { "file" } else { "files" };
-    for (title, range) in [
-        ("Changes", 0..tracked),
-        ("Unversioned Files", tracked..panel.rows().len()),
-    ] {
-        if range.is_empty() {
-            continue;
-        }
-        let count = range.len();
-        let title = Line::from(vec![
-            Span::styled(format!(" ▾ {title} "), GROUP_STYLE),
+    let title = |name: &str, count: usize| {
+        Line::from(vec![
+            Span::styled(format!(" ▾ {name} "), GROUP_STYLE),
             Span::styled(format!("{count} {}", files(count)), HINT_STYLE),
-        ]);
-        lines.push((title, None));
-        for index in range {
-            lines.push((file_line(view, &panel.rows()[index]), Some(index)));
+        ])
+    };
+    // each shown line, and the hit it is (group titles are none)
+    let mut lines: Vec<(Line, Option<Hit>)> = Vec::new();
+    for (index, row) in panel.display().iter().enumerate() {
+        if index == 0 && tracked > 0 {
+            lines.push((title("Changes", tracked), None));
+        }
+        if index == panel.tracked_display() && untracked > 0 {
+            lines.push((title("Unversioned Files", untracked), None));
+        }
+        match row {
+            DisplayRow::Folder {
+                name,
+                depth,
+                is_open,
+                count,
+                ..
+            } => {
+                // the title's tick column lines up with a file's at this depth
+                let start = (depth * 2 + 3) as u16;
+                lines.push((
+                    folder_line(
+                        *depth,
+                        *is_open,
+                        tick_text(panel.folder_tick(index)),
+                        name,
+                        *count,
+                    ),
+                    Some(Hit {
+                        row: index,
+                        tick: Some((start, start + 3)),
+                    }),
+                ));
+            }
+            DisplayRow::File { index: file, depth } => {
+                // the tick column: after the row's indent and its three spaces, `[x]` wide
+                let start = (depth * 2 + 3) as u16;
+                lines.push((
+                    file_line(view, &panel.rows()[*file], *depth),
+                    Some(Hit {
+                        row: index,
+                        tick: Some((start, start + 3)),
+                    }),
+                ));
+            }
         }
     }
     let height = area.height.into();
     let selected_line = lines
         .iter()
-        .position(|(_, row)| *row == Some(panel.selected()))
+        .position(|(_, hit)| hit.is_some_and(|hit| hit.row == panel.selected()))
         .unwrap_or(0);
     let top = scrolled_to(panel.scroll.get(), selected_line, height);
     panel.scroll.set(top);
@@ -154,18 +194,18 @@ fn render_rows(frame: &mut Frame, view: CommitView, area: Rect) -> Vec<Option<us
         UNFOCUSED_SELECTION_STYLE
     };
     let width: usize = area.width.into();
-    let files = lines
+    let hits = lines
         .iter()
         .skip(top)
         .take(height)
-        .map(|(_, row)| *row)
+        .map(|(_, hit)| *hit)
         .collect();
     let shown: Vec<Line> = lines
         .into_iter()
         .skip(top)
         .take(height)
-        .map(|(line, row)| {
-            if row != Some(panel.selected()) {
+        .map(|(line, hit)| {
+            if !hit.is_some_and(|hit| hit.row == panel.selected()) {
                 return line;
             }
             // highlighted across the whole tool window
@@ -176,21 +216,37 @@ fn render_rows(frame: &mut Frame, view: CommitView, area: Rect) -> Vec<Option<us
         })
         .collect();
     frame.render_widget(Paragraph::new(shown), area);
-    files
+    hits
 }
 
-/// `[x]`, the icon, the name in its git colour, then its folder in grey.
-fn file_line(view: CommitView, change: &Change) -> Line<'static> {
+/// `[x]`, `[-]` or `[ ]` for how much of something goes into the commit.
+fn tick_text(tick: Tick) -> &'static str {
+    match tick {
+        Tick::All => "[x]",
+        Tick::Some => "[-]",
+        Tick::None => "[ ]",
+    }
+}
+
+/// `▾ [x] docs/` open or `▸ [ ] docs/` closed: how much of the folder goes into the commit,
+/// its name in bold and how many files it holds.
+fn folder_line(depth: usize, is_open: bool, tick: &str, name: &str, count: usize) -> Line<'static> {
+    let indent = "  ".repeat(depth);
+    let arrow = if is_open { '▾' } else { '▸' };
+    let files = if count == 1 { "file" } else { "files" };
+    Line::from(vec![
+        Span::raw(format!("{indent} {arrow} {tick} ")),
+        Span::styled(format!("{name}/"), GROUP_STYLE),
+        Span::styled(format!(" {count} {files}"), HINT_STYLE),
+    ])
+}
+
+/// `[x]`, the icon and the name in its git colour, indented under its folder's title.
+fn file_line(view: CommitView, change: &Change, depth: usize) -> Line<'static> {
     let name = change
         .path
         .file_name()
         .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
-    let folder = change
-        .path
-        .parent()
-        .and_then(|parent| parent.strip_prefix(view.root).ok())
-        .map(|folder| folder.display().to_string())
-        .unwrap_or_default();
     let tick = if view.panel.is_partial(&change.path) {
         "[-]"
     } else if view.panel.is_checked(&change.path) {
@@ -199,14 +255,14 @@ fn file_line(view: CommitView, change: &Change) -> Line<'static> {
         "[ ]"
     };
     let icon = icons::for_file(&name);
+    let indent = "  ".repeat(depth);
     Line::from(vec![
-        Span::raw(format!("   {tick} ")),
+        Span::raw(format!("{indent}   {tick} ")),
         Span::styled(icon.0, Style::new().fg(icon.1)),
         Span::styled(
             format!(" {name}"),
             Style::new().fg(theme::git_color(change.status)),
         ),
-        Span::styled(format!(" {folder}"), HINT_STYLE),
     ])
 }
 

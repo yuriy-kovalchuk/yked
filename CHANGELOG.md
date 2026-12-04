@@ -19,6 +19,12 @@ refuses a tag with no section or an empty one rather than publishing notes nobod
 
 ### Changed
 
+- **The Commit dialog groups files under their folders** in a tree: folder titles
+  (`▾ [x] docs/ 3 files`) that `l` / `<CR>` open or close, `h` closes an open title or
+  selects the folder above, `<Space>` (or a click on the title's `[x]`) ticking every file
+  under it in its group; the title's tick shows all, some or none of them in, single-folder
+  chains merge into one title (`▾ ui/deep/er/`) and files sort ignoring case. The grey
+  folder after each file's name is gone, the tree shows it.
 - **Hidden and git-ignored files are left out** of the Project tree, Search Everywhere and
   Find in Files, as in LazyVim; `H` / `I` in the Project tree take them in (`.env`, `target/`).
 

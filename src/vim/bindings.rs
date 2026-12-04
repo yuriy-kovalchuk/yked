@@ -479,6 +479,7 @@ fn bind_commit(keymap: &mut Keymap) {
         (Key::char(' '), Action::Commit(Toggle)),
         (Key::plain(KeyCode::Enter), Action::Commit(ShowDiff)),
         (Key::char('l'), Action::Commit(Open)),
+        (Key::char('h'), Action::Commit(CloseOrUp)),
         (Key::plain(KeyCode::Tab), Action::Commit(EditMessage)),
         (Key::char('i'), Action::Commit(EditMessage)),
         (Key::char('q'), Action::Commit(Close)),

@@ -482,7 +482,7 @@ impl Session {
         // files changed on disk (a checkout, a pull in another terminal): reload clean ones
         let reloaded = self.editor.reload_changed_files() > 0;
         if let Some(status) = git.status() {
-            self.commit.update(status);
+            self.commit.update(git.root(), status);
         }
         if self.is_commit_shown {
             // files changed on disk, so the diff may have, even with the same status
@@ -1298,7 +1298,7 @@ impl Session {
             FileRequest::RollBack { root, change } => {
                 self.editor.reload_changed_files();
                 if let Ok(status) = git::status(root) {
-                    self.commit.update(&status);
+                    self.commit.update(root, &status);
                 }
                 self.commit.refresh_preview(root, true);
                 (format!("Rolled back {}", name(&change.path)), None)
@@ -1346,7 +1346,7 @@ impl Session {
         else {
             return;
         };
-        self.commit.update(status);
+        self.commit.update(&root, status);
         self.commit.refresh_preview(&root, true);
         self.is_commit_shown = true;
         self.focus_before_popup = self.focus;
@@ -1379,7 +1379,12 @@ impl Session {
             CommitAction::Toggle => panel.toggle_selected(),
             CommitAction::EditMessage => panel.edit_message(true),
             CommitAction::LeaveMessage => panel.edit_message(false),
+            CommitAction::CloseOrUp => panel.close_or_up(),
             CommitAction::Open => {
+                if panel.is_folder_selected() {
+                    panel.toggle_folder();
+                    return;
+                }
                 let Some(path) = panel.selected_change().map(|change| change.path.clone()) else {
                     return;
                 };
@@ -1420,6 +1425,10 @@ impl Session {
             CommitAction::Line { forward } => panel.move_line(forward),
             CommitAction::ToggleLine => panel.toggle_line(),
             CommitAction::ShowDiff => {
+                if panel.is_folder_selected() {
+                    panel.toggle_folder();
+                    return;
+                }
                 let (Some(git), Some(change)) = (&self.git, panel.selected_change()) else {
                     return;
                 };

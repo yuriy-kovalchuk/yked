@@ -40,21 +40,27 @@ pub enum ProjectAction {
 pub enum CommitAction {
     Down,
     Up,
-    /// `<Space>`: ticks or unticks the selected file.
+    /// `<Space>`: ticks or unticks the selected file; on a folder title: every file under
+    /// it in that group.
     Toggle,
-    /// `<CR>` / `l`: opens the selected file in the editor.
+    /// `<CR>` / `l`: opens the selected file in the editor; on a folder title: opens or
+    /// closes it.
     Open,
     /// `<Tab>` / `i`: keys go to the message.
     EditMessage,
     /// `<Tab>` in the message, or `<Esc>` in its Normal mode: back to the file list.
     LeaveMessage,
+    /// `h`: on an open folder title, closes it; on a file or a closed title, selects the
+    /// folder title above it.
+    CloseOrUp,
     /// `<C-a>` / `A`: Amend on or off.
     ToggleAmend,
     /// `<C-c>` / `c`: commits the ticked files.
     Commit,
     /// `<C-p>` / `P`: commits the ticked files, then pushes.
     CommitAndPush,
-    /// `<CR>`: the selected file in the side-by-side diff viewer.
+    /// `<CR>`: the selected file in the side-by-side diff viewer; on a folder title: opens
+    /// or closes it.
     ShowDiff,
     /// `d`: the selected file back to the last commit, once confirmed.
     RollBack,

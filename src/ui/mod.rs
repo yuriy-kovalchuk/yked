@@ -101,8 +101,8 @@ pub struct ScreenLayout {
     dividers: Vec<Rect>,
     /// The popup's result rows and the first shown, while a popup is open.
     popup_rows: Option<(Rect, usize)>,
-    /// The Commit dialog's file list and the file row each line shows, while nothing covers it.
-    commit_rows: Option<(Rect, Vec<Option<usize>>)>,
+    /// The Commit dialog's file list and the clickable hit each line is, while nothing covers it.
+    commit_rows: Option<(Rect, Vec<Option<commit::Hit>>)>,
     /// The Commit dialog's diff and its first line shown, while nothing covers it.
     commit_diff: Option<(Rect, usize)>,
     /// The leader's guide's rows, one per key, while it shows.
@@ -166,13 +166,18 @@ impl ScreenLayout {
                 return MouseTarget::CommitDiffLine(top + usize::from(y - diff.y));
             }
             if let Some((list, files)) = self.commit_rows.as_ref() {
-                let file = list
+                let hit = list
                     .contains(point)
                     .then(|| files.get(usize::from(y - list.y)).copied().flatten())
                     .flatten();
-                if let Some(row) = file {
-                    let on_tick = x - list.x < commit::TICK_END;
-                    return MouseTarget::CommitFile { row, on_tick };
+                if let Some(hit) = hit {
+                    let on_tick = hit
+                        .tick
+                        .is_some_and(|(start, end)| x >= list.x + start && x < list.x + end);
+                    return MouseTarget::CommitFile {
+                        row: hit.row,
+                        on_tick,
+                    };
                 }
             }
             return MouseTarget::PopupRow(top + usize::from(y - rows.y));
@@ -460,7 +465,7 @@ pub fn render(frame: &mut Frame, screen: &Screen) -> ScreenLayout {
         // the whole dialog counts as its rows: a click inside stays, one outside closes it
         layout.popup_rows = Some((drawn.area, 0));
         if diff.is_none() && popup.is_none() && merge.is_none() {
-            layout.commit_rows = Some((drawn.rows, drawn.files));
+            layout.commit_rows = Some((drawn.rows, drawn.hits));
             layout.commit_diff = drawn.diff;
         }
     }
@@ -1563,7 +1568,6 @@ cd",
                 let screen = Screen {
                     commit: Some(CommitView {
                         panel: &panel,
-                        root: &dir,
                         has_focus: true,
                     }),
                     mode: Mode::CommitMessage,
@@ -1598,7 +1602,7 @@ cd",
         std::fs::write(dir.join("a.txt"), "a2\n").unwrap();
         std::fs::write(dir.join("src/new.rs"), "\n").unwrap();
         let mut panel = crate::commit::CommitPanel::default();
-        panel.update(&crate::git::status(&dir).unwrap());
+        panel.update(&dir, &crate::git::status(&dir).unwrap());
         panel.refresh_preview(&dir, false);
         panel.message_box_mut().set_text("Fix");
         let editor = editor_after(Buffer::from_text("x"), "");
@@ -1609,7 +1613,6 @@ cd",
                 let screen = Screen {
                     commit: Some(CommitView {
                         panel: &panel,
-                        root: &dir,
                         has_focus: true,
                     }),
                     mode: Mode::CommitFiles,
@@ -1630,18 +1633,22 @@ cd",
         assert!(rows[at("[x]").unwrap()].contains("a.txt"), "{rows:#?}");
         assert!(at("▾ Unversioned Files").unwrap() < at("new.rs").unwrap());
         assert!(rows[at("new.rs").unwrap()].contains("[ ]"), "{rows:#?}");
-        // the folder in grey after the name
+        // the file under its folder's title, which ticks the folder (nothing of it is in
+        // yet) and says how many files it holds
+        assert!(rows[at("src/").unwrap()].contains("[ ] src/"), "{rows:#?}");
         assert!(
-            rows[at("new.rs").unwrap()].contains("new.rs src"),
+            rows[at("src/").unwrap()].contains("src/ 1 file"),
             "{rows:#?}"
         );
+        assert!(at("src/").unwrap() < at("new.rs").unwrap());
         assert!(at(" Fix").is_some(), "{rows:#?}");
         let buttons = at("Amend").unwrap();
         assert!(rows[buttons].contains("[ ] Amend") && rows[buttons].contains("Commit"));
         assert!(rows[buttons].contains("& Push"), "{rows:#?}");
         assert!(rows[buttons + 1].contains("╰"), "{rows:#?}");
 
-        // the mouse: a file's name selects it, its [x] ticks it; a group title is neither
+        // the mouse: a file's name selects it, its [x] ticks it; a folder title's [x] ticks
+        // the folder as <Space> does, its name selects; a group title is none of these
         let target = |row: &str, column_of: &str| {
             let y = at(row).unwrap();
             let x = rows[y].find(column_of).unwrap();
@@ -1651,8 +1658,17 @@ cd",
         let file = |row, on_tick| MouseTarget::CommitFile { row, on_tick };
         assert_eq!(target("│   [x]", "a.txt"), file(0, false));
         assert_eq!(target("│   [x]", "[x]"), file(0, true));
-        assert_eq!(target("│   [ ]", "[ ]"), file(1, true));
-        assert_eq!(target("│   [ ]", "new.rs"), file(1, false));
+        assert_eq!(target("src/", "[ ]"), file(1, true));
+        assert_eq!(target("src/", "src/"), file(1, false));
+        assert_eq!(target("new.rs", "[ ]"), file(2, true));
+        assert_eq!(target("new.rs", "new.rs"), file(2, false));
+        let y = at("new.rs").unwrap();
+        let tick = rows[y].find("[ ]").unwrap() as u16;
+        assert_eq!(
+            layout.target_at(&editor, tick - 3, y as u16),
+            file(2, false),
+            "a click on a nested file's indent selects, it does not tick"
+        );
         assert!(matches!(
             target("▾ Changes", "Changes"),
             MouseTarget::PopupRow(_)

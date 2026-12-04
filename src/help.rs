@@ -581,6 +581,9 @@ pub const SECTIONS: &[Section] = &[
             "file's diff against the last commit: added lines green, removed lines grey.",
             "Changed files are ticked, Unversioned Files are not; only ticked files are committed,",
             "and unversioned ones are added to git first. The colours are the git colours.",
+            "The files are grouped under their folders: a folder's title selects it, l or <CR> opens",
+            "or closes it, h closes an open title or selects the folder above, <Space> ticks or",
+            "unticks every file under it (a click on the title's [x] does too).",
             "Keys go to the file list or, after <Tab>, to the message box below it. Mouse: a click",
             "picks a file, a click on its [x] ticks it, a double click shows its diff.",
             "The message box is a small vim editor: you type in INSERT mode; <Esc> gives NORMAL",
@@ -590,7 +593,10 @@ pub const SECTIONS: &[Section] = &[
         ],
         entries: &[
             entry(&["j", "k", "<Down>", "<Up>"], "move down / up the files"),
-            entry(&["<Space>"], "tick or untick the file (all of its changes)"),
+            entry(
+                &["<Space>"],
+                "tick or untick the file (all of its changes); on a folder: every file under it",
+            ),
             entry(
                 &["]c", "[c"],
                 "move » to the next / previous change (block of lines) of the file in the diff",
@@ -608,8 +614,18 @@ pub const SECTIONS: &[Section] = &[
                 "tick or untick just the » line (a click on a line's tick column does too)",
             ),
             entry(&["Ctrl+D", "Ctrl+U"], "scroll the diff down / up"),
-            entry(&["<CR>"], "the file's diff, side by side (q goes back)"),
-            entry(&["l"], "open the file in the editor (closes the dialog)"),
+            entry(
+                &["<CR>"],
+                "the file's diff, side by side (q goes back); on a folder: open or close it",
+            ),
+            entry(
+                &["l"],
+                "open the file in the editor (closes the dialog); on a folder: open or close it",
+            ),
+            entry(
+                &["h"],
+                "on an open folder title: close it; on a file: its folder's title",
+            ),
             entry(
                 &["<Tab>", "i"],
                 "type the commit message (<Tab> goes back to the files)",

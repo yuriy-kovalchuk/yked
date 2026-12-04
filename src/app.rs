@@ -74,14 +74,10 @@ fn event_loop(terminal: &mut DefaultTerminal, mut session: Session) -> io::Resul
             git_panel: session.git_panel(),
             diff: session.diff_view(),
             merge: session.merge_view(),
-            commit: session
-                .commit_panel()
-                .zip(session.git_root())
-                .map(|(panel, root)| CommitView {
-                    panel,
-                    root,
-                    has_focus: session.focus() == Focus::Commit,
-                }),
+            commit: session.commit_panel().map(|panel| CommitView {
+                panel,
+                has_focus: session.focus() == Focus::Commit,
+            }),
             popup: session.popup(),
             search_prompt: session.search_prompt(),
             mode: session.input_mode(),

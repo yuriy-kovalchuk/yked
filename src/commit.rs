@@ -16,6 +16,15 @@ const CHUNK_CONTEXT: usize = 2;
 pub struct CommitPanel {
     /// Tracked changes first, then unversioned files.
     rows: Vec<Change>,
+    /// The rows as shown: each group's folders, and the files under them.
+    display: Vec<DisplayRow>,
+    /// The display rows before the Unversioned Files group's.
+    tracked_display: usize,
+    /// The repository's top folder, to group files under theirs (set by `update`).
+    root: Option<PathBuf>,
+    /// Folder titles closed with `l` / `<CR>`, per group (the same folder can stand in
+    /// both); they stay closed across status updates.
+    collapsed: HashSet<(bool, PathBuf)>,
     checked: HashSet<PathBuf>,
     /// For a partly ticked file, the changed lines left out of the commit.
     excluded: HashMap<PathBuf, HashSet<LineId>>,
@@ -34,6 +43,64 @@ pub struct CommitPanel {
     preview: Option<Preview>,
     /// The first diff line shown; drawing keeps it within the diff.
     pub preview_top: Cell<usize>,
+}
+
+/// One line of the file list: a folder's title or a file under its folders.
+#[derive(Debug)]
+pub enum DisplayRow {
+    /// A folder holding changed files (or files below it); `path` is its full path (the
+    /// deepest folder of a merged chain), `name` what its title shows.
+    Folder {
+        path: PathBuf,
+        name: String,
+        depth: usize,
+        is_open: bool,
+        /// The files in the folder and below it.
+        count: usize,
+    },
+    /// The file at `rows()[index]`, indented under the folders above it.
+    File { index: usize, depth: usize },
+}
+
+impl DisplayRow {
+    /// Whether this is the row `key` points at (`tracked`: whether the row is in the Changes
+    /// group), to keep the selection across a rebuild.
+    fn is(&self, rows: &[Change], key: &Selection, tracked: bool) -> bool {
+        match (key, self) {
+            (Selection::Folder { tracked: at, path }, DisplayRow::Folder { path: here, .. }) => {
+                tracked == *at && path == here
+            }
+            (Selection::File(path), DisplayRow::File { index, .. }) => {
+                rows.get(*index).is_some_and(|change| &change.path == path)
+            }
+            _ => false,
+        }
+    }
+}
+
+/// What the selection points at, to keep it on the same file or folder title across a
+/// rebuild of the display rows. A folder title knows its group: the same folder can stand
+/// in both.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Selection {
+    File(PathBuf),
+    Folder { tracked: bool, path: PathBuf },
+}
+
+/// A folder of the file list: the files directly in it and its subfolders.
+#[derive(Default)]
+struct FolderNode {
+    /// Indices into the panel's rows of the files directly in the folder.
+    files: Vec<usize>,
+    /// Subfolders by their path from the repository root.
+    folders: HashMap<PathBuf, FolderNode>,
+}
+
+impl FolderNode {
+    /// The files in this folder and below it.
+    fn total(&self) -> usize {
+        self.files.len() + self.folders.values().map(FolderNode::total).sum::<usize>()
+    }
 }
 
 /// How much of a changed block goes into the commit: `[x]`, `[-]` or `[ ]`.
@@ -58,10 +125,10 @@ pub struct Preview {
 }
 
 impl CommitPanel {
-    /// Takes the files of a new status, keeping ticks and the selected file. New changes are
-    /// ticked, new unversioned files are not.
-    pub fn update(&mut self, status: &Status) {
-        let selected = self.selected_change().map(|change| change.path.clone());
+    /// Takes the files of a new status, keeping ticks and the selection (a file or a folder
+    /// title). New changes are ticked, new unversioned files are not.
+    pub fn update(&mut self, root: &Path, status: &Status) {
+        let selected = self.selection();
         let (untracked, tracked): (Vec<&Change>, Vec<&Change>) = status
             .changes()
             .iter()
@@ -75,14 +142,121 @@ impl CommitPanel {
         let paths: HashSet<&PathBuf> = self.rows.iter().map(|change| &change.path).collect();
         self.checked.retain(|path| paths.contains(path));
         self.excluded.retain(|path, _| paths.contains(path));
-        self.selected = selected
-            .and_then(|path| self.rows.iter().position(|change| change.path == path))
+        self.root = Some(root.to_path_buf());
+        self.rebuild_display();
+        self.restore_selection(selected);
+    }
+
+    /// Keeps the selection on the row `key` points at, after `display` was rebuilt.
+    fn restore_selection(&mut self, key: Option<Selection>) {
+        let last = self.display.len().saturating_sub(1);
+        self.selected = key
+            .and_then(|key| {
+                self.display
+                    .iter()
+                    .enumerate()
+                    .position(|(index, row)| row.is(&self.rows, &key, index < self.tracked_display))
+            })
             .unwrap_or(self.selected)
-            .min(self.rows.len().saturating_sub(1));
+            .min(last);
     }
 
     pub fn rows(&self) -> &[Change] {
         &self.rows
+    }
+
+    /// The rows as shown: each group's folders and the files under them.
+    pub fn display(&self) -> &[DisplayRow] {
+        &self.display
+    }
+
+    /// The display rows before the Unversioned Files group's.
+    pub fn tracked_display(&self) -> usize {
+        self.tracked_display
+    }
+
+    /// What the selection points at, to keep it across a rebuild of the display rows.
+    fn selection(&self) -> Option<Selection> {
+        let tracked = self.selected < self.tracked_display;
+        match self.display.get(self.selected)? {
+            DisplayRow::Folder { path, .. } => Some(Selection::Folder {
+                tracked,
+                path: path.clone(),
+            }),
+            DisplayRow::File { index, .. } => self
+                .rows
+                .get(*index)
+                .map(|change| Selection::File(change.path.clone())),
+        }
+    }
+
+    /// Builds `display`: each group's files under their folders, closed folders' contents
+    /// left out.
+    fn rebuild_display(&mut self) {
+        self.display.clear();
+        self.tracked_display = 0;
+        let Some(root) = self.root.clone() else {
+            return;
+        };
+        let tracked = self.tracked_count();
+        let tree = folder_tree(&root, &self.rows[..tracked], 0);
+        self.push_group(&root, &tree, Path::new(""), 0, true);
+        self.tracked_display = self.display.len();
+        let tree = folder_tree(&root, &self.rows[tracked..], tracked);
+        self.push_group(&root, &tree, Path::new(""), 0, false);
+    }
+
+    /// The tree's rows: each open folder's title, then its subfolders and its files.
+    /// `prefix` is the folder the node stands in, to name a title from it.
+    fn push_group(
+        &mut self,
+        root: &Path,
+        node: &FolderNode,
+        prefix: &Path,
+        depth: usize,
+        tracked: bool,
+    ) {
+        let mut folders: Vec<(&PathBuf, &FolderNode)> = node.folders.iter().collect();
+        folders.sort_by(|a, b| {
+            let (a, b) = (file_name(a.0), file_name(b.0));
+            a.to_lowercase().cmp(&b.to_lowercase())
+        });
+        for (path, child) in folders {
+            // a folder whose only content is one subfolder merges with it, as IntelliJ does:
+            // one title for the whole chain, at the deepest folder's path
+            let mut deep = child;
+            let mut last = path;
+            while deep.files.is_empty() && deep.folders.len() == 1 {
+                let (only, next) = deep.folders.iter().next().unwrap();
+                last = only;
+                deep = next;
+            }
+            let is_open = !self.collapsed.contains(&(tracked, root.join(last)));
+            self.display.push(DisplayRow::Folder {
+                path: root.join(last),
+                name: last
+                    .strip_prefix(prefix)
+                    .unwrap_or(last)
+                    .to_string_lossy()
+                    .into_owned(),
+                depth,
+                is_open,
+                count: deep.total(),
+            });
+            if is_open {
+                self.push_group(root, deep, last, depth + 1, tracked);
+            }
+        }
+        // files by name ignoring case, as folders are
+        let mut files: Vec<(String, usize)> = node
+            .files
+            .iter()
+            .map(|&index| (file_name(&self.rows[index].path).to_lowercase(), index))
+            .collect();
+        files.sort();
+        for (_, index) in files {
+            self.display.push(DisplayRow::File { index, depth });
+        }
     }
 
     /// How many rows are tracked changes; the unversioned files follow them.
@@ -100,6 +274,42 @@ impl CommitPanel {
     /// Ticked, but with some of its changes left out.
     pub fn is_partial(&self, path: &Path) -> bool {
         self.is_checked(path) && self.excluded.get(path).is_some_and(|left| !left.is_empty())
+    }
+
+    /// How much of a folder title's files (in its group) goes into the commit: `[x]` when
+    /// all are ticked with all their changes, `[-]` when only some are or any is partly
+    /// ticked, `[ ]` when none is.
+    pub fn folder_tick(&self, index: usize) -> Tick {
+        let Some(DisplayRow::Folder { path, .. }) = self.display.get(index) else {
+            return Tick::None;
+        };
+        let tracked = index < self.tracked_display;
+        let tracked_count = self.tracked_count();
+        let (start, end) = if tracked {
+            (0, tracked_count)
+        } else {
+            (tracked_count, self.rows.len())
+        };
+        let mut any = false;
+        let mut all = true;
+        for change in &self.rows[start..end] {
+            if !change.path.starts_with(path) {
+                continue;
+            }
+            if self.is_partial(&change.path) {
+                return Tick::Some;
+            }
+            if self.is_checked(&change.path) {
+                any = true;
+            } else {
+                all = false;
+            }
+        }
+        match (all, any) {
+            (true, _) => Tick::All,
+            (false, true) => Tick::Some,
+            (false, false) => Tick::None,
+        }
     }
 
     /// Whether `line` of the diff of the file at `path` goes into the commit (context does).
@@ -147,8 +357,20 @@ impl CommitPanel {
         self.selected
     }
 
+    /// The selected file, or None on a folder title.
     pub fn selected_change(&self) -> Option<&Change> {
-        self.rows.get(self.selected)
+        match self.display.get(self.selected)? {
+            DisplayRow::File { index, .. } => self.rows.get(*index),
+            DisplayRow::Folder { .. } => None,
+        }
+    }
+
+    /// Whether a folder title is selected (`l` / `<CR>` open or close it).
+    pub fn is_folder_selected(&self) -> bool {
+        matches!(
+            self.display.get(self.selected),
+            Some(DisplayRow::Folder { .. })
+        )
     }
 
     /// The message box, where keys go while the message is edited.
@@ -237,24 +459,93 @@ impl CommitPanel {
     }
 
     pub fn move_by(&mut self, rows: isize) {
-        let last = self.rows.len().saturating_sub(1);
+        let last = self.display.len().saturating_sub(1);
         self.selected = self.selected.saturating_add_signed(rows).min(last);
     }
 
-    /// A click on the file row `row`.
+    /// A click on the display row `row` (a file or a folder title).
     pub fn select(&mut self, row: usize) {
-        self.selected = row.min(self.rows.len().saturating_sub(1));
+        self.selected = row.min(self.display.len().saturating_sub(1));
     }
 
-    /// Ticks or unticks the selected file, all of its changes.
+    /// Ticks or unticks the selection: the selected file's changes, or on a folder title
+    /// every file under it.
     pub fn toggle_selected(&mut self) {
-        let Some(path) = self.selected_change().map(|change| change.path.clone()) else {
+        let Some(key) = self.selection() else {
             return;
         };
-        self.excluded.remove(&path);
-        if !self.checked.remove(&path) {
-            self.checked.insert(path);
+        match key {
+            Selection::File(path) => {
+                self.excluded.remove(&path);
+                if !self.checked.remove(&path) {
+                    self.checked.insert(path);
+                }
+            }
+            Selection::Folder { tracked, path } => {
+                self.toggle_folder_files(&path, tracked);
+            }
         }
+    }
+
+    /// `<Space>` on a folder title: every file under it in that group in or out of the commit.
+    fn toggle_folder_files(&mut self, folder: &Path, tracked: bool) {
+        let tracked_count = self.tracked_count();
+        let (start, end) = if tracked {
+            (0, tracked_count)
+        } else {
+            (tracked_count, self.rows.len())
+        };
+        let files: Vec<PathBuf> = self.rows[start..end]
+            .iter()
+            .map(|change| &change.path)
+            .filter(|path| path.starts_with(folder))
+            .cloned()
+            .collect();
+        let all_in = !files.is_empty() && files.iter().all(|path| self.checked.contains(path));
+        for path in files {
+            self.excluded.remove(&path);
+            if all_in {
+                self.checked.remove(&path);
+            } else {
+                self.checked.insert(path);
+            }
+        }
+    }
+
+    /// `l` / `<CR>` on a folder title: its files shown or hidden; the closing stays across
+    /// status updates.
+    pub fn toggle_folder(&mut self) {
+        let Some(DisplayRow::Folder { path, .. }) = self.display.get(self.selected) else {
+            return;
+        };
+        let key = self.selection();
+        let collapsed = (self.selected < self.tracked_display, path.clone());
+        if !self.collapsed.remove(&collapsed) {
+            self.collapsed.insert(collapsed);
+        }
+        self.rebuild_display();
+        self.restore_selection(key);
+    }
+
+    /// `h`: on an open folder title, closes it; on a file or a closed title, selects the
+    /// folder title above it (nothing at the top level), as the Project tree's `h` does.
+    pub fn close_or_up(&mut self) {
+        let Some(row) = self.display.get(self.selected) else {
+            return;
+        };
+        if let DisplayRow::Folder { is_open: true, .. } = row {
+            self.toggle_folder();
+            return;
+        }
+        let depth = match row {
+            DisplayRow::Folder { depth, .. } | DisplayRow::File { depth, .. } => *depth,
+        };
+        let Some(parent) = (0..self.selected).rev().find(
+            |&row| matches!(self.display[row], DisplayRow::Folder { depth: at, .. } if at < depth),
+        ) else {
+            return;
+        };
+        self.selected = parent;
     }
 
     /// `]c` / `[c`: the first line of the previewed file's next or previous changed block
@@ -499,6 +790,34 @@ impl CommitPanel {
     }
 }
 
+/// A path's last part as text, for sorting and showing.
+fn file_name(path: &Path) -> String {
+    path.file_name()
+        .map_or_else(String::new, |name| name.to_string_lossy().into_owned())
+}
+
+/// The files of a group as a folder tree: `offset` added to each file's index, so it points
+/// into the panel's rows.
+fn folder_tree(root: &Path, changes: &[Change], offset: usize) -> FolderNode {
+    let mut tree = FolderNode::default();
+    for (position, change) in changes.iter().enumerate() {
+        let folder = change
+            .path
+            .parent()
+            .and_then(|parent| parent.strip_prefix(root).ok())
+            .unwrap_or(Path::new(""));
+        // the folder and every folder above it, so a deep file nests under its folders
+        let mut node = &mut tree;
+        let mut path = PathBuf::new();
+        for part in folder.components() {
+            path.push(part.as_os_str());
+            node = node.folders.entry(path.clone()).or_default();
+        }
+        node.files.push(offset + position);
+    }
+    tree
+}
+
 /// The syntax colours of each of `lines`, taken from the side of the diff it shows.
 fn diff_highlights(
     path: &Path,
@@ -550,7 +869,7 @@ mod tests {
         std::fs::write(dir.join("0-new.txt"), "n\n").unwrap();
         std::fs::write(dir.join("b.txt"), "b2\n").unwrap();
         let mut panel = CommitPanel::default();
-        panel.update(&git::status(&dir).unwrap());
+        panel.update(&dir, &git::status(&dir).unwrap());
         assert_eq!(
             names(&panel),
             [
@@ -564,7 +883,7 @@ mod tests {
         panel.move_by(1);
         panel.toggle_selected();
         std::fs::write(dir.join("a.txt"), "a2\n").unwrap();
-        panel.update(&git::status(&dir).unwrap());
+        panel.update(&dir, &git::status(&dir).unwrap());
         assert_eq!(
             names(&panel),
             [
@@ -577,12 +896,296 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// The display rows as text: a folder's title with its arrow and count, a file's name.
+    fn shown(panel: &CommitPanel) -> Vec<String> {
+        panel
+            .display()
+            .iter()
+            .map(|row| match row {
+                DisplayRow::Folder {
+                    name,
+                    depth,
+                    is_open,
+                    count,
+                    ..
+                } => format!(
+                    "{}{} {}/ {} {}",
+                    "  ".repeat(*depth),
+                    if *is_open { "▾" } else { "▸" },
+                    name,
+                    count,
+                    if *count == 1 { "file" } else { "files" }
+                ),
+                DisplayRow::File { index, depth } => format!(
+                    "{}{}",
+                    "  ".repeat(*depth),
+                    panel.rows()[*index]
+                        .path
+                        .file_name()
+                        .unwrap()
+                        .to_string_lossy()
+                ),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn files_group_under_their_folders_and_a_folder_opens_and_closes() {
+        let dir = git_repository(
+            "group-tree",
+            &[("docs/a.txt", "a\n"), ("docs/guides/b.txt", "b\n")],
+        );
+        std::fs::write(dir.join("docs/a.txt"), "a2\n").unwrap();
+        std::fs::write(dir.join("docs/guides/b.txt"), "b2\n").unwrap();
+        std::fs::write(dir.join("docs/guides/c.txt"), "c\n").unwrap();
+        let mut panel = CommitPanel::default();
+        panel.update(&dir, &git::status(&dir).unwrap());
+        // tracked changes first, then the unversioned one; in a group, folders first, then
+        // files, each by name; a folder counts its files and the ones below it; the
+        // unversioned docs/guides chain merges into one title (its only content)
+        assert_eq!(
+            shown(&panel),
+            [
+                "▾ docs/ 2 files",
+                "  ▾ guides/ 1 file",
+                "    b.txt",
+                "  a.txt",
+                "▾ docs/guides/ 1 file",
+                "  c.txt",
+            ]
+        );
+        // j and k move over the folder titles too
+        panel.move_by(1);
+        assert!(panel.is_folder_selected());
+        // `l` on the guides/ title closes it; its file stays out
+        panel.toggle_folder();
+        assert_eq!(
+            shown(&panel),
+            [
+                "▾ docs/ 2 files",
+                "  ▸ guides/ 1 file",
+                "  a.txt",
+                "▾ docs/guides/ 1 file",
+                "  c.txt",
+            ]
+        );
+        assert!(
+            panel.is_folder_selected(),
+            "the selection stays on the title"
+        );
+        // the closing and the selection stay across a new status
+        std::fs::write(dir.join("docs/a.txt"), "a3\n").unwrap();
+        panel.update(&dir, &git::status(&dir).unwrap());
+        assert!(shown(&panel)[1].contains('▸'));
+        assert!(panel.is_folder_selected());
+        // `l` again opens it
+        panel.toggle_folder();
+        assert!(!shown(&panel)[1].contains('▸'));
+        assert_eq!(shown(&panel)[2], "    b.txt");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn space_on_a_folder_title_ticks_all_its_files_of_its_group() {
+        let dir = git_repository(
+            "folder-tick",
+            &[("docs/a.txt", "a\n"), ("docs/b.txt", "b\n")],
+        );
+        std::fs::write(dir.join("docs/a.txt"), "a2\n").unwrap();
+        std::fs::write(dir.join("docs/b.txt"), "b2\n").unwrap();
+        std::fs::write(dir.join("docs/new.txt"), "n\n").unwrap();
+        let mut panel = CommitPanel::default();
+        panel.update(&dir, &git::status(&dir).unwrap());
+        // the Changes group's docs/ title, then its two ticked files, then the unversioned
+        // one under its own docs/ title
+        assert_eq!(
+            shown(&panel),
+            [
+                "▾ docs/ 2 files",
+                "  a.txt",
+                "  b.txt",
+                "▾ docs/ 1 file",
+                "  new.txt",
+            ]
+        );
+        panel.select(0);
+        panel.toggle_selected();
+        assert!(!panel.is_checked(&dir.join("docs/a.txt")));
+        assert!(!panel.is_checked(&dir.join("docs/b.txt")));
+        assert!(
+            !panel.is_checked(&dir.join("docs/new.txt")),
+            "the unversioned file is outside this group's title"
+        );
+        // again: every file under the title is in
+        panel.toggle_selected();
+        assert!(panel.is_checked(&dir.join("docs/a.txt")));
+        assert!(panel.is_checked(&dir.join("docs/b.txt")));
+        // the Unversioned Files group's title takes just its own file
+        panel.select(3);
+        panel.toggle_selected();
+        assert!(panel.is_checked(&dir.join("docs/new.txt")));
+        panel.toggle_selected();
+        assert!(!panel.is_checked(&dir.join("docs/new.txt")));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn files_sort_ignoring_case_as_folders_do() {
+        let dir = git_repository("case-sort", &[("Zed.txt", "z\n"), ("b.txt", "b\n")]);
+        std::fs::write(dir.join("Zed.txt"), "z2\n").unwrap();
+        std::fs::write(dir.join("b.txt"), "b2\n").unwrap();
+        let mut panel = CommitPanel::default();
+        panel.update(&dir, &git::status(&dir).unwrap());
+        assert_eq!(shown(&panel), ["b.txt", "Zed.txt"]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn h_closes_an_open_title_and_selects_the_folder_above() {
+        // keep.txt keeps docs/ from merging with its only-subfolder guides/
+        let dir = git_repository(
+            "h-key",
+            &[("docs/keep.txt", "k\n"), ("docs/guides/a.txt", "a\n")],
+        );
+        std::fs::write(dir.join("docs/keep.txt"), "k2\n").unwrap();
+        std::fs::write(dir.join("docs/guides/a.txt"), "a2\n").unwrap();
+        let mut panel = CommitPanel::default();
+        panel.update(&dir, &git::status(&dir).unwrap());
+        // docs/, then guides/, then the file
+        assert_eq!(
+            shown(&panel),
+            [
+                "▾ docs/ 2 files",
+                "  ▾ guides/ 1 file",
+                "    a.txt",
+                "  keep.txt",
+            ]
+        );
+        // h on the open guides/ title closes it
+        panel.select(1);
+        panel.close_or_up();
+        assert!(panel.is_folder_selected());
+        assert!(shown(&panel)[1].contains('▸'));
+        // h again selects the docs/ title above it
+        panel.close_or_up();
+        assert_eq!(panel.selected(), 0);
+        assert!(shown(&panel)[0].contains('▾'), "docs/ is still open");
+        // h on the open docs/ title closes it
+        panel.close_or_up();
+        assert_eq!(panel.selected(), 0);
+        assert!(shown(&panel)[0].contains('▸'));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn h_on_a_file_selects_its_folders_title_and_does_nothing_at_the_top_level() {
+        let dir = git_repository("h-file", &[("docs/a.txt", "a\n"), ("root.txt", "r\n")]);
+        std::fs::write(dir.join("docs/a.txt"), "a2\n").unwrap();
+        std::fs::write(dir.join("root.txt"), "r2\n").unwrap();
+        let mut panel = CommitPanel::default();
+        panel.update(&dir, &git::status(&dir).unwrap());
+        // docs/, then its file, then the root-level one
+        assert_eq!(shown(&panel), ["▾ docs/ 1 file", "  a.txt", "root.txt"]);
+        // h on the file selects the docs/ title above it
+        panel.select(1);
+        panel.close_or_up();
+        assert_eq!(panel.selected(), 0);
+        // h on the top-level file does nothing
+        panel.select(2);
+        panel.close_or_up();
+        assert_eq!(panel.selected(), 2);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_folder_whose_only_content_is_one_subfolder_merges_with_it() {
+        let dir = git_repository(
+            "merged-chain",
+            &[("src/main.rs", "m\n"), ("src/ui/deep/er/x.rs", "x\n")],
+        );
+        std::fs::write(dir.join("src/main.rs"), "m2\n").unwrap();
+        std::fs::write(dir.join("src/ui/deep/er/x.rs"), "x2\n").unwrap();
+        let mut panel = CommitPanel::default();
+        panel.update(&dir, &git::status(&dir).unwrap());
+        // one title for the ui/deep/er chain, at its deepest folder
+        assert_eq!(
+            shown(&panel),
+            [
+                "▾ src/ 2 files",
+                "  ▾ ui/deep/er/ 1 file",
+                "    x.rs",
+                "  main.rs",
+            ]
+        );
+        // closing the merged title hides its file, and stays closed across a new status
+        panel.select(1);
+        panel.toggle_folder();
+        assert_eq!(
+            shown(&panel),
+            ["▾ src/ 2 files", "  ▸ ui/deep/er/ 1 file", "  main.rs"]
+        );
+        std::fs::write(dir.join("src/main.rs"), "m3\n").unwrap();
+        panel.update(&dir, &git::status(&dir).unwrap());
+        assert!(shown(&panel)[1].contains('▸'));
+        // <Space> on the merged title takes its file out of the commit, and back in
+        panel.toggle_folder();
+        assert_eq!(panel.selected(), 1, "the selection stays on the title");
+        panel.toggle_selected();
+        assert!(!panel.is_checked(&dir.join("src/ui/deep/er/x.rs")));
+        panel.toggle_selected();
+        assert!(panel.is_checked(&dir.join("src/ui/deep/er/x.rs")));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_folders_tick_shows_all_some_or_none_of_its_files() {
+        let dir = git_repository(
+            "folder-states",
+            &[("docs/a.txt", "a\n"), ("docs/b.txt", "b\n")],
+        );
+        std::fs::write(dir.join("docs/a.txt"), "a2\n").unwrap();
+        std::fs::write(dir.join("docs/b.txt"), "b2\n").unwrap();
+        let mut panel = CommitPanel::default();
+        panel.update(&dir, &git::status(&dir).unwrap());
+        // the docs/ title: both files ticked with all their changes
+        assert_eq!(panel.folder_tick(0), Tick::All);
+        // one file out: some
+        panel.select(1);
+        panel.toggle_selected();
+        assert_eq!(panel.folder_tick(0), Tick::Some);
+        // both out: none
+        panel.select(2);
+        panel.toggle_selected();
+        assert_eq!(panel.folder_tick(0), Tick::None);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_partly_ticked_file_makes_its_folders_tick_some() {
+        let dir = git_repository(
+            "folder-partial",
+            &[("docs/f.txt", "1\n2\n3\n4\n5\n6\n7\n8\n9\n")],
+        );
+        std::fs::write(dir.join("docs/f.txt"), "ONE\n2\n3\n4\n5\n6\n7\n8\nNINE\n").unwrap();
+        let mut panel = CommitPanel::default();
+        panel.update(&dir, &git::status(&dir).unwrap());
+        panel.select(1); // the file under the docs/ title
+        panel.refresh_preview(&dir, false);
+        assert_eq!(panel.folder_tick(0), Tick::All);
+        // one of the file's two changes left out: [-] although the file is ticked
+        panel.move_chunk(true);
+        panel.toggle_chunk();
+        assert!(panel.is_partial(&dir.join("docs/f.txt")));
+        assert_eq!(panel.folder_tick(0), Tick::Some);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn committing_needs_a_message_and_files_and_then_clears() {
         let dir = git_repository("panel-commit", &[("a.txt", "a\n")]);
         std::fs::write(dir.join("a.txt"), "a2\n").unwrap();
         let mut panel = CommitPanel::default();
-        panel.update(&git::status(&dir).unwrap());
+        panel.update(&dir, &git::status(&dir).unwrap());
         let commit = |panel: &mut CommitPanel| {
             let request = panel.prepare(&dir)?;
             let summary = request.run()?;
@@ -618,7 +1221,7 @@ mod tests {
         let dir = git_repository("preview-colours", &[("a.rs", "/* x\ny */\n")]);
         std::fs::write(dir.join("a.rs"), "// x\ny\n").unwrap();
         let mut panel = CommitPanel::default();
-        panel.update(&git::status(&dir).unwrap());
+        panel.update(&dir, &git::status(&dir).unwrap());
         panel.refresh_preview(&dir, false);
         let preview = panel.preview().unwrap();
         let lines = preview.lines.as_ref().unwrap();
@@ -642,7 +1245,7 @@ mod tests {
         std::fs::write(dir.join("f.txt"), "ONE\n2\n3\n4\n5\n6\n7\n8\nNINE\n").unwrap();
         let path = dir.join("f.txt");
         let mut panel = CommitPanel::default();
-        panel.update(&git::status(&dir).unwrap());
+        panel.update(&dir, &git::status(&dir).unwrap());
         panel.refresh_preview(&dir, false);
         assert_eq!(panel.preview().unwrap().block_count, 2);
 
@@ -678,7 +1281,7 @@ mod tests {
         std::fs::write(dir.join("a.txt"), "a2\n").unwrap();
         std::fs::write(dir.join("b.txt"), "b2\n").unwrap();
         let mut panel = CommitPanel::default();
-        panel.update(&git::status(&dir).unwrap());
+        panel.update(&dir, &git::status(&dir).unwrap());
         let shown = |panel: &CommitPanel| {
             let preview = panel.preview().unwrap();
             let last = preview.lines.as_ref().unwrap().last().unwrap().text.clone();

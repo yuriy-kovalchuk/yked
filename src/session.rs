@@ -1063,6 +1063,7 @@ impl Session {
 
     fn popup_action(&mut self, action: PopupAction) {
         if let Some(Popup::File(dialog)) = &self.popup {
+            let is_paste = matches!(dialog, FileDialog::Paste { .. });
             match action {
                 PopupAction::Open => {
                     // a name already taken keeps the dialog open, to type another
@@ -1070,11 +1071,19 @@ impl Session {
                         && self.run_file_request(&request)
                     {
                         self.close_popup();
+                        // pasted once: the item is not waiting anymore
+                        if is_paste && let Some(tree) = self.project_mut() {
+                            tree.set_clipboard(None);
+                        }
                     }
                     return;
                 }
                 PopupAction::Close => {
                     self.close_popup();
+                    // cancelling ends the paste too: the item is not waiting anymore
+                    if is_paste && let Some(tree) = self.project_mut() {
+                        tree.set_clipboard(None);
+                    }
                     return;
                 }
                 _ => {}
@@ -1258,7 +1267,7 @@ impl Session {
             FileRequest::Rename { from: path, .. } | FileRequest::Delete(path) => {
                 self.editor.open_files_under(path)
             }
-            FileRequest::Create { .. } => Vec::new(),
+            FileRequest::Create { .. } | FileRequest::Copy { .. } => Vec::new(),
             FileRequest::RollBack { change, .. } => {
                 // git works on files: the file's unsaved edits are saved first, then rolled
                 // back too
@@ -1268,7 +1277,9 @@ impl Session {
         };
         // a typed name can climb out (`../../x`) or be absolute: it must land in the project
         let target = match request {
-            FileRequest::Create { path, .. } | FileRequest::Rename { to: path, .. } => Some(path),
+            FileRequest::Create { path, .. }
+            | FileRequest::Rename { to: path, .. }
+            | FileRequest::Copy { to: path, .. } => Some(path),
             FileRequest::Delete(_) | FileRequest::RollBack { .. } => None,
         };
         if let Some(target) = target.filter(|target| !is_inside(&root, target)) {
@@ -1298,6 +1309,9 @@ impl Session {
                     self.editor.rename_open_file(opened, &moved);
                 }
                 (format!("Renamed {} to {}", name(from), name(to)), Some(to))
+            }
+            FileRequest::Copy { from, to } => {
+                (format!("Copied {} to {}", name(from), name(to)), Some(to))
             }
             FileRequest::Delete(path) => {
                 for (opened, _) in &affected {
@@ -2358,6 +2372,58 @@ impl Session {
             return;
         };
         let selected = tree.selected_entry().map(|entry| entry.path.clone());
+        if matches!(action, ProjectAction::Copy | ProjectAction::Cut) {
+            if let Some(path) = &selected {
+                let is_cut = action == ProjectAction::Cut;
+                tree.set_clipboard(Some((path.clone(), is_cut)));
+                let name = relative_name(&self.project_root(), path);
+                let verb = if is_cut { "Cut" } else { "Copied" };
+                self.editor.show_message(format!("{verb} {name}"));
+            }
+            return;
+        }
+        if action == ProjectAction::Paste {
+            let plan = self
+                .project
+                .as_ref()
+                .filter(|_| self.is_project_shown)
+                .and_then(|tree| {
+                    let (source, is_cut) = tree.clipboard()?;
+                    let folder = tree.folder_for_new();
+                    let name = source.file_name()?;
+                    let to = folder.join(name);
+                    Some((source.to_path_buf(), is_cut, folder, to))
+                });
+            let Some((source, is_cut, folder, to)) = plan else {
+                self.editor
+                    .show_message("project: nothing copied or cut yet".to_string());
+                return;
+            };
+            if std::fs::symlink_metadata(&to).is_ok() {
+                // a name already taken: ask for a new one, proposed as name-new
+                self.open_popup(Popup::File(FileDialog::paste(&source, is_cut, &folder)));
+                return;
+            }
+            // a cut is a move: an open tab of the file follows it, as with `r`
+            let request = if is_cut {
+                FileRequest::Rename {
+                    from: source,
+                    to: to.clone(),
+                }
+            } else {
+                FileRequest::Copy {
+                    from: source,
+                    to: to.clone(),
+                }
+            };
+            if self.run_file_request(&request)
+                && let Some(tree) = self.project_mut()
+            {
+                // pasted once: the item is not waiting to be pasted anymore
+                tree.set_clipboard(None);
+            }
+            return;
+        }
         let dialog = match action {
             ProjectAction::Add => Some(FileDialog::new_file(&tree.folder_for_new(), tree.root())),
             ProjectAction::Rename => selected.as_deref().map(FileDialog::rename),
@@ -2371,7 +2437,12 @@ impl Session {
             return;
         }
         let opened = match action {
-            ProjectAction::Add | ProjectAction::Rename | ProjectAction::Delete => return,
+            ProjectAction::Add
+            | ProjectAction::Rename
+            | ProjectAction::Delete
+            | ProjectAction::Copy
+            | ProjectAction::Cut
+            | ProjectAction::Paste => return,
             ProjectAction::Refresh => {
                 if let Err(error) = tree.reload() {
                     self.editor.show_message(format!("project: {error}"));
@@ -2837,6 +2908,109 @@ mod tests {
         // a folder goes with what is in it
         session.press("ggd<CR>");
         assert!(!root.join("docs").exists());
+    }
+
+    #[test]
+    fn a_copied_item_is_pasted_once_then_left_alone() {
+        let (mut session, root) = on_folder("copy-paste", "");
+        session.press("p");
+        assert_eq!(
+            session.editor().status(),
+            Some("project: nothing copied or cut yet")
+        );
+
+        // `y` on notes.txt copies it
+        session.press("jy");
+        assert_eq!(session.editor().status(), Some("Copied notes.txt"));
+
+        // pasting onto the same folder asks for a name, proposed as notes-new.txt; Esc
+        // cancels and nothing is made
+        session.press("p");
+        let Some(Popup::File(dialog)) = session.popup() else {
+            panic!("the new-name dialog is open");
+        };
+        assert_eq!(dialog.text(), Some("notes-new.txt"));
+        session.press("<Esc>");
+        assert!(!root.join("notes-new.txt").exists(), "Esc cancels it");
+
+        // cancelling ends the paste too: the item is not waiting anymore
+        session.press("p");
+        assert_eq!(
+            session.editor().status(),
+            Some("project: nothing copied or cut yet")
+        );
+
+        // copy again and paste into a free spot: once, and selected where it landed
+        session.press("y");
+        session.press("kp");
+        assert!(root.join("docs/notes.txt").is_file());
+        assert!(
+            root.join("notes.txt").is_file(),
+            "a copy keeps the original"
+        );
+        assert_eq!(
+            session.editor().status(),
+            Some("Copied notes.txt to docs/notes.txt")
+        );
+        assert_eq!(
+            session.project().unwrap().selected_entry().unwrap().path,
+            root.join("docs/notes.txt")
+        );
+
+        // pasted once: the item is not waiting anymore
+        session.press("p");
+        assert_eq!(
+            session.editor().status(),
+            Some("project: nothing copied or cut yet")
+        );
+    }
+
+    #[test]
+    fn a_cut_pasted_onto_a_taken_name_moves_it_under_the_new_one() {
+        let (mut session, root) = on_folder("cut-paste-new", "");
+        session.press("jx");
+        session.press("p");
+        let Some(Popup::File(dialog)) = session.popup() else {
+            panic!("the new-name dialog is open");
+        };
+        assert_eq!(dialog.text(), Some("notes-new.txt"));
+        // typing another name is allowed
+        session.press("<C-u>kept.txt<CR>");
+        assert!(!root.join("notes.txt").exists(), "it moved");
+        assert_eq!(
+            std::fs::read_to_string(root.join("kept.txt")).unwrap(),
+            "note\n"
+        );
+        assert_eq!(
+            session.editor().status(),
+            Some("Renamed notes.txt to kept.txt")
+        );
+        // the cut is gone: pasting again has nothing to paste
+        session.press("p");
+        assert_eq!(
+            session.editor().status(),
+            Some("project: nothing copied or cut yet")
+        );
+    }
+
+    #[test]
+    fn a_cut_item_is_moved_and_not_left_behind() {
+        let (mut session, root) = on_folder("cut-paste", "");
+        session.press("jx");
+        assert_eq!(session.editor().status(), Some("Cut notes.txt"));
+        session.press("kp");
+        assert!(!root.join("notes.txt").exists(), "moved, not copied");
+        assert!(root.join("docs/notes.txt").is_file());
+        assert_eq!(
+            session.editor().status(),
+            Some("Renamed notes.txt to docs/notes.txt")
+        );
+        // the cut is gone: pasting again has nothing to paste
+        session.press("p");
+        assert_eq!(
+            session.editor().status(),
+            Some("project: nothing copied or cut yet")
+        );
     }
 
     #[test]

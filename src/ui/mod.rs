@@ -1734,7 +1734,7 @@ cd",
             tree: &tree,
             has_focus: true,
         };
-        let mut terminal = Terminal::new(TestBackend::new(60, 6)).unwrap();
+        let mut terminal = Terminal::new(TestBackend::new(60, 7)).unwrap();
         terminal
             .draw(|frame| {
                 let screen = Screen {
@@ -1754,12 +1754,13 @@ cd",
             "{}",
             row(0)
         );
-        // with focus, the tree's own keys at its foot
+        // with focus, the tree's own keys at its foot, wrapped to the panel's width
         assert!(
             row(3).starts_with(" a new  r rename  d delete"),
             "{}",
             row(3)
         );
+        assert!(row(4).starts_with(" u refresh"), "{}", row(4));
         let folder_icon = icons::for_folder(false).0;
         let file_icon = icons::for_file("README.md").0;
         assert!(
@@ -1772,12 +1773,12 @@ cd",
             "{}",
             row(2)
         );
-        assert_eq!(screen[(5, 1)].bg, SELECTION_STYLE.bg.unwrap());
+        assert_eq!(screen[(1, 1)].bg, SELECTION_STYLE.bg.unwrap());
         // the editor starts after the tree and its separator
         assert_eq!(screen[(31, 1)].symbol(), "│");
         let editor_part: String = row(1).chars().skip(32).collect();
         assert!(editor_part.contains("hello"), "{}", row(1));
-        assert!(row(4).contains("PROJECT"), "{}", row(4));
+        assert!(row(5).contains("PROJECT"), "{}", row(5));
     }
 
     fn layout_of(

@@ -406,6 +406,10 @@ fn bind_project(keymap: &mut Keymap) {
         (chars("a"), Add),
         (chars("r"), Rename),
         (chars("d"), Delete),
+        // LazyVim's explorer copies with y, cuts with x, pastes with p
+        (chars("y"), Copy),
+        (chars("x"), Cut),
+        (chars("p"), Paste),
         (chars("u"), Refresh),
         (chars("H"), ToggleHidden),
         (chars("I"), ToggleIgnored),

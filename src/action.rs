@@ -27,6 +27,13 @@ pub enum ProjectAction {
     Rename,
     /// `d`: deletes the selected file or folder, once confirmed.
     Delete,
+    /// `y`: copies the selected file or folder, until pasted or copied over.
+    Copy,
+    /// `x`: cuts the selected file or folder, to move it on paste.
+    Cut,
+    /// `p`: pastes what `y` copied or `x` cut into the selected folder, or beside the
+    /// selected file.
+    Paste,
     /// `u`: reads the folders again.
     Refresh,
     /// `H`: hidden files (`.env`, `.config/`) shown and searched, or not.

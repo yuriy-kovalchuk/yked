@@ -1299,19 +1299,23 @@ mod tests {
     #[test]
     fn an_empty_window_shows_the_main_keys_until_you_type() {
         let shows_hints = |editor: &Editor| {
-            let rows = screen(editor, 60, 14);
+            let rows = screen(editor, 100, 14);
             rows.iter().any(|row| row.contains("Search Everywhere"))
         };
         let empty = editor_after(Buffer::default(), "");
-        let rows = screen(&empty, 60, 14);
+        let rows = screen(&empty, 100, 14);
         let hint = rows.iter().position(|row| row.contains("Git")).unwrap();
         assert!(rows[hint].contains("<Space>gg"), "{rows:#?}");
+        assert!(
+            rows[1].contains("Project") && rows[1].contains("Global"),
+            "two columns of tips: {rows:#?}"
+        );
         assert!(
             !rows.iter().any(|row| row.contains("<M-")),
             "no Alt keys: {rows:#?}"
         );
         assert!(
-            rows[1].trim().is_empty(),
+            rows[0].trim().is_empty(),
             "centred, not at the top: {rows:#?}"
         );
         assert!(
@@ -1734,7 +1738,7 @@ cd",
             tree: &tree,
             has_focus: true,
         };
-        let mut terminal = Terminal::new(TestBackend::new(60, 7)).unwrap();
+        let mut terminal = Terminal::new(TestBackend::new(60, 6)).unwrap();
         terminal
             .draw(|frame| {
                 let screen = Screen {
@@ -1754,13 +1758,6 @@ cd",
             "{}",
             row(0)
         );
-        // with focus, the tree's own keys at its foot, wrapped to the panel's width
-        assert!(
-            row(3).starts_with(" a new  r rename  d delete"),
-            "{}",
-            row(3)
-        );
-        assert!(row(4).starts_with(" u refresh"), "{}", row(4));
         let folder_icon = icons::for_folder(false).0;
         let file_icon = icons::for_file("README.md").0;
         assert!(
@@ -1778,7 +1775,7 @@ cd",
         assert_eq!(screen[(31, 1)].symbol(), "│");
         let editor_part: String = row(1).chars().skip(32).collect();
         assert!(editor_part.contains("hello"), "{}", row(1));
-        assert!(row(5).contains("PROJECT"), "{}", row(5));
+        assert!(row(4).contains("PROJECT"), "{}", row(4));
     }
 
     fn layout_of(

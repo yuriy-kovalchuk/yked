@@ -8,7 +8,6 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
-use super::theme::HINT_STYLE;
 use super::{SELECTION_STYLE, icons, scrolled_to, theme};
 use crate::git::{FileStatus, Status as GitStatus};
 use crate::project::{Entry, EntryKind, ProjectTree};
@@ -50,34 +49,6 @@ fn name_style(
     }
 }
 
-/// The tree's own keys, at its foot while it has focus, packed into rows that fit the
-/// panel's width.
-const HINT_ITEMS: [&str; 4] = ["a new", "r rename", "d delete", "u refresh"];
-
-/// The hint items packed into rows of at most `width` columns, each row starting with a
-/// space; a lone item longer than `width` stands on its own row (and is cut short).
-fn hint_lines(width: usize) -> Vec<String> {
-    let mut lines = Vec::new();
-    let mut line = String::new();
-    for item in HINT_ITEMS {
-        let candidate = if line.is_empty() {
-            format!(" {item}")
-        } else {
-            format!("{line}  {item}")
-        };
-        if candidate.chars().count() <= width || line.is_empty() {
-            line = candidate;
-        } else {
-            lines.push(std::mem::take(&mut line));
-            line = format!(" {item}");
-        }
-    }
-    if !line.is_empty() {
-        lines.push(line);
-    }
-    lines
-}
-
 /// The tool window as drawn: its tree, and whether it has focus.
 #[derive(Clone, Copy)]
 pub struct ProjectPanel<'a> {
@@ -94,20 +65,8 @@ pub fn render(
 ) -> (Rect, usize) {
     let [tree_area, separator_area] =
         Layout::horizontal([Constraint::Fill(1), Constraint::Length(1)]).areas(area);
-    let hints = if panel.has_focus {
-        hint_lines(tree_area.width as usize)
-    } else {
-        Vec::new()
-    };
-    let hint_height = hints.len() as u16;
-    let [header_area, rows_area, hint_area] = Layout::vertical([
-        Constraint::Length(1),
-        Constraint::Fill(1),
-        Constraint::Length(hint_height),
-    ])
-    .areas(tree_area);
-    let hint_rows: Vec<Line> = hints.into_iter().map(Line::raw).collect();
-    frame.render_widget(Paragraph::new(hint_rows).style(HINT_STYLE), hint_area);
+    let [header_area, rows_area] =
+        Layout::vertical([Constraint::Length(1), Constraint::Fill(1)]).areas(tree_area);
     let tree = panel.tree;
     let title = format!(" Project: {}", tree.title());
     frame.render_widget(Paragraph::new(title).style(HEADER_STYLE), header_area);
@@ -172,8 +131,6 @@ pub fn render(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ratatui::Terminal;
-    use ratatui::backend::TestBackend;
     use std::path::PathBuf;
 
     fn entry(is_hidden: bool, is_ignored: bool) -> Entry {
@@ -225,44 +182,5 @@ mod tests {
         assert_eq!(scrolled_to(0, 3, 10), 0);
         assert_eq!(scrolled_to(0, 12, 10), 3);
         assert_eq!(scrolled_to(5, 2, 10), 2);
-    }
-
-    #[test]
-    fn the_hints_pack_into_rows_that_fit_the_panel() {
-        // wide enough for all four on one row
-        assert_eq!(hint_lines(40), [" a new  r rename  d delete  u refresh"]);
-        // the default width of 32: two rows
-        assert_eq!(hint_lines(32), [" a new  r rename  d delete", " u refresh"]);
-        // the least width of 16: as few rows as it takes
-        assert_eq!(
-            hint_lines(16),
-            [" a new  r rename", " d delete", " u refresh"]
-        );
-    }
-
-    #[test]
-    fn every_hint_is_shown_at_the_default_width() {
-        let dir = crate::testing::TempDir::new("project-hints");
-        let tree = ProjectTree::open(dir.path()).unwrap();
-        let mut terminal = Terminal::new(TestBackend::new(60, 12)).unwrap();
-        terminal
-            .draw(|frame| {
-                render(
-                    frame,
-                    ProjectPanel {
-                        tree: &tree,
-                        has_focus: true,
-                    },
-                    None,
-                    Rect::new(0, 0, 32, 10),
-                );
-            })
-            .unwrap();
-        let rows = crate::testing::screen_rows(terminal.backend().buffer());
-        assert!(rows.iter().any(|row| row.contains("a new")), "{rows:#?}");
-        assert!(
-            rows.iter().any(|row| row.contains("u refresh")),
-            "{rows:#?}"
-        );
     }
 }

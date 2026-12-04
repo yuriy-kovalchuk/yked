@@ -9,7 +9,7 @@ use ratatui::widgets::Paragraph;
 
 use super::theme::{BORDER_STYLE, DIM_HINT_STYLE as HINT_STYLE};
 use super::{SELECTION_STYLE, icons, scrolled_to};
-use crate::popup::{Everywhere, EverywhereTab};
+use crate::popup::{Everywhere, EverywhereTab, QueryInput};
 use crate::search::{FileSearch, SearchResult};
 
 const TAB_STYLE: Style = Style::new()
@@ -58,10 +58,17 @@ pub fn render(frame: &mut Frame, everywhere: &Everywhere, screen: Rect) -> (Rect
     }
 
     let prompt = format!(" {SEARCH_ICON} ");
+    // the query, with the window keeping its cursor in sight
+    let (shown_prompt, shown_text, column) = super::input_window(
+        usize::from(input.width),
+        &prompt,
+        everywhere.typed(),
+        everywhere.cursor(),
+    );
     frame.render_widget(
         Paragraph::new(Line::from(vec![
-            Span::styled(prompt.clone(), HINT_STYLE),
-            Span::raw(everywhere.query()),
+            Span::styled(shown_prompt, HINT_STYLE),
+            Span::raw(shown_text),
         ])),
         input,
     );
@@ -73,9 +80,7 @@ pub fn render(frame: &mut Frame, everywhere: &Everywhere, screen: Rect) -> (Rect
         EverywhereTab::Text => super::find::status(&everywhere.text),
     };
     frame.render_widget(Paragraph::new(Line::from(status).right_aligned()), input);
-    let typed = prompt.chars().count() + everywhere.query().chars().count();
-    let cursor_x = input.x + (typed as u16).min(input.width.saturating_sub(1));
-    frame.set_cursor_position((cursor_x, input.y));
+    frame.set_cursor_position((input.x + column, input.y));
     frame.render_widget(
         Paragraph::new("─".repeat(separator.width.into())).style(BORDER_STYLE),
         separator,

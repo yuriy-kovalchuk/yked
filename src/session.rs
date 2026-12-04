@@ -1130,6 +1130,7 @@ impl Session {
             PopupAction::Backspace => popup.backspace(),
             PopupAction::DeleteWord => popup.delete_word(),
             PopupAction::Clear => popup.clear(),
+            PopupAction::MoveCursor { chars } => popup.move_cursor(chars),
             PopupAction::ToggleMatchCase => popup.toggle(|options| options.match_case ^= true),
             PopupAction::ToggleWholeWords => popup.toggle(|options| options.whole_words ^= true),
             PopupAction::ToggleRegex => popup.toggle(|options| options.regex ^= true),
@@ -2116,6 +2117,7 @@ impl Session {
             }
             GitAction::StopFilter { is_kept } => panel.stop_filter(is_kept),
             GitAction::Backspace => panel.backspace(),
+            GitAction::MoveCursor { chars } => panel.move_cursor(chars),
             GitAction::TagCommit => self.tag_commit(),
             GitAction::ForcePush => self.ask_force_push(),
             GitAction::Close => self.focus = Focus::Editor,
@@ -4889,6 +4891,51 @@ mod tests {
         let (session, _root) = on_folder("query", "jl  notes<BS><BS>tq<C-n><C-p>");
         assert_eq!(files_popup(&session).query(), "nottq");
         assert_eq!(session.editor().buffer().line(0).to_string(), "note");
+    }
+
+    #[test]
+    fn search_everywhere_moves_its_cursor_like_a_popup_input() {
+        let (mut session, _root) = on_folder("search-cursor", "");
+        session.press("  notes");
+        assert_eq!(files_popup(&session).query(), "notes");
+        // Left twice, then typing: the letter goes where the cursor is
+        session.press("<Left><Left>X");
+        assert_eq!(files_popup(&session).query(), "notXes");
+        session.press("<End><BS>");
+        assert_eq!(files_popup(&session).query(), "notXe");
+        session.press("<Home>M");
+        assert_eq!(files_popup(&session).query(), "MnotXe");
+    }
+
+    #[test]
+    fn the_rename_dialog_moves_its_cursor_and_types_there() {
+        let (mut session, _root) = on_folder("rename-cursor", "");
+        fn typed(session: &Session) -> Option<&str> {
+            match session.popup() {
+                Some(Popup::File(dialog)) => dialog.text(),
+                _ => panic!("the rename dialog is open"),
+            }
+        }
+        session.press("jr");
+        assert_eq!(typed(&session), Some("notes.txt"));
+        // the cursor starts behind the name; Left moves through it, typing goes there
+        session.press("<Left><Left><Left><Left>X");
+        assert_eq!(typed(&session), Some("notesX.txt"));
+        session.press("<BS>");
+        assert_eq!(typed(&session), Some("notes.txt"));
+        session.press("<Esc>");
+    }
+
+    #[test]
+    fn the_git_filter_moves_its_cursor_like_a_popup_input() {
+        let dir = crate::testing::git_repository("filter-cursor", &[("a.txt", "start\n")]);
+        let mut session = on_repository(&dir, Buffer::from_text(""));
+        session.press(" gg/start");
+        assert_eq!(session.input_mode(), Mode::GitFilter);
+        // Left twice, then typing: the letter goes where the cursor is
+        session.press("<Left><Left>X");
+        assert_eq!(session.git_panel().unwrap().filter(), "staXrt");
+        session.press("<Esc>");
     }
 
     #[test]

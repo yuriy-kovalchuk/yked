@@ -8,6 +8,7 @@ use ratatui::widgets::Paragraph;
 
 use super::theme::{BORDER_STYLE, DIM_HINT_STYLE as HINT_STYLE};
 use crate::help::{Help, Row};
+use crate::popup::QueryInput;
 
 const TITLE_STYLE: Style = Style::new()
     .fg(Color::Rgb(0xcc, 0x78, 0x32))
@@ -40,10 +41,17 @@ pub fn render(frame: &mut Frame, help: &Help, screen: Rect) -> (Rect, usize) {
         .iter()
         .filter(|row| matches!(row, Row::Entry { .. }))
         .count();
+    // the query, with the window keeping its cursor in sight
+    let (shown_prompt, shown_text, column) = super::input_window(
+        usize::from(input.width),
+        &prompt,
+        help.query(),
+        help.cursor(),
+    );
     frame.render_widget(
         Paragraph::new(Line::from(vec![
-            Span::styled(prompt.clone(), HINT_STYLE),
-            Span::raw(help.query()),
+            Span::styled(shown_prompt, HINT_STYLE),
+            Span::raw(shown_text),
         ])),
         input,
     );
@@ -51,11 +59,7 @@ pub fn render(frame: &mut Frame, help: &Help, screen: Rect) -> (Rect, usize) {
         Paragraph::new(Line::styled(format!("{entries} entries "), HINT_STYLE).right_aligned()),
         input,
     );
-    let typed = prompt.chars().count() + help.query().chars().count();
-    frame.set_cursor_position((
-        input.x + (typed as u16).min(input.width.saturating_sub(1)),
-        input.y,
-    ));
+    frame.set_cursor_position((input.x + column, input.y));
     frame.render_widget(
         Paragraph::new("─".repeat(rule.width.into())).style(BORDER_STYLE),
         rule,

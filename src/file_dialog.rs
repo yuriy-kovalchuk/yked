@@ -19,9 +19,14 @@ pub enum FileDialog {
         /// `folder` as shown, from the project's root.
         shown: String,
         text: String,
+        cursor: usize,
     },
     /// A new name for `path`, inside its folder; it starts as the name it has.
-    Rename { path: PathBuf, text: String },
+    Rename {
+        path: PathBuf,
+        text: String,
+        cursor: usize,
+    },
     /// `p` where the name is taken: a new name for the item pasted into `folder`, starting
     /// as the name with `-new` before its extension; a cut moves it, a copy keeps both.
     Paste {
@@ -29,6 +34,7 @@ pub enum FileDialog {
         is_cut: bool,
         folder: PathBuf,
         text: String,
+        cursor: usize,
     },
     /// Delete `path`? Enter says yes.
     Delete { path: PathBuf, shown: String },
@@ -70,26 +76,33 @@ impl FileDialog {
             folder: folder.to_path_buf(),
             shown: shown(folder, root),
             text: String::new(),
+            cursor: 0,
         }
     }
 
     /// `r`: a new name for `path`.
     pub fn rename(path: &Path) -> Self {
         let name = path.file_name().unwrap_or_default().to_string_lossy();
+        let text = name.into_owned();
+        let cursor = text.chars().count();
         FileDialog::Rename {
             path: path.to_path_buf(),
-            text: name.into_owned(),
+            text,
+            cursor,
         }
     }
 
     /// `p` onto a name already taken: a new name for `path` pasted into `folder`, proposed
     /// as the name with `-new` before its extension.
     pub fn paste(path: &Path, is_cut: bool, folder: &Path) -> Self {
+        let text = proposed_paste_name(path);
+        let cursor = text.chars().count();
         FileDialog::Paste {
             path: path.to_path_buf(),
             is_cut,
             folder: folder.to_path_buf(),
-            text: proposed_paste_name(path),
+            text,
+            cursor,
         }
     }
 
@@ -141,7 +154,7 @@ impl FileDialog {
                     is_folder: text.trim().ends_with('/'),
                 })
             }
-            FileDialog::Rename { path, text } => {
+            FileDialog::Rename { path, text, .. } => {
                 let name = text.trim().trim_end_matches('/');
                 let folder = path.parent()?;
                 (!name.is_empty()).then(|| Request::Rename {
@@ -154,6 +167,7 @@ impl FileDialog {
                 is_cut,
                 folder,
                 text,
+                ..
             } => {
                 let name = text.trim();
                 (!name.is_empty()).then(|| {
@@ -267,21 +281,54 @@ fn shown(path: &Path, root: &Path) -> String {
 
 /// Typing goes to the name, in the New and Rename dialogs.
 impl QueryInput for FileDialog {
+    fn typed(&self) -> &str {
+        match self {
+            FileDialog::New { text, .. }
+            | FileDialog::Rename { text, .. }
+            | FileDialog::Paste { text, .. } => text,
+            FileDialog::Delete { .. } | FileDialog::RollBack { .. } => "",
+        }
+    }
+
     fn edit_query(&mut self, edit: impl FnOnce(&mut String)) {
         if let Some(text) = self.text_mut() {
             edit(text);
         }
     }
 
-    /// `<C-w>`: the last part of the path typed, back to the `/` before it.
+    fn cursor(&self) -> usize {
+        match self {
+            FileDialog::New { text, cursor, .. }
+            | FileDialog::Rename { text, cursor, .. }
+            | FileDialog::Paste { text, cursor, .. } => (*cursor).min(text.chars().count()),
+            FileDialog::Delete { .. } | FileDialog::RollBack { .. } => 0,
+        }
+    }
+
+    fn set_cursor(&mut self, at: usize) {
+        if let Some(text) = self.text_mut() {
+            let at = at.min(text.chars().count());
+            match self {
+                FileDialog::New { cursor, .. }
+                | FileDialog::Rename { cursor, .. }
+                | FileDialog::Paste { cursor, .. } => *cursor = at,
+                FileDialog::Delete { .. } | FileDialog::RollBack { .. } => {}
+            }
+        }
+    }
+
+    /// `<C-w>`: the last part of the path typed, back to the `/` before the cursor.
     fn delete_word(&mut self) {
-        self.edit_query(|text| {
-            let kept = text
-                .trim_end_matches('/')
-                .rfind('/')
-                .map_or(0, |slash| slash + 1);
-            text.truncate(kept);
-        });
+        let at = self.cursor();
+        if let Some(text) = self.text_mut() {
+            let head_end = crate::popup::byte_at(text, at);
+            let head = &text[..head_end];
+            let kept = head.trim_end_matches('/');
+            let start = kept.rfind('/').map_or(0, |slash| slash + 1);
+            let gone = kept[start..].chars().count();
+            text.replace_range(start..head_end, "");
+            self.set_cursor(at - gone);
+        }
     }
 }
 

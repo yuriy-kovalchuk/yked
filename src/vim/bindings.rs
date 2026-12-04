@@ -667,6 +667,11 @@ fn bind_git(keymap: &mut Keymap) {
         (KeyCode::Enter, StopFilter { is_kept: true }),
         (KeyCode::Esc, StopFilter { is_kept: false }),
         (KeyCode::Backspace, Backspace),
+        // the cursor in the filter, as in the popups' inputs
+        (KeyCode::Left, MoveCursor { chars: -1 }),
+        (KeyCode::Right, MoveCursor { chars: 1 }),
+        (KeyCode::Home, MoveCursor { chars: isize::MIN }),
+        (KeyCode::End, MoveCursor { chars: isize::MAX }),
     ];
     for (key, action) in filter_keys {
         keymap.bind(filter, &[Key::plain(key)], actions([Action::Git(action)]));
@@ -822,6 +827,11 @@ fn bind_popups(keymap: &mut Keymap) {
         (Key::plain(KeyCode::Backspace), Backspace),
         (Key::ctrl('w'), DeleteWord),
         (Key::ctrl('u'), Clear),
+        // the cursor in the typed text; Home / End come in as the two extremes
+        (Key::plain(KeyCode::Left), MoveCursor { chars: -1 }),
+        (Key::plain(KeyCode::Right), MoveCursor { chars: 1 }),
+        (Key::plain(KeyCode::Home), MoveCursor { chars: isize::MIN }),
+        (Key::plain(KeyCode::End), MoveCursor { chars: isize::MAX }),
         (Key::ctrl('t'), ToggleMatchCase),
         (Key::ctrl('e'), ToggleWholeWords),
         (Key::ctrl('g'), ToggleRegex),

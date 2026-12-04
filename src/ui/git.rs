@@ -7,13 +7,12 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Paragraph, Wrap};
 
-use unicode_width::UnicodeWidthStr;
-
 use super::theme::{BORDER_STYLE, HINT_STYLE, TITLE_STYLE};
 use super::{SELECTION_STYLE, branches, theme};
 use crate::git::graph::Cell as GraphCell;
 use crate::git::log::Commit;
 use crate::git_panel::{GitPanel, Pane};
+use crate::popup::QueryInput;
 use crate::text::counted;
 
 /// The selection in a pane without focus.
@@ -156,17 +155,24 @@ fn render_branches(frame: &mut Frame, panel: &GitPanel, area: Rect) -> (Rect, us
     let has_focus = panel.pane == Pane::Branches;
     let is_filtering = panel.filtering() == Some(Pane::Branches);
     let query = panel.branches.query();
-    // the whole list has room for its name; while filtering, the filter takes it
-    let title = if is_filtering || !query.is_empty() {
-        format!("Branches / {query}")
+    // the whole list has room for its name; while filtering, the filter takes it, and the
+    // title scrolls to keep the cursor in sight
+    let (title, column) = if is_filtering {
+        let (shown_prompt, shown_text, column) = super::input_window(
+            usize::from(area.width),
+            "Branches / ",
+            query,
+            panel.branches.cursor(),
+        );
+        (format!("{shown_prompt}{shown_text}"), column + 1)
+    } else if !query.is_empty() {
+        (format!("Branches / {query}"), 0)
     } else {
-        "Branches, Tags, Remotes".to_string()
+        ("Branches, Tags, Remotes".to_string(), 0)
     };
     let rows = header(frame, area, &title, has_focus);
     if is_filtering {
-        // in screen columns: a wide char (日) takes two
-        let column = format!(" {title}").width() as u16;
-        frame.set_cursor_position((area.x + column.min(area.width - 1), area.y));
+        frame.set_cursor_position((area.x + column.min(area.width.saturating_sub(1)), area.y));
     }
     let (lines, selected) = branches::list(&panel.branches, usize::from(rows.width), false);
     let (lines, top) = shown_lines(
@@ -190,16 +196,24 @@ fn render_log(frame: &mut Frame, panel: &GitPanel, area: Rect) -> (Rect, usize) 
     if !panel.is_complete() {
         log.push_str(" (more below)");
     }
-    let title = if panel.filtering() == Some(Pane::Log) || !panel.filter().is_empty() {
-        format!("{log}  / {}", panel.filter())
+    // while filtering, the filter takes the title's room, and the title scrolls to keep
+    // the cursor in sight
+    let (title, column) = if panel.filtering() == Some(Pane::Log) {
+        let (shown_prompt, shown_text, column) = super::input_window(
+            usize::from(area.width),
+            &format!("{log}  / "),
+            panel.filter(),
+            panel.cursor(),
+        );
+        (format!("{shown_prompt}{shown_text}"), column + 1)
+    } else if !panel.filter().is_empty() {
+        (format!("{log}  / {}", panel.filter()), 0)
     } else {
-        log.clone()
+        (log.clone(), 0)
     };
     let rows = header(frame, area, &title, has_focus);
     if panel.filtering() == Some(Pane::Log) {
-        // in screen columns: a wide char (日) takes two
-        let column = format!(" {log}  / {}", panel.filter()).width() as u16;
-        frame.set_cursor_position((area.x + column.min(area.width - 1), area.y));
+        frame.set_cursor_position((area.x + column.min(area.width.saturating_sub(1)), area.y));
     }
     // keep the selection in view, moving as little as possible
     let height = usize::from(rows.height);

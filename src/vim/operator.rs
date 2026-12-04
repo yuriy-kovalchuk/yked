@@ -14,6 +14,31 @@ pub enum Operator {
     Indent,
     /// `<`: one indent level out, on whole lines.
     Outdent,
+    /// `gu`: lowercase.
+    Lowercase,
+    /// `gU`: uppercase.
+    Uppercase,
+    /// `g~`: swaps the case.
+    SwapCase,
+    /// `gc`: comments the lines out, or back in when they all are, as Neovim's `gc`.
+    Comment,
+}
+
+impl Operator {
+    /// The key that, typed right after this `g` operator, takes whole lines (`gUU`, `gcc`).
+    pub fn line_key(self) -> Option<char> {
+        match self {
+            Operator::Lowercase => Some('u'),
+            Operator::Uppercase => Some('U'),
+            Operator::SwapCase => Some('~'),
+            Operator::Comment => Some('c'),
+            Operator::Delete
+            | Operator::Change
+            | Operator::Yank
+            | Operator::Indent
+            | Operator::Outdent => None,
+        }
+    }
 }
 
 /// Text an operator acts on.

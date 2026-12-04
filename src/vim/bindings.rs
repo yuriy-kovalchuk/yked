@@ -88,6 +88,14 @@ const OPERATORS: [(&str, Operator); 5] = [
     ("<", Operator::Outdent),
 ];
 
+/// Operators behind `g`; doubling the last key takes lines (`gUU`, `gcc`), so does `gUgU`.
+const G_OPERATORS: [(&str, Operator); 4] = [
+    ("gu", Operator::Lowercase),
+    ("gU", Operator::Uppercase),
+    ("g~", Operator::SwapCase),
+    ("gc", Operator::Comment),
+];
+
 /// What follows `i`/`a` in a text object. The opening-bracket keys trim the whitespace just
 /// inside the brackets for `i`, as LazyVim's mini.ai does; the closing ones don't.
 const TEXT_OBJECTS: [(char, TextObject); 18] = [
@@ -123,6 +131,8 @@ pub fn default_keymap() -> Keymap {
     bind_normal(&mut keymap);
     bind_visual(&mut keymap);
     bind_normal_and_visual(&mut keymap);
+    bind_scrolling(&mut keymap);
+    bind_not_yet(&mut keymap);
     bind_insert(&mut keymap);
     bind_command_line(&mut keymap);
     bind_project(&mut keymap);
@@ -193,7 +203,7 @@ fn bind_motions(keymap: &mut Keymap) {
 
 /// After an operator: text objects, and the operator keys again for whole lines (`dd`).
 fn bind_operator_pending(keymap: &mut Keymap) {
-    for (keys, operator) in OPERATORS {
+    for (keys, operator) in OPERATORS.into_iter().chain(G_OPERATORS) {
         keymap.bind(
             Mode::OperatorPending,
             &chars(keys),
@@ -272,7 +282,7 @@ fn bind_normal(keymap: &mut Keymap) {
     for (keys, binding) in bindings {
         keymap.bind(Mode::Normal, &chars(keys), binding);
     }
-    for (keys, operator) in OPERATORS {
+    for (keys, operator) in OPERATORS.into_iter().chain(G_OPERATORS) {
         keymap.bind(Mode::Normal, &chars(keys), Binding::Operator(operator));
     }
     keymap.bind(
@@ -280,6 +290,10 @@ fn bind_normal(keymap: &mut Keymap) {
         &[Key::ctrl('r')],
         Binding::Repeat(Action::Redo),
     );
+    // the jump list; terminals send <Tab> for Ctrl+I, so <Tab> does it too (bind_preview)
+    for (c, action) in [('o', Action::JumpBack), ('i', Action::JumpForward)] {
+        keymap.bind(Mode::Normal, &[Key::ctrl(c)], Binding::Repeat(action));
+    }
     // LazyVim's Esc also turns search highlighting off
     keymap.bind(
         Mode::Normal,
@@ -312,9 +326,15 @@ fn bind_visual(keymap: &mut Keymap) {
             ("p", Binding::Put { before: false }),
             ("P", Binding::Put { before: true }),
             ("o", actions([Action::SwapSelectionEnds])),
+            ("u", Binding::Operator(Operator::Lowercase)),
+            ("U", Binding::Operator(Operator::Uppercase)),
+            (":", actions([Action::SetMode(Mode::Command)])),
         ];
         for (keys, binding) in bindings {
             keymap.bind(mode, &chars(keys), binding);
+        }
+        for (keys, operator) in G_OPERATORS {
+            keymap.bind(mode, &chars(keys), Binding::Operator(operator));
         }
         for key in [Key::plain(KeyCode::Esc), Key::ctrl('c')] {
             keymap.bind(mode, &[key], actions([Action::SetMode(Mode::Normal)]));
@@ -823,6 +843,75 @@ fn bind_normal_and_visual(keymap: &mut Keymap) {
             Binding::Counted(CountedCommand::ToggleCase),
         );
         keymap.bind(mode, &chars("r"), Binding::AwaitChar(CharArgument::Replace));
+    }
+}
+
+/// Vim's scrolling keys, in Normal and Visual mode.
+fn bind_scrolling(keymap: &mut Keymap) {
+    use crate::action::Scroll::*;
+    let keys = [
+        (vec![Key::ctrl('d')], HalfPage { down: true }),
+        (vec![Key::ctrl('u')], HalfPage { down: false }),
+        (vec![Key::ctrl('f')], Page { down: true }),
+        (vec![Key::ctrl('b')], Page { down: false }),
+        (vec![Key::ctrl('e')], Line { down: true }),
+        (vec![Key::ctrl('y')], Line { down: false }),
+        (chars("zt"), CursorToTop),
+        (chars("zz"), CursorToMiddle),
+        (chars("zb"), CursorToBottom),
+    ];
+    for mode in [Mode::Normal, Mode::Visual, Mode::VisualLine] {
+        for (keys, scroll) in keys.clone() {
+            keymap.bind(
+                mode,
+                &keys,
+                Binding::Counted(CountedCommand::Scroll(scroll)),
+            );
+        }
+    }
+}
+
+const MACROS_NOT_YET: &str = "Macros (q, @) are not in yked yet";
+const MARKS_NOT_YET: &str = "Marks (m, ', `) are not in yked yet";
+
+/// Vim keys yked doesn't have yet: they say so instead of doing nothing, and those taking a
+/// char skip it, so `qa` or `ma` never runs `a` as a command.
+fn bind_not_yet(keymap: &mut Keymap) {
+    let unsupported = |message| Binding::AwaitChar(CharArgument::Unsupported(message));
+    for keys in ["q", "@"] {
+        keymap.bind(Mode::Normal, &chars(keys), unsupported(MACROS_NOT_YET));
+    }
+    keymap.bind(Mode::Normal, &chars("m"), unsupported(MARKS_NOT_YET));
+    let modes = [
+        Mode::Normal,
+        Mode::Visual,
+        Mode::VisualLine,
+        Mode::OperatorPending,
+    ];
+    for mode in modes {
+        for keys in ["'", "`"] {
+            keymap.bind(mode, &chars(keys), unsupported(MARKS_NOT_YET));
+        }
+    }
+    let messages = [
+        (chars("R"), "Replace mode (R) is not in yked yet"),
+        (chars("s"), "LazyVim's flash jump (s, S) is not in yked yet"),
+        (chars("S"), "LazyVim's flash jump (s, S) is not in yked yet"),
+        (
+            vec![Key::ctrl('v')],
+            "Visual block mode (Ctrl+V) is not in yked yet",
+        ),
+        (
+            vec![Key::ctrl('a')],
+            "Adding to a number (Ctrl+A, Ctrl+X) is not in yked yet",
+        ),
+        (
+            vec![Key::ctrl('x')],
+            "Adding to a number (Ctrl+A, Ctrl+X) is not in yked yet",
+        ),
+    ];
+    for (keys, message) in messages {
+        keymap.bind(Mode::Normal, &keys, actions([Action::Notify(message)]));
     }
 }
 

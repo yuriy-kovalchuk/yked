@@ -131,13 +131,14 @@ a new session-only action goes in that arm.
 | `src/input/` | `Key`, `Keymap`, `Binding`, `Dispatcher`. |
 | `src/vim/bindings.rs` | **All default key bindings.** One `bind_*` function per area. |
 | `src/vim/ex.rs` | `:` commands: `ExCommand`, `parse`, `NAMES`. |
-| `src/vim/motion/`, `text_object/`, `operator.rs`, `search.rs`, `register.rs`, `indent.rs` | Vim logic. |
+| `src/vim/motion/`, `text_object/`, `operator.rs`, `search.rs`, `register.rs`, `indent.rs`, `comment.rs` | Vim logic (`comment.rs`: `gc`'s toggle). |
 | `src/editor.rs` | `Editor`: mode, registers, search, `apply`, `:` command arms (`fn run`). |
 | `src/editor/document.rs` | `Document` (buffer + syntax) and `View` (cursor, scroll) of one tab. |
 | `src/editor/windows.rs` | Tabs, split windows, opening/closing files, quitting. |
 | `src/editor/preview.rs` | A Markdown tab's preview (`View.preview`): its cursor, selection and copying; drawn by `src/ui/mod.rs` with pages from `src/ui/markdown.rs`. |
 | `src/editor/layout.rs` | The split tree and window rectangles. |
-| `src/editor/edit.rs`, `operate.rs`, `viewport.rs` | Editing, operators, scrolling. |
+| `src/editor/edit.rs`, `operate.rs`, `viewport.rs` | Editing, operators, scrolling (`Ctrl+D`, `zz`). |
+| `src/editor/command.rs`, `jumps.rs` | `:` ranges, `:42` and `:s`; the jump list (`Ctrl+O` / `Ctrl+I`, one per window). |
 | `src/text/` | `Buffer` (rope, undo history, save), `Position`. |
 | `src/syntax/` | Tree-sitter highlighting; `language.rs` is the language list. |
 | `src/project.rs` | Project tree model. |
@@ -240,10 +241,13 @@ Example: adding Lua. Replace `lua` / `Lua` with your language.
        highlights: &[tree_sitter_lua::HIGHLIGHTS_QUERY],
        injections: "",
        later_rules_win: false,
+       comment: "-- %s",
    },
    ```
    - `aliases`: other names used after a Markdown code fence (```` ```sh ````).
    - `injections`: the crate's injections query, or `""`.
+   - `comment`: how `gc` comments a line, as Neovim's `commentstring` for the language
+     (`-- %s`, `<!-- %s -->`); `""` if it has no comments.
    - `later_rules_win`: `true` only if the crate's queries were written for Neovim
      (nvim-treesitter style, where the last matching rule wins). If highlighting looks wrong
      (e.g. everything is one colour), try flipping it.

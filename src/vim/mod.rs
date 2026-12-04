@@ -4,6 +4,7 @@
 //! ones get a file in `motion/`), a binding in `bindings.rs`, and test rows.
 
 mod bindings;
+pub mod comment;
 pub mod ex;
 pub mod indent;
 mod motion;

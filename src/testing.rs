@@ -27,7 +27,7 @@ pub fn marked(buffer: &Buffer, pos: Position) -> String {
     text.into_iter().collect()
 }
 
-/// Parses `"ab<Esc><C-s>"` into keys. Supports `<Esc> <CR> <BS> <Del> <Tab> <lt> <C-x> <M-x>`.
+/// Parses `"ab<Esc><C-s>"` into keys. Supports `<Esc> <CR> <BS> <Del> <Tab> <Left> <lt> <C-x> <M-x>`.
 pub fn keys(notation: &str) -> Vec<Key> {
     let mut keys = Vec::new();
     let mut rest = notation;
@@ -53,6 +53,7 @@ fn named_key(name: &str) -> Key {
         "Tab" => Key::plain(KeyCode::Tab),
         "lt" => Key::char('<'),
         "F1" => Key::plain(KeyCode::F(1)),
+        "Left" => Key::plain(KeyCode::Left),
         "C-Up" | "C-Down" | "C-Left" | "C-Right" => Key {
             code: match name {
                 "C-Up" => KeyCode::Up,

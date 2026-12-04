@@ -24,6 +24,8 @@ pub struct View {
     pub(super) auto_indent_line: Option<usize>,
     /// Where the cursor was when the change being made began; undo returns it there.
     pub(super) change_start: Position,
+    /// The first and last line of the Visual selection `:` was last typed in: `'<` and `'>`.
+    pub(super) last_selection: Option<(usize, usize)>,
     /// Where the view is scrolled; drawing moves it to keep the cursor in sight.
     pub viewport: Cell<Viewport>,
     /// Set when the cursor jumped somewhere (a search result): the next frame centres it.

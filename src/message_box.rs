@@ -94,6 +94,13 @@ impl MessageBox {
         !self.keys.pending().is_empty()
     }
 
+    /// Text pasted into the box, as the editor takes it; dropped while a command waits.
+    pub fn paste(&mut self, text: &str) {
+        if !self.is_waiting() {
+            self.editor.apply(&Action::Paste(text.to_string()));
+        }
+    }
+
     /// A key typed into the box, with `main`'s registers, so the clipboard and yanks are
     /// shared with the editor; its messages (`3 lines yanked`, a clipboard problem) show in
     /// `main`'s status. False for `<Esc>` in Normal mode: the box is left.
@@ -145,6 +152,19 @@ mod tests {
         assert!(typed(&mut message, &mut main, "u"));
         assert_eq!(message.text(), "Fix it now\nbody");
         assert_eq!(main.buffer().text(), "code", "the editor is untouched");
+    }
+
+    #[test]
+    fn a_paste_goes_in_as_text_without_autoindent() {
+        let mut main = Editor::for_test(Buffer::default());
+        let mut message = MessageBox::default();
+        message.set_text("  Fix");
+        message.start_typing();
+        message.paste("\nbody");
+        assert_eq!(message.text(), "  Fix\nbody");
+        assert_eq!(main.buffer().text(), "", "the editor is untouched");
+        assert!(typed(&mut message, &mut main, "<Esc>u"));
+        assert_eq!(message.text(), "  Fix");
     }
 
     #[test]

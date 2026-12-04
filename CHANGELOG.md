@@ -7,6 +7,30 @@ refuses a tag with no section or an empty one rather than publishing notes nobod
 
 ## [Unreleased]
 
+### Added
+
+- **Scrolling**: `Ctrl+D` / `Ctrl+U`, `Ctrl+F` / `Ctrl+B`, `Ctrl+E` / `Ctrl+Y`, `zz` / `zt` / `zb`.
+- **`:s/old/new/g`** with vim's ranges (`%`, `'<,'>`, `3,7`, `.,$`), groups and flags; `:` in
+  Visual mode acts on the selected lines; `:42` goes to a line.
+- **Comments**: `gc` toggles them as Neovim does (`gcc`, `gcip`, `gc` in Visual mode).
+- **Case operators**: `gu` / `gU` / `g~` (`gUiw`, `guu`), `u` / `U` in Visual mode.
+- **Jump list**: `Ctrl+O` goes back to where `G`, a search, `%`, `:42` or opening a file came
+  from, `Ctrl+I` (or `<Tab>` outside Markdown) forward again.
+
+### Fixed
+
+- **Undo in Insert mode matches LazyVim**: typing `,` `.` or `;` ends an undo step (LazyVim's
+  break points), and so does moving with an arrow key or a click, so `u` takes back a long
+  insert a piece at a time instead of all at once.
+- **Vim keys yked lacks no longer misfire**: `qa`, `ma`, `'a` used to run `a` and start typing;
+  they, and `R`, `s`, `Ctrl+V`, `Ctrl+A`, now say they are not in yked yet.
+- **Pasting from the terminal** is fast and keeps the text's indentation: a paste now arrives in
+  one piece (bracketed paste) instead of key by key, where every line break added autoindent
+  and every char redrew the screen. In Normal mode it goes after the cursor, in Visual mode it
+  replaces the selection, `u` takes back only the paste (not what was typed before it in the
+  same Insert), and it never runs as keys (a pasted `dd:wq<CR>` no longer edits and
+  saves).
+
 ## [0.1.0-alpha.2] - 2026-12-02
 
 ### Added

@@ -1,5 +1,7 @@
+mod command;
 mod document;
 mod edit;
+mod jumps;
 mod layout;
 mod operate;
 mod preview;
@@ -87,6 +89,7 @@ impl Editor {
                 view: View::default(),
             }],
             active: 0,
+            jumps: Default::default(),
         };
         Self {
             doc,
@@ -195,17 +198,20 @@ impl Editor {
     /// A jump to `pos` (from a search result): the cursor goes there, centred on screen.
     pub fn go_to(&mut self, pos: Position) {
         self.set_mode(Mode::Normal);
+        self.record_jump();
         let line = pos.line.min(self.doc.buffer.line_count() - 1);
         self.place_cursor(Position::new(line, pos.col));
         self.view.center_cursor.set(true);
     }
 
-    /// A click in the text: the cursor goes there, and a selection ends.
+    /// A click in the text: the cursor goes there, and a selection ends. In Insert mode it
+    /// ends the undo step, as an arrow key does.
     pub fn click(&mut self, pos: Position) {
         if self.is_previewing() {
             self.preview_point(None, pos);
             return;
         }
+        self.doc.buffer.commit_change(self.view.change_start);
         if self.mode.is_visual() {
             self.set_mode(Mode::Normal);
         }
@@ -250,12 +256,7 @@ impl Editor {
         let bottom = (viewport.top + height.saturating_sub(1)).min(last);
         let line = self.view.cursor.pos.line.clamp(viewport.top, bottom);
         if line != self.view.cursor.pos.line {
-            let preferred_col = self.view.cursor.preferred_col;
-            let col = preferred_col.min(last_col(&self.doc.buffer, line, self.mode));
-            self.view.cursor = Cursor {
-                pos: Position::new(line, col),
-                preferred_col,
-            };
+            self.keep_column_on(line);
         }
     }
 
@@ -303,13 +304,13 @@ impl Editor {
     }
 
     /// Carries out `action`. Edits made outside Insert mode close into one undo step at once;
-    /// an Insert session becomes one step when it ends, as in vim.
+    /// an Insert session becomes one step when it ends, as in vim, or sooner at a break point.
     pub fn apply(&mut self, action: &Action) {
         if !self.doc.buffer.has_uncommitted_edits() {
             self.view.change_start = self.view.cursor.pos;
         }
         self.carry_out(action);
-        if self.mode != Mode::Insert {
+        if self.mode != Mode::Insert || breaks_undo_in_insert(action) {
             self.doc.buffer.commit_change(self.view.change_start);
         }
         self.doc.sync_syntax();
@@ -327,6 +328,7 @@ impl Editor {
             Action::InsertChar(c) => self.insert(c.encode_utf8(&mut [0; 4])),
             Action::InsertNewline => self.insert_newline(),
             Action::InsertTab => self.insert(&indent::tab_spaces(self.view.cursor.pos.col)),
+            Action::Paste(text) => self.paste(text),
             Action::DeleteBackward if self.mode == Mode::Command => self.command_line_backspace(),
             Action::DeleteBackward => self.delete_backward(),
             Action::DeleteForward => self.delete_forward(),
@@ -431,6 +433,9 @@ impl Editor {
             }
             Action::ExecuteCommandLine => self.execute_command_line(),
             Action::Notify(message) => self.status = Some(message.to_string()),
+            Action::Scroll { scroll, count } => self.scroll(*scroll, *count),
+            Action::JumpBack => self.jump_back(),
+            Action::JumpForward => self.jump_forward(),
             Action::Suspend => self.should_suspend = true,
         }
     }
@@ -497,6 +502,8 @@ impl Editor {
             ExCommand::Suspend => self.should_suspend = true,
             ExCommand::NextTab => self.cycle_tab(true),
             ExCommand::PreviousTab => self.cycle_tab(false),
+            ExCommand::GoToLine(address) => self.go_to_line(address),
+            ExCommand::Substitute(substitute) => self.substitute(&substitute),
         }
     }
 
@@ -595,7 +602,12 @@ impl Editor {
         };
         let before = self.view.cursor.pos;
         match motion.apply(self.view.cursor, &context) {
-            Some(cursor) => self.view.cursor = cursor,
+            Some(cursor) => {
+                if motion.is_jump() && cursor.pos != before {
+                    self.record_jump();
+                }
+                self.view.cursor = cursor;
+            }
             None if matches!(motion, Motion::SearchNext { .. }) => self.report_search_failure(),
             None => {}
         }
@@ -610,6 +622,12 @@ impl Editor {
     fn set_mode(&mut self, mode: Mode) {
         if mode == Mode::Command {
             self.command_line.clear();
+        }
+        // `:` in Visual mode acts on the selected lines, as vim fills in `'<,'>`
+        if mode == Mode::Command && self.mode.is_visual() {
+            let (anchor, cursor) = (self.view.anchor.line, self.view.cursor.pos.line);
+            self.view.last_selection = Some((anchor.min(cursor), anchor.max(cursor)));
+            self.command_line.push_str("'<,'>");
         }
         if mode.is_visual() && !self.mode.is_visual() {
             self.view.anchor = self.view.cursor.pos;
@@ -718,6 +736,15 @@ fn lines_label(count: usize) -> String {
     }
 }
 
+/// Where an Insert session's undo step ends early: after LazyVim's `,` `.` `;` break points,
+/// and at an arrow key, which in vim starts a new insert.
+fn breaks_undo_in_insert(action: &Action) -> bool {
+    matches!(
+        action,
+        Action::InsertChar(',' | '.' | ';') | Action::Move { .. }
+    )
+}
+
 #[cfg(test)]
 impl Editor {
     /// An editor whose clipboard lives in memory.
@@ -736,7 +763,8 @@ impl Editor {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testing::{assert_normal, editor_after, type_keys};
+    use crate::session::Session;
+    use crate::testing::{assert_normal, editor_after, keys, marked, type_keys};
 
     #[test]
     fn normal_mode_keys() {
@@ -895,6 +923,48 @@ mod tests {
             ("ab\nb|cd\ne", "dku", "a|b\nbcd\ne"),
             ("ab|cd", "d0u", "|abcd"),
         ]);
+    }
+
+    #[test]
+    fn typing_a_comma_period_or_semicolon_ends_an_undo_step_as_in_lazyvim() {
+        assert_normal(&[
+            ("|", "ia;b<Esc>u", "a|;"),
+            ("|", "ia;b<Esc>uu", "|"),
+            ("|", "ix, y. z<Esc>u", "x, y|."),
+            ("|", "ix, y. z<Esc>uu", "x|,"),
+            ("|", "ia;<CR>b;<CR>c<Esc>u", "a;\nb|;"),
+            ("|", "ia;<CR>b;<CR>c<Esc>uu", "a|;"),
+            ("|", "ia;b<Esc>uu<C-r><C-r>", "a;|b"),
+            ("|", "iab<Esc>u", "|"),
+        ]);
+    }
+
+    #[test]
+    fn an_arrow_key_in_insert_mode_starts_a_new_undo_step() {
+        assert_normal(&[
+            ("|", "iab<Left>c<Esc>u", "a|b"),
+            ("|", "iab<Left>c<Esc>uu", "|"),
+        ]);
+    }
+
+    #[test]
+    fn a_click_in_insert_mode_starts_a_new_undo_step() {
+        let mut session = Session::new(Editor::for_test(Buffer::default()));
+        let type_keys = |session: &mut Session, notation| {
+            keys(notation)
+                .into_iter()
+                .for_each(|key| session.handle_key(key))
+        };
+        type_keys(&mut session, "iab");
+        session.editor_mut().click(Position::new(0, 0));
+        type_keys(&mut session, "c<Esc>u");
+        let editor = session.editor();
+        assert_eq!(marked(editor.buffer(), editor.cursor().pos), "|ab");
+    }
+
+    #[test]
+    fn dot_repeats_a_whole_insert_across_its_undo_steps() {
+        assert_normal(&[("|x", "ia;b<Esc>.", "a;a;|bbx")]);
     }
 
     #[test]

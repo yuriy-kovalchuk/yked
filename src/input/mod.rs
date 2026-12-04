@@ -76,6 +76,14 @@ impl Dispatcher {
             return Vec::new();
         }
 
+        if let Some(operator) = self.operator
+            && self.sequence.is_empty()
+            && operator
+                .line_key()
+                .is_some_and(|line_key| key == Key::char(line_key))
+        {
+            return self.resolve(mode, Binding::Operator(operator));
+        }
         self.sequence.push(key);
         let layer = if self.operator.is_some() {
             Mode::OperatorPending
@@ -185,6 +193,9 @@ impl Dispatcher {
             (None, Binding::Counted(CountedCommand::ToggleCase)) => {
                 vec![Action::ToggleCase { count }]
             }
+            (None, Binding::Counted(CountedCommand::Scroll(scroll))) => {
+                vec![Action::Scroll { scroll, count }]
+            }
             (None, Binding::Repeat(action)) => vec![action; count.unwrap_or(1)],
             (None, Binding::Actions(actions)) => actions,
         };
@@ -205,6 +216,10 @@ impl Dispatcher {
             CharArgument::Register => {
                 self.register = Some(ch);
                 Vec::new()
+            }
+            CharArgument::Unsupported(message) => {
+                self.reset();
+                vec![Action::Notify(message)]
             }
             CharArgument::Replace => {
                 let actions = match self.operator {

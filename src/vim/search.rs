@@ -1,7 +1,8 @@
 //! `/` and `?`: patterns in vim's default ("magic") syntax, run with the `regex` crate, and
-//! finding matches line by line, wrapping around the buffer as vim's 'wrapscan' does.
+//! finding matches line by line, wrapping around the buffer as vim's 'wrapscan' does; `:s`
+//! replaces them.
 
-use regex::{Regex, RegexBuilder};
+use regex::{Captures, Regex, RegexBuilder};
 
 use crate::text::{Buffer, Position};
 
@@ -81,6 +82,19 @@ impl Search {
             .collect()
     }
 
+    /// `:s` on one line: the first match (every one when `all`) becomes `replacement`, where
+    /// `&` is the match, `\1` ... `\9` its groups and `\r` / `\n` a line break. The new text and
+    /// how many matches it replaced; `None` when nothing matched.
+    pub fn substitute(&self, line: &str, replacement: &str, all: bool) -> Option<(String, usize)> {
+        let mut replaced = 0;
+        let limit = if all { 0 } else { 1 };
+        let text = self.regex.replacen(line, limit, |captures: &Captures| {
+            replaced += 1;
+            expand(replacement, captures)
+        });
+        (replaced > 0).then(|| (text.into_owned(), replaced))
+    }
+
     fn next_after(&self, buffer: &Buffer, from: Position) -> Option<Found> {
         let lines = buffer.line_count();
         // the rest of the cursor line, the lines after, then around from the top
@@ -123,6 +137,30 @@ impl Search {
         }
         None
     }
+}
+
+/// A `:s` replacement for one match, in vim's syntax.
+fn expand(replacement: &str, captures: &Captures) -> String {
+    let mut expanded = String::new();
+    let mut chars = replacement.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '&' => expanded.push_str(&captures[0]),
+            '\\' => match chars.next() {
+                Some(digit @ '0'..='9') => {
+                    let group = digit.to_digit(10).map_or(0, |group| group as usize);
+                    expanded.push_str(captures.get(group).map_or("", |found| found.as_str()));
+                }
+                // vim's \n puts a NUL; a line break is what people mean by it
+                Some('r' | 'n') => expanded.push('\n'),
+                Some('t') => expanded.push('\t'),
+                Some(other) => expanded.push(other),
+                None => expanded.push('\\'),
+            },
+            c => expanded.push(c),
+        }
+    }
+    expanded
 }
 
 fn char_col(text: &str, byte: usize) -> usize {
@@ -245,6 +283,34 @@ mod tests {
     #[test]
     fn invalid_patterns_are_reported() {
         assert!(Search::new("[", true).is_err());
+    }
+
+    #[test]
+    fn substitute_replaces_the_first_match_or_all() {
+        let search = Search::new("a", true).unwrap();
+        assert_eq!(
+            search.substitute("a a", "b", false),
+            Some(("b a".to_string(), 1))
+        );
+        assert_eq!(
+            search.substitute("a a", "b", true),
+            Some(("b b".to_string(), 2))
+        );
+        assert_eq!(search.substitute("x", "b", true), None);
+    }
+
+    #[test]
+    fn substitute_expands_the_match_groups_and_line_breaks() {
+        let search = Search::new(r"\(\w\+\)=\(\w\+\)", true).unwrap();
+        assert_eq!(
+            search.substitute("a=1", r"\2=\1 [&]\r\&\t", false),
+            Some(("1=a [a=1]\n&\t".to_string(), 1))
+        );
+        let start = Search::new("^", true).unwrap();
+        assert_eq!(
+            start.substitute("x", "# ", true),
+            Some(("# x".to_string(), 1))
+        );
     }
 
     #[test]

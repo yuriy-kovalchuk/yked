@@ -9,8 +9,8 @@ const WATCH_REFRESH: Duration = Duration::from_millis(250);
 use ratatui::DefaultTerminal;
 use ratatui::crossterm::cursor::{SetCursorStyle, Show};
 use ratatui::crossterm::event::{
-    self, DisableMouseCapture, EnableMouseCapture, Event, KeyEventKind, MouseButton, MouseEvent,
-    MouseEventKind,
+    self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+    Event, KeyEventKind, MouseButton, MouseEvent, MouseEventKind,
 };
 use ratatui::crossterm::execute;
 use ratatui::crossterm::terminal::{Clear, ClearType, EnterAlternateScreen, enable_raw_mode};
@@ -42,16 +42,17 @@ pub fn run(buffers: Vec<Buffer>, project: Option<ProjectTree>) -> io::Result<()>
     }
     session = session.with_git();
     let mut terminal = ratatui::init();
-    // yked takes the mouse, so a drag selects inside one panel instead of across the screen
-    execute!(io::stdout(), EnableMouseCapture)?;
+    // yked takes the mouse, so a drag selects inside one panel instead of across the screen;
+    // a paste arrives as one event rather than as keys, which would autoindent each line
+    execute!(io::stdout(), EnableMouseCapture, EnableBracketedPaste)?;
     let restore_terminal = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         // best effort while panicking: there is nowhere left to report a failure to
-        let _ = execute!(io::stdout(), DisableMouseCapture);
+        let _ = execute!(io::stdout(), DisableMouseCapture, DisableBracketedPaste);
         restore_terminal(info);
     }));
     let result = event_loop(&mut terminal, session);
-    execute!(io::stdout(), DisableMouseCapture)?;
+    execute!(io::stdout(), DisableMouseCapture, DisableBracketedPaste)?;
     ratatui::restore();
     execute!(io::stdout(), SetCursorStyle::DefaultUserShape)?;
     result
@@ -109,7 +110,7 @@ fn event_loop(terminal: &mut DefaultTerminal, mut session: Session) -> io::Resul
 /// Hands the terminal back to the shell and stops yked, as Ctrl-Z does to other programs; when
 /// the shell continues it (`fg`), takes the terminal again and redraws all of it.
 fn suspend(terminal: &mut DefaultTerminal) -> io::Result<()> {
-    execute!(io::stdout(), DisableMouseCapture)?;
+    execute!(io::stdout(), DisableMouseCapture, DisableBracketedPaste)?;
     ratatui::try_restore()?;
     execute!(io::stdout(), Show, SetCursorStyle::DefaultUserShape)?;
     // SAFETY: `raise` only sends a signal to this process; it returns once yked is continued
@@ -119,6 +120,7 @@ fn suspend(terminal: &mut DefaultTerminal) -> io::Result<()> {
         io::stdout(),
         EnterAlternateScreen,
         EnableMouseCapture,
+        EnableBracketedPaste,
         Clear(ClearType::All)
     )?;
     // forget what was drawn, so the next frame draws every cell; not `terminal.clear()`, which
@@ -163,6 +165,11 @@ fn handle_next_event(session: &mut Session, layout: &ScreenLayout) -> io::Result
                     session.handle_mouse(kind, target, Instant::now(), text_height);
                     return Ok(());
                 }
+            }
+            Event::Paste(text) => {
+                session.editor_mut().clear_status();
+                session.paste(&text);
+                return Ok(());
             }
             Event::Resize(..) => return Ok(()),
             _ => {}

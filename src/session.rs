@@ -594,6 +594,39 @@ impl Session {
         self.follow_current_file();
     }
 
+    /// Text the terminal pasted in one piece (bracketed paste). It goes in as text, never as
+    /// keys: where it cannot be text (the tree, a half-typed command) it is dropped.
+    pub fn paste(&mut self, text: &str) {
+        let text = text.replace("\r\n", "\n").replace('\r', "\n");
+        let one_line = text.chars().filter(|&c| c != '\n');
+        if self.search_prompt().is_some() {
+            for c in one_line {
+                self.handle_key(Key::char(c));
+            }
+            return;
+        }
+        if !self.dispatcher.pending().is_empty() {
+            return;
+        }
+        match self.input_mode() {
+            Mode::Normal | Mode::Insert | Mode::Visual | Mode::VisualLine | Mode::Command => {
+                self.editor.apply(&Action::Paste(text))
+            }
+            Mode::CommitMessage => self.commit.message_box_mut().paste(&text),
+            Mode::Popup => {
+                if let Some(popup) = &mut self.popup {
+                    one_line.for_each(|c| popup.type_char(c));
+                }
+            }
+            Mode::GitFilter => {
+                if let Some(panel) = &mut self.git_panel {
+                    one_line.for_each(|c| panel.type_char(c));
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn feed_key(&mut self, key: Key) {
         if self.dispatcher.pending().is_empty() {
             self.sequence_started = Instant::now();
@@ -2532,6 +2565,111 @@ mod tests {
             session.handle_key(key);
         }
         (session, root)
+    }
+
+    /// Types `before` into marked `start`, pastes `text`, then types `after`; returns the
+    /// marked text and the mode.
+    fn after_paste(start: &str, before: &str, text: &str, after: &str) -> (String, Mode) {
+        let (buffer, pos) = crate::testing::parse_marked(start);
+        let mut session = Session::new(Editor::with_cursor(buffer, pos));
+        for key in keys(before) {
+            session.handle_key(key);
+        }
+        session.paste(text);
+        for key in keys(after) {
+            session.handle_key(key);
+        }
+        let editor = session.editor();
+        let text = crate::testing::marked(editor.buffer(), editor.cursor().pos);
+        (text, editor.mode())
+    }
+
+    #[test]
+    fn a_paste_in_insert_mode_keeps_its_indent_without_autoindent() {
+        assert_eq!(
+            after_paste("    |", "a", "fn a() {\n    b();\n}\n", ""),
+            ("    fn a() {\n    b();\n}\n|".to_string(), Mode::Insert)
+        );
+    }
+
+    #[test]
+    fn a_paste_takes_the_terminals_carriage_returns_as_new_lines() {
+        assert_eq!(
+            after_paste("|", "i", "a\r\nb\rc", "<Esc>"),
+            ("a\nb\n|c".to_string(), Mode::Normal)
+        );
+    }
+
+    #[test]
+    fn a_paste_in_normal_mode_goes_after_the_cursor_and_undoes_in_one_step() {
+        assert_eq!(
+            after_paste("|ab", "", "x\ny", ""),
+            ("a|x\nyb".to_string(), Mode::Normal)
+        );
+        assert_eq!(
+            after_paste("|ab", "", "x\ny", "u"),
+            ("|ab".to_string(), Mode::Normal)
+        );
+    }
+
+    #[test]
+    fn a_paste_in_visual_mode_replaces_the_selection() {
+        assert_eq!(
+            after_paste("|abc d", "ve", "xy", ""),
+            ("x|y d".to_string(), Mode::Normal)
+        );
+    }
+
+    #[test]
+    fn a_paste_on_the_command_line_drops_its_line_breaks() {
+        let mut session = Session::new(Editor::for_test(Buffer::from_text("a")));
+        session.handle_key(Key::char(':'));
+        session.paste("e x\n");
+        assert_eq!(session.editor().command_line(), "e x");
+    }
+
+    #[test]
+    fn a_paste_in_insert_mode_undoes_apart_from_the_typing_around_it() {
+        let cases = [
+            ("<Esc>u", "typed\npaste|d"),
+            ("<Esc>uu", "typed\n|"),
+            ("<Esc>uuu", "|"),
+            ("<Esc>uuu<C-r><C-r>", "typed\n|pasted"),
+        ];
+        for (after, expected) in cases {
+            assert_eq!(
+                after_paste("|", "ityped<CR>", "pasted", &format!(" more{after}")),
+                (expected.to_string(), Mode::Normal),
+                "{after}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_paste_goes_into_the_search_prompt_as_one_line() {
+        assert_eq!(
+            after_paste("|ab\nx b", "/", "b\n", "<CR>"),
+            ("a|b\nx b".to_string(), Mode::Normal)
+        );
+    }
+
+    #[test]
+    fn a_paste_types_the_popups_query_and_never_runs_tree_keys() {
+        let (mut session, root) = on_folder("paste", "");
+        assert_eq!(session.focus(), Focus::Project);
+        session.paste("dd:q\n");
+        assert!(session.popup().is_none(), "`d` would ask to delete");
+        assert!(!session.editor().should_quit());
+
+        for key in keys("  ") {
+            session.handle_key(key);
+        }
+        session.paste("notes\n");
+        let Some(Popup::Everywhere(everywhere)) = session.popup() else {
+            panic!("Search Everywhere is open");
+        };
+        assert_eq!(everywhere.query(), "notes");
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     fn open_file(session: &Session) -> Option<String> {

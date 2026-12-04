@@ -25,6 +25,8 @@ pub struct FileSearch {
     root: PathBuf,
     files: Vec<String>,
     query: String,
+    /// The cursor's char offset into the query.
+    cursor: usize,
     results: Vec<SearchResult>,
     selected: usize,
     matcher: Matcher,
@@ -50,6 +52,7 @@ impl FileSearch {
             root: root.to_path_buf(),
             files,
             query: String::new(),
+            cursor: 0,
             results: Vec::new(),
             selected: 0,
             matcher: Matcher::new(Config::DEFAULT.match_paths()),
@@ -79,6 +82,8 @@ impl FileSearch {
     pub fn set_query(&mut self, query: &str) {
         if self.query != query {
             self.query = query.to_string();
+            // the typed query arrives whole: the cursor sits at its end
+            self.cursor = self.query.chars().count();
             self.refresh();
         }
     }
@@ -128,9 +133,21 @@ impl FileSearch {
 }
 
 impl QueryInput for FileSearch {
+    fn typed(&self) -> &str {
+        &self.query
+    }
+
     fn edit_query(&mut self, edit: impl FnOnce(&mut String)) {
         edit(&mut self.query);
         self.refresh();
+    }
+
+    fn cursor(&self) -> usize {
+        self.cursor.min(self.query.chars().count())
+    }
+
+    fn set_cursor(&mut self, at: usize) {
+        self.cursor = at.min(self.query.chars().count());
     }
 }
 

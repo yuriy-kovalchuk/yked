@@ -12,36 +12,100 @@ use crate::project::FileFilter;
 use crate::search::FileSearch;
 use crate::text::Position;
 
-/// A popup's text input: what typing, `<BS>`, `Ctrl+W` and `Ctrl+U` change.
+/// A popup's text input: what typing, `<BS>`, `Ctrl+W` and `Ctrl+U` change, and where the
+/// cursor sits inside it.
 pub trait QueryInput {
+    /// The text being typed, for drawing and for the keys that work on it.
+    fn typed(&self) -> &str;
+
     /// Changes the text keys type into now, if there is one.
     fn edit_query(&mut self, edit: impl FnOnce(&mut String));
 
+    /// The cursor's char offset into the text, for drawing and for the keys that move it;
+    /// never past its end.
+    fn cursor(&self) -> usize;
+
+    /// Puts the cursor at the char offset `at`, clamped into the text.
+    fn set_cursor(&mut self, at: usize);
+
+    /// Left / Right move the cursor by `chars`; Home / End come in as the two extremes.
+    fn move_cursor(&mut self, chars: isize) {
+        let at = self
+            .cursor()
+            .saturating_add_signed(chars)
+            .min(self.typed().chars().count());
+        self.set_cursor(at);
+    }
+
     fn type_char(&mut self, c: char) {
-        self.edit_query(|text| text.push(c));
+        let at = self.cursor();
+        self.edit_query(|text| insert_char_at(text, at, c));
+        // straight behind the char typed; move_cursor would clamp against the text that
+        // just grew
+        self.set_cursor(at + 1);
     }
 
     fn backspace(&mut self) {
-        self.edit_query(|text| {
-            text.pop();
-        });
+        let at = self.cursor();
+        if at > 0 {
+            self.edit_query(|text| delete_char_before(text, at));
+            self.set_cursor(at - 1);
+        }
     }
 
     fn delete_word(&mut self) {
-        self.edit_query(delete_last_word);
+        delete_word_before_cursor(self);
     }
 
     /// `Ctrl+U`: all of it.
     fn clear(&mut self) {
         self.edit_query(String::clear);
+        self.set_cursor(0);
     }
 }
 
-/// `Ctrl+W`: the last word, and the spaces after it.
-fn delete_last_word(text: &mut String) {
-    let kept = text.trim_end().len();
-    let word_start = text[..kept].rfind(' ').map_or(0, |space| space + 1);
-    text.truncate(word_start);
+/// The `Ctrl+W` default: the word before the cursor, and the spaces before it.
+fn delete_word_before_cursor(input: &mut (impl QueryInput + ?Sized)) {
+    let at = input.cursor();
+    let mut gone = 0;
+    input.edit_query(|text| gone = delete_word_before(text, at));
+    if gone > 0 {
+        // straight to where the text ends now; move_cursor would clamp the old cursor
+        // against the shorter text and subtract again
+        input.set_cursor(at - gone);
+    }
+}
+
+/// The byte index of the char offset `at`, or the end when `at` is past it.
+pub(crate) fn byte_at(text: &str, at: usize) -> usize {
+    text.char_indices()
+        .nth(at)
+        .map_or(text.len(), |(index, _)| index)
+}
+
+/// Typing: `c` in at the char offset `at`.
+fn insert_char_at(text: &mut String, at: usize, c: char) {
+    let byte = byte_at(text, at);
+    text.insert(byte, c);
+}
+
+/// `<BS>`: the char before the char offset `at`.
+fn delete_char_before(text: &mut String, at: usize) {
+    let start = byte_at(text, at.saturating_sub(1));
+    let end = byte_at(text, at);
+    text.replace_range(start..end, "");
+}
+
+/// `Ctrl+W`: the word before the char offset `at` and the spaces before it; how many chars
+/// went.
+fn delete_word_before(text: &mut String, at: usize) -> usize {
+    let head_end = byte_at(text, at);
+    let head = &text[..head_end];
+    let kept = head.trim_end();
+    let start = kept.rfind(' ').map_or(0, |space| space + 1);
+    let gone = kept[start..].chars().count();
+    text.replace_range(start..head_end, "");
+    gone
 }
 
 pub enum Popup {
@@ -102,13 +166,74 @@ impl Everywhere {
     }
 }
 
+impl QueryInput for Everywhere {
+    fn typed(&self) -> &str {
+        match self.tab {
+            EverywhereTab::Files => self.files.typed(),
+            EverywhereTab::Text => self.text.typed(),
+        }
+    }
+
+    fn edit_query(&mut self, edit: impl FnOnce(&mut String)) {
+        match self.tab {
+            EverywhereTab::Files => self.files.edit_query(edit),
+            EverywhereTab::Text => self.text.edit_query(edit),
+        }
+    }
+
+    fn cursor(&self) -> usize {
+        match self.tab {
+            EverywhereTab::Files => self.files.cursor(),
+            EverywhereTab::Text => self.text.cursor(),
+        }
+    }
+
+    fn set_cursor(&mut self, at: usize) {
+        match self.tab {
+            EverywhereTab::Files => self.files.set_cursor(at),
+            EverywhereTab::Text => self.text.set_cursor(at),
+        }
+    }
+}
+
 impl QueryInput for Popup {
+    fn typed(&self) -> &str {
+        match self {
+            Popup::Everywhere(everywhere) => everywhere.typed(),
+            Popup::Text(find) => find.typed(),
+            Popup::Help(help) => help.typed(),
+            Popup::Branches(branches) => branches.typed(),
+            Popup::File(dialog) => dialog.typed(),
+            // no text of its own
+            Popup::Conflicts(_) => "",
+        }
+    }
+
+    fn cursor(&self) -> usize {
+        match self {
+            Popup::Everywhere(everywhere) => everywhere.cursor(),
+            Popup::Text(find) => find.cursor(),
+            Popup::Help(help) => help.cursor(),
+            Popup::Branches(branches) => branches.cursor(),
+            Popup::File(dialog) => dialog.cursor(),
+            Popup::Conflicts(_) => 0,
+        }
+    }
+
+    fn set_cursor(&mut self, at: usize) {
+        match self {
+            Popup::Everywhere(everywhere) => everywhere.set_cursor(at),
+            Popup::Text(find) => find.set_cursor(at),
+            Popup::Help(help) => help.set_cursor(at),
+            Popup::Branches(branches) => branches.set_cursor(at),
+            Popup::File(dialog) => dialog.set_cursor(at),
+            Popup::Conflicts(_) => {}
+        }
+    }
+
     fn edit_query(&mut self, edit: impl FnOnce(&mut String)) {
         match self {
-            Popup::Everywhere(everywhere) => match everywhere.tab {
-                EverywhereTab::Files => everywhere.files.edit_query(edit),
-                EverywhereTab::Text => everywhere.text.edit_query(edit),
-            },
+            Popup::Everywhere(everywhere) => everywhere.edit_query(edit),
             Popup::Text(find) => find.edit_query(edit),
             Popup::Help(help) => help.edit_query(edit),
             Popup::Branches(branches) => branches.edit_query(edit),
@@ -122,7 +247,7 @@ impl QueryInput for Popup {
         match self {
             Popup::Branches(branches) => branches.delete_word(),
             Popup::File(dialog) => dialog.delete_word(),
-            _ => self.edit_query(delete_last_word),
+            _ => delete_word_before_cursor(self),
         }
     }
 }

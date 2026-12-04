@@ -8,6 +8,7 @@ use ratatui::widgets::Paragraph;
 
 use super::theme::{HINT_STYLE, TITLE_STYLE};
 use crate::file_dialog::FileDialog;
+use crate::popup::QueryInput;
 
 const WIDTH: u16 = 64;
 
@@ -30,15 +31,15 @@ pub fn render(frame: &mut Frame, dialog: &FileDialog, screen: Rect) -> (Rect, us
         Layout::vertical([Constraint::Length(1), Constraint::Length(1)]).areas(inner);
     let hint_text = match dialog {
         FileDialog::New { shown, text, .. } => {
-            super::input(frame, header, &format!(" {shown}/"), text);
+            super::input(frame, header, &format!(" {shown}/"), text, dialog.cursor());
             " Enter: create (end with / for a folder)   Esc: cancel"
         }
         FileDialog::Rename { text, .. } => {
-            super::input(frame, header, " New name: ", text);
+            super::input(frame, header, " New name: ", text, dialog.cursor());
             " Enter: rename   Esc: cancel"
         }
         FileDialog::Paste { text, .. } => {
-            super::input(frame, header, " New name: ", text);
+            super::input(frame, header, " New name: ", text, dialog.cursor());
             " Enter: paste   Esc: cancel"
         }
         FileDialog::Delete { shown, .. } => {
@@ -101,5 +102,54 @@ mod tests {
             rows[3].contains("Enter: delete   Esc: keep it"),
             "{rows:#?}"
         );
+    }
+
+    #[test]
+    fn a_long_folder_path_keeps_the_typed_name_in_sight() {
+        let root = Path::new("/p");
+        let deep = root
+            .join("some")
+            .join("very")
+            .join("deeply")
+            .join("nested")
+            .join("folder")
+            .join("with")
+            .join("a")
+            .join("rather")
+            .join("long")
+            .join("name");
+        let mut dialog = FileDialog::new_file(&deep, root);
+        "long-name.rs".chars().for_each(|c| dialog.type_char(c));
+        let rows = drawn(&dialog);
+        // the path is longer than the box: the window scrolls, the name stays visible
+        assert!(rows[2].contains("long-name.rs"), "{rows:#?}");
+    }
+
+    #[test]
+    fn the_cursor_moves_through_a_typed_name() {
+        let root = Path::new("/p");
+        let mut dialog = FileDialog::rename(&root.join("notes.txt"));
+        assert_eq!(dialog.cursor(), 9, "the cursor starts behind the name");
+        dialog.move_cursor(-4);
+        dialog.type_char('X');
+        assert_eq!(dialog.typed(), "notesX.txt", "typed where the cursor is");
+        dialog.backspace();
+        assert_eq!(
+            dialog.typed(),
+            "notes.txt",
+            "Backspace goes before the cursor"
+        );
+        dialog.move_cursor(isize::MIN);
+        dialog.type_char('M');
+        assert_eq!(dialog.typed(), "Mnotes.txt");
+        dialog.move_cursor(isize::MAX);
+        dialog.type_char('!');
+        assert_eq!(dialog.typed(), "Mnotes.txt!");
+
+        // Ctrl+W takes the part of the name before the / before the cursor
+        let mut dialog = FileDialog::new_file(root, root);
+        "docs/notes.txt".chars().for_each(|c| dialog.type_char(c));
+        dialog.delete_word();
+        assert_eq!(dialog.typed(), "docs/");
     }
 }

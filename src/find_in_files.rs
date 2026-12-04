@@ -75,8 +75,12 @@ pub struct FindInFiles {
     is_in_directory: bool,
     filter: FileFilter,
     query: String,
+    /// The cursor's char offset into the query.
+    query_cursor: usize,
     /// What matches become, in Replace in Files; `None` when only finding.
     replacement: Option<String>,
+    /// The cursor's char offset into the replacement.
+    replacement_cursor: usize,
     field: Field,
     options: Options,
     /// The query as compiled for the current search.
@@ -111,7 +115,9 @@ impl FindInFiles {
             filter,
             is_in_directory: false,
             query: String::new(),
+            query_cursor: 0,
             replacement: None,
+            replacement_cursor: 0,
             field: Field::Query,
             options: Options::default(),
             regex: None,
@@ -186,6 +192,8 @@ impl FindInFiles {
     pub fn set_query(&mut self, query: &str) {
         if self.query != query {
             self.query = query.to_string();
+            // the typed query arrives whole: the cursor sits at its end
+            self.query_cursor = self.query.chars().count();
             self.restart();
         }
     }
@@ -407,6 +415,13 @@ fn pattern(query: &str, options: Options) -> Result<Regex, String> {
 
 /// Typing goes to the input that has focus; a changed query searches again.
 impl QueryInput for FindInFiles {
+    fn typed(&self) -> &str {
+        match (self.field, &self.replacement) {
+            (Field::Replacement, Some(replacement)) => replacement,
+            _ => &self.query,
+        }
+    }
+
     fn edit_query(&mut self, edit: impl FnOnce(&mut String)) {
         match (self.field, &mut self.replacement) {
             (Field::Replacement, Some(replacement)) => edit(replacement),
@@ -414,6 +429,25 @@ impl QueryInput for FindInFiles {
                 edit(&mut self.query);
                 self.restart();
             }
+        }
+    }
+
+    fn cursor(&self) -> usize {
+        let (stored, text) = match (self.field, &self.replacement) {
+            (Field::Replacement, Some(replacement)) => {
+                (self.replacement_cursor, replacement.as_str())
+            }
+            _ => (self.query_cursor, self.query.as_str()),
+        };
+        stored.min(text.chars().count())
+    }
+
+    fn set_cursor(&mut self, at: usize) {
+        match (self.field, &mut self.replacement) {
+            (Field::Replacement, Some(replacement)) => {
+                self.replacement_cursor = at.min(replacement.chars().count());
+            }
+            _ => self.query_cursor = at.min(self.query.chars().count()),
         }
     }
 }

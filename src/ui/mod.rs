@@ -795,17 +795,56 @@ fn render_preview(
     (body, (body.x + column, body.y + (cursor.line - top) as u16))
 }
 
-/// `prompt` in grey, then `text` with the cursor after it.
-fn input(frame: &mut Frame, area: Rect, prompt: &str, text: &str) {
+/// The `prompt` + `text` window of `width` screen columns that keeps the cursor (the char
+/// offset `cursor` into `text`) in sight: what to show, and the cursor's column within it.
+/// A wide char (日) takes two columns, as it does on screen.
+pub(super) fn input_window(
+    width: usize,
+    prompt: &str,
+    text: &str,
+    cursor: usize,
+) -> (String, String, u16) {
+    let w = |c: char| char_width(c, 0);
+    let prompt_width: usize = prompt.chars().map(w).sum();
+    let cursor_column = prompt_width + text.chars().take(cursor).map(w).sum::<usize>();
+    // the window starts late enough that the cursor is the last column, or at the start
+    let start = cursor_column.saturating_sub(width.saturating_sub(1));
+    let mut shown_prompt = String::new();
+    let mut shown_text = String::new();
+    let mut column = 0;
+    for (c, is_text) in prompt
+        .chars()
+        .map(|c| (c, false))
+        .chain(text.chars().map(|c| (c, true)))
+    {
+        let cw = w(c);
+        if column >= start && column + cw <= start + width {
+            if is_text {
+                shown_text.push(c);
+            } else {
+                shown_prompt.push(c);
+            }
+        } else if column >= start + width {
+            break;
+        }
+        column += cw;
+    }
+    let column = (cursor_column - start).min(width.saturating_sub(1)) as u16;
+    (shown_prompt, shown_text, column)
+}
+
+/// `prompt` in grey, then `text` with its cursor; when the two are wider than `area`, the
+/// window scrolls to keep the cursor in sight.
+fn input(frame: &mut Frame, area: Rect, prompt: &str, text: &str, cursor: usize) {
+    let (shown_prompt, shown_text, column) =
+        input_window(usize::from(area.width), prompt, text, cursor);
     frame.render_widget(
         Paragraph::new(Line::from(vec![
-            Span::styled(prompt.to_string(), theme::HINT_STYLE),
-            Span::raw(text.to_string()),
+            Span::styled(shown_prompt, theme::HINT_STYLE),
+            Span::raw(shown_text),
         ])),
         area,
     );
-    let typed = prompt.chars().count() + text.chars().count();
-    let column = typed.min(usize::from(area.width).saturating_sub(1)) as u16;
     frame.set_cursor_position((area.x + column, area.y));
 }
 

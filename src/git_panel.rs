@@ -70,6 +70,8 @@ pub struct GitPanel {
     commits: Vec<Commit>,
     graph: Vec<Vec<GraphCell>>,
     filter: String,
+    /// The cursor's char offset into the filter.
+    filter_cursor: usize,
     /// The pane whose list `/` is typing into, while it is.
     filtering: Option<Pane>,
     /// The commits the filter lets through, as indexes into `commits`.
@@ -108,6 +110,7 @@ impl GitPanel {
             commits: Vec::new(),
             graph: Vec::new(),
             filter: String::new(),
+            filter_cursor: 0,
             filtering: None,
             shown: Vec::new(),
             selected: 0,
@@ -363,9 +366,12 @@ impl GitPanel {
     pub fn start_filter(&mut self) {
         if self.pane == Pane::Branches {
             self.filtering = Some(Pane::Branches);
+            // the cursor sits where the typing goes: at the end of what is there
+            self.branches.move_cursor(isize::MAX);
         } else {
             self.pane = Pane::Log;
             self.filtering = Some(Pane::Log);
+            self.filter_cursor = self.filter.chars().count();
         }
     }
 
@@ -384,6 +390,7 @@ impl GitPanel {
             Some(Pane::Branches) => self.branches.set_query(""),
             _ => {
                 self.filter.clear();
+                self.filter_cursor = 0;
                 self.refilter();
             }
         }
@@ -440,6 +447,14 @@ impl GitPanel {
 
 /// Typing filters the pane being filtered.
 impl QueryInput for GitPanel {
+    fn typed(&self) -> &str {
+        if self.filtering == Some(Pane::Branches) {
+            self.branches.typed()
+        } else {
+            &self.filter
+        }
+    }
+
     fn edit_query(&mut self, edit: impl FnOnce(&mut String)) {
         if self.filtering == Some(Pane::Branches) {
             self.branches.edit_query(edit);
@@ -447,6 +462,22 @@ impl QueryInput for GitPanel {
         }
         edit(&mut self.filter);
         self.refilter();
+    }
+
+    fn cursor(&self) -> usize {
+        if self.filtering == Some(Pane::Branches) {
+            self.branches.cursor()
+        } else {
+            self.filter_cursor.min(self.filter.chars().count())
+        }
+    }
+
+    fn set_cursor(&mut self, at: usize) {
+        if self.filtering == Some(Pane::Branches) {
+            self.branches.set_cursor(at);
+        } else {
+            self.filter_cursor = at.min(self.filter.chars().count());
+        }
     }
 }
 

@@ -116,6 +116,9 @@ pub enum GitAction {
     StopFilter { is_kept: bool },
     /// `<BS>` while filtering.
     Backspace,
+    /// Left / Right / Home / End while filtering: the cursor in the filter, `chars` at a
+    /// time (Home / End as the two extremes).
+    MoveCursor { chars: isize },
     /// `q` / `<Esc>`.
     Close,
 }
@@ -181,6 +184,11 @@ pub enum PopupAction {
     Backspace,
     DeleteWord,
     Clear,
+    /// Left / Right move the popup input's cursor by `chars`; Home / End come in as the
+    /// two extremes (isize::MIN / isize::MAX).
+    MoveCursor {
+        chars: isize,
+    },
     /// Find in Files' Cc, W and .* buttons.
     ToggleMatchCase,
     ToggleWholeWords,

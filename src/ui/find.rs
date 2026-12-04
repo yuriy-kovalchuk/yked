@@ -10,6 +10,7 @@ use ratatui::widgets::Paragraph;
 use super::theme::{BORDER_STYLE, DIM_HINT_STYLE as HINT_STYLE};
 use super::{Found, SEARCH_MATCH_STYLE, SELECTION_STYLE, line_styles, scrolled_to, visible_line};
 use crate::find_in_files::{Field, FindInFiles, TextMatch};
+use crate::popup::QueryInput;
 use crate::text::Position;
 use crate::text::counted;
 
@@ -131,10 +132,22 @@ fn render_header(frame: &mut Frame, find: &FindInFiles, area: Rect) {
 /// keys reach.
 fn render_input(frame: &mut Frame, find: &FindInFiles, area: Rect, replace_area: Rect) {
     let prompt = format!(" {SEARCH_ICON} ");
+    let field = find.field();
+    // the query line, the window keeping the cursor in sight while the query is the field
+    let (shown_prompt, shown_text, column) = super::input_window(
+        usize::from(area.width),
+        &prompt,
+        find.query(),
+        if field == Field::Query {
+            find.cursor()
+        } else {
+            0
+        },
+    );
     frame.render_widget(
         Paragraph::new(Line::from(vec![
-            Span::styled(prompt.clone(), HINT_STYLE),
-            Span::raw(find.query()),
+            Span::styled(shown_prompt, HINT_STYLE),
+            Span::raw(shown_text),
         ])),
         area,
     );
@@ -142,36 +155,40 @@ fn render_input(frame: &mut Frame, find: &FindInFiles, area: Rect, replace_area:
         Paragraph::new(Line::from(status(find)).right_aligned()),
         area,
     );
-    let (row, text) = match find.replacement() {
-        Some(replacement) => {
-            let hint = "Tab field   Ctrl+R replace   Ctrl+A replace all ";
+    let (mut row, mut cursor_column) = (area, column);
+    if let Some(replacement) = find.replacement() {
+        let (shown_prefix, shown_replacement, column) = super::input_window(
+            usize::from(replace_area.width),
+            " ↳ ",
+            replacement,
+            if field == Field::Replacement {
+                find.cursor()
+            } else {
+                0
+            },
+        );
+        let room =
+            usize::from(replace_area.width).saturating_sub(4 + shown_replacement.chars().count());
+        frame.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled(shown_prefix, HINT_STYLE),
+                Span::raw(shown_replacement),
+            ])),
+            replace_area,
+        );
+        let hint = "Tab field   Ctrl+R replace   Ctrl+A replace all ";
+        if hint.chars().count() <= room {
             frame.render_widget(
-                Paragraph::new(Line::from(vec![
-                    Span::styled(" ↳ ", HINT_STYLE),
-                    Span::raw(replacement),
-                ])),
+                Paragraph::new(Line::styled(hint, HINT_STYLE).right_aligned()),
                 replace_area,
             );
-            let room =
-                usize::from(replace_area.width).saturating_sub(4 + replacement.chars().count());
-            if hint.chars().count() <= room {
-                frame.render_widget(
-                    Paragraph::new(Line::styled(hint, HINT_STYLE).right_aligned()),
-                    replace_area,
-                );
-            }
-            match find.field() {
-                Field::Query => (area, find.query()),
-                Field::Replacement => (replace_area, replacement),
-            }
         }
-        None => (area, find.query()),
-    };
-    let typed = prompt.chars().count() + text.chars().count();
-    frame.set_cursor_position((
-        row.x + (typed as u16).min(row.width.saturating_sub(1)),
-        row.y,
-    ));
+        if field == Field::Replacement {
+            row = replace_area;
+            cursor_column = column;
+        }
+    }
+    frame.set_cursor_position((row.x + cursor_column, row.y));
 }
 
 /// "Searching…", "12 matches in 3 files", or why the pattern is wrong.

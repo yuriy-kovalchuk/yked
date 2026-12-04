@@ -514,6 +514,10 @@ pub const SECTIONS: &[Section] = &[
                 "filter the Log, or that pane's branch/tag/remote list (<CR> keep, <Esc> clear)",
             ),
             entry(
+                &["<Left>", "<Right>", "<Home>", "<End>"],
+                "while filtering: the cursor in the filter, typing inserts where it is",
+            ),
+            entry(
                 &["<Space>"],
                 "on a branch or tag: the Log shows only its commits (again: every branch)",
             ),
@@ -800,6 +804,10 @@ pub const SECTIONS: &[Section] = &[
                 "delete a character / a word / everything typed",
             ),
             entry(
+                &["<Left>", "<Right>", "<Home>", "<End>"],
+                "move the cursor in the typed text; typing inserts where it is",
+            ),
+            entry(
                 &["<Esc>", "Ctrl+C"],
                 "close (Git Branches: back to the list first)",
             ),
@@ -1011,6 +1019,8 @@ pub enum Row {
 /// The help popup: the rows, filtered by what is typed, and how far it is scrolled.
 pub struct Help {
     query: String,
+    /// The cursor's char offset into the query.
+    cursor: usize,
     rows: Vec<Row>,
     top: usize,
 }
@@ -1019,6 +1029,7 @@ impl Help {
     pub fn open() -> Self {
         let mut help = Self {
             query: String::new(),
+            cursor: 0,
             rows: Vec::new(),
             top: 0,
         };
@@ -1095,9 +1106,21 @@ fn entry_matches(entry: &Entry, query: &str) -> bool {
 }
 
 impl crate::popup::QueryInput for Help {
+    fn typed(&self) -> &str {
+        &self.query
+    }
+
     fn edit_query(&mut self, edit: impl FnOnce(&mut String)) {
         edit(&mut self.query);
         self.refresh();
+    }
+
+    fn cursor(&self) -> usize {
+        self.cursor.min(self.query.chars().count())
+    }
+
+    fn set_cursor(&mut self, at: usize) {
+        self.cursor = at.min(self.query.chars().count());
     }
 }
 

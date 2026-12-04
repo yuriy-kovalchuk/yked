@@ -191,6 +191,9 @@ pub struct Branches {
     tags: Vec<Tag>,
     remotes: Vec<Remote>,
     query: String,
+    /// The cursor's char offset into the text being typed: the query, or a name in the
+    /// `Name` stage.
+    cursor: usize,
     /// Index into the pickable rows of the list.
     selected: usize,
     stage: Stage,
@@ -211,6 +214,7 @@ impl Branches {
             tags,
             remotes,
             query: String::new(),
+            cursor: 0,
             selected: 0,
             stage: Stage::List,
             over_a_list: false,
@@ -357,6 +361,7 @@ impl Branches {
     /// the lists again.
     pub fn set_query(&mut self, query: &str) {
         self.query = query.to_string();
+        self.cursor = self.query.chars().count();
         self.selected = 0;
     }
 
@@ -637,6 +642,8 @@ impl Branches {
                 return None;
             }
             Command::Rename => {
+                // the name starts in the box, the cursor behind it
+                self.cursor = name.chars().count();
                 self.stage = Stage::Name {
                     naming: Naming::Rename { from: name.clone() },
                     text: name,
@@ -720,6 +727,22 @@ fn split_remote(name: &str) -> (String, String) {
 
 /// Typing filters the list, or names a new branch or tag.
 impl QueryInput for Branches {
+    fn typed(&self) -> &str {
+        match &self.stage {
+            Stage::List => &self.query,
+            Stage::Name { text, .. } => text,
+            Stage::Commands { .. } | Stage::Confirm { .. } => "",
+        }
+    }
+
+    fn cursor(&self) -> usize {
+        self.cursor.min(self.typed().chars().count())
+    }
+
+    fn set_cursor(&mut self, at: usize) {
+        self.cursor = at.min(self.typed().chars().count());
+    }
+
     fn edit_query(&mut self, edit: impl FnOnce(&mut String)) {
         match &mut self.stage {
             Stage::List => {

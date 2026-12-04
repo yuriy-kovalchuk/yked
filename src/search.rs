@@ -6,6 +6,8 @@ use std::path::{Path, PathBuf};
 use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Config, Matcher, Utf32Str};
 
+use crate::project::FileFilter;
+
 /// More results than this aren't worth drawing or ranking further.
 const MAX_RESULTS: usize = 200;
 
@@ -29,12 +31,10 @@ pub struct FileSearch {
 }
 
 impl FileSearch {
-    /// Lists the files under `root`, leaving out what `.gitignore` excludes and `.git`.
-    pub fn open(root: &Path) -> Self {
-        let mut files: Vec<String> = ignore::WalkBuilder::new(root)
-            .hidden(false)
-            .require_git(false)
-            .filter_entry(|entry| entry.file_name() != ".git")
+    /// Lists the files under `root` that `filter` lets through.
+    pub fn open(root: &Path, filter: FileFilter) -> Self {
+        let mut files: Vec<String> = filter
+            .walk(root)
             .build()
             .flatten()
             .filter(|entry| entry.file_type().is_some_and(|kind| kind.is_file()))
@@ -186,14 +186,12 @@ mod tests {
     }
 
     #[test]
-    fn ignored_files_and_git_are_left_out() {
+    fn hidden_and_ignored_files_and_git_are_left_out() {
         let root = project("ignore");
-        let search = FileSearch::open(&root);
+        let search = FileSearch::open(&root, FileFilter::default());
         assert_eq!(
             paths(&search),
             [
-                ".env",
-                ".gitignore",
                 "docs/guide.md",
                 "src/editor/mod.rs",
                 "src/editor/operate.rs",
@@ -204,9 +202,44 @@ mod tests {
     }
 
     #[test]
+    fn the_filter_lets_hidden_or_ignored_files_in() {
+        let root = project("filter");
+        let hidden = FileFilter {
+            shows_hidden: true,
+            ..FileFilter::default()
+        };
+        let search = FileSearch::open(&root, hidden);
+        assert_eq!(paths(&search)[..2], [".env", ".gitignore"]);
+        assert_eq!(search.file_count(), 6);
+        let ignored = FileFilter {
+            shows_ignored: true,
+            ..FileFilter::default()
+        };
+        let search = FileSearch::open(&root, ignored);
+        assert!(paths(&search).contains(&"target/debug/yked"));
+        assert!(paths(&search).contains(&"debug.log"));
+        assert!(!paths(&search).contains(&".env"));
+        let everything = FileSearch::open(
+            &root,
+            FileFilter {
+                shows_hidden: true,
+                shows_ignored: true,
+            },
+        );
+        assert_eq!(search.file_count() + 2, everything.file_count());
+        assert!(
+            !paths(&everything)
+                .iter()
+                .any(|path| path.starts_with(".git/")),
+            ".git never"
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn typing_narrows_and_ranks_the_files() {
         let root = project("rank");
-        let mut search = FileSearch::open(&root);
+        let mut search = FileSearch::open(&root, FileFilter::default());
         for c in "edmod".chars() {
             search.type_char(c);
         }
@@ -221,7 +254,7 @@ mod tests {
     #[test]
     fn matched_chars_are_marked() {
         let root = project("marks");
-        let mut search = FileSearch::open(&root);
+        let mut search = FileSearch::open(&root, FileFilter::default());
         for c in "guide".chars() {
             search.type_char(c);
         }
@@ -234,7 +267,7 @@ mod tests {
     #[test]
     fn ctrl_w_deletes_the_last_word() {
         let root = project("word");
-        let mut search = FileSearch::open(&root);
+        let mut search = FileSearch::open(&root, FileFilter::default());
         for c in "src main ".chars() {
             search.type_char(c);
         }
@@ -246,11 +279,11 @@ mod tests {
     #[test]
     fn the_selection_names_a_full_path() {
         let root = project("select");
-        let mut search = FileSearch::open(&root);
-        search.move_by(2);
-        assert_eq!(search.selected_path(), Some(root.join("docs/guide.md")));
+        let mut search = FileSearch::open(&root, FileFilter::default());
+        search.move_by(1);
+        assert_eq!(search.selected_path(), Some(root.join("src/editor/mod.rs")));
         search.move_by(100);
-        assert_eq!(search.selected(), 5);
+        assert_eq!(search.selected(), 3);
         for c in "zzzz".chars() {
             search.type_char(c);
         }

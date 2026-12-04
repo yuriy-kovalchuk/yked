@@ -10,8 +10,8 @@ use std::time::Duration;
 use notify_debouncer_mini::notify::{RecommendedWatcher, RecursiveMode};
 use notify_debouncer_mini::{DebounceEventResult, Debouncer, new_debouncer};
 
-/// Folders that are never shown.
-const HIDDEN: [&str; 1] = [".git"];
+/// The folder that is never shown or searched.
+const GIT_FOLDER: &str = ".git";
 /// How long files must stay still before the tree reads its folders again.
 const SETTLE: Duration = Duration::from_millis(200);
 
@@ -30,6 +30,32 @@ pub enum EntryKind {
     Folder { is_expanded: bool },
 }
 
+/// What the Project tree, Search Everywhere and Find in Files leave out, as LazyVim's
+/// explorer and pickers: hidden files (`.env`, `.config/`) and those git ignores, until `H` /
+/// `I` in the tree turn them on. `.git` is always left out.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FileFilter {
+    pub shows_hidden: bool,
+    pub shows_ignored: bool,
+}
+
+impl FileFilter {
+    /// A walk through `folder` that leaves out what this filter does; `.gitignore` files count
+    /// outside a git repository too, as do `.ignore` files and git's global excludes.
+    pub fn walk(self, folder: &Path) -> ignore::WalkBuilder {
+        let hides_ignored = !self.shows_ignored;
+        let mut walk = ignore::WalkBuilder::new(folder);
+        walk.hidden(!self.shows_hidden)
+            .ignore(hides_ignored)
+            .git_ignore(hides_ignored)
+            .git_global(hides_ignored)
+            .git_exclude(hides_ignored)
+            .require_git(false)
+            .filter_entry(|entry| entry.file_name() != GIT_FOLDER);
+        walk
+    }
+}
+
 /// The rows of the tree as shown, top to bottom: a folder's open contents follow it.
 pub struct ProjectTree {
     root: PathBuf,
@@ -42,6 +68,7 @@ pub struct ProjectTree {
     /// Watches the folders shown, so files added or removed outside yked show up; None
     /// when the system can't watch files (the tree then stays as read).
     watch: Option<Watch>,
+    filter: FileFilter,
 }
 
 /// The folders the tree shows (the root and every open folder), each watched on its own, so
@@ -91,7 +118,8 @@ const MIN_WIDTH: u16 = 16;
 impl ProjectTree {
     pub fn open(root: &Path) -> io::Result<Self> {
         let root = root.canonicalize()?;
-        let entries = read_folder(&root, 0)?;
+        let filter = FileFilter::default();
+        let entries = read_folder(&root, 0, filter)?;
         let mut tree = Self {
             root,
             entries,
@@ -99,9 +127,20 @@ impl ProjectTree {
             scroll: Cell::new(0),
             width: DEFAULT_WIDTH,
             watch: Watch::start(),
+            filter,
         };
         tree.follow_shown_folders();
         Ok(tree)
+    }
+
+    pub fn filter(&self) -> FileFilter {
+        self.filter
+    }
+
+    /// `H` / `I`: shows only what `filter` lets through, keeping open folders open.
+    pub fn set_filter(&mut self, filter: FileFilter) -> io::Result<()> {
+        self.filter = filter;
+        self.reload().map(|_| ())
     }
 
     pub fn width(&self) -> u16 {
@@ -266,12 +305,12 @@ impl ProjectTree {
             .entries
             .get(self.selected)
             .map(|entry| entry.path.clone());
-        let mut entries = read_folder(&self.root, 0)?;
+        let mut entries = read_folder(&self.root, 0, self.filter)?;
         let mut row = 0;
         while row < entries.len() {
             let entry = &entries[row];
             if open.contains(&entry.path)
-                && let Ok(children) = read_folder(&entry.path, entry.depth + 1)
+                && let Ok(children) = read_folder(&entry.path, entry.depth + 1, self.filter)
             {
                 entries[row].kind = EntryKind::Folder { is_expanded: true };
                 entries.splice(row + 1..row + 1, children);
@@ -307,7 +346,7 @@ impl ProjectTree {
 
     fn expand(&mut self, row: usize) -> io::Result<()> {
         let entry = &self.entries[row];
-        let children = read_folder(&entry.path, entry.depth + 1)?;
+        let children = read_folder(&entry.path, entry.depth + 1, self.filter)?;
         self.entries[row].kind = EntryKind::Folder { is_expanded: true };
         self.entries.splice(row + 1..row + 1, children);
         self.follow_shown_folders();
@@ -331,28 +370,32 @@ impl ProjectTree {
     }
 }
 
-/// A folder's contents: folders first, then files, each by name ignoring case.
-fn read_folder(folder: &Path, depth: usize) -> io::Result<Vec<Entry>> {
-    let mut entries: Vec<Entry> = std::fs::read_dir(folder)?
+/// A folder's contents that `filter` lets through: folders first, then files, each by name
+/// ignoring case.
+fn read_folder(folder: &Path, depth: usize, filter: FileFilter) -> io::Result<Vec<Entry>> {
+    // a folder that can't be read is an error, not an empty folder
+    std::fs::read_dir(folder)?;
+    let mut entries: Vec<Entry> = filter
+        .walk(folder)
+        .max_depth(Some(1))
+        .build()
         .flatten()
-        .filter_map(|item| {
+        .filter(|item| item.depth() == 1)
+        .map(|item| {
             let name = item.file_name().to_string_lossy().into_owned();
-            if HIDDEN.contains(&name.as_str()) {
-                return None;
-            }
-            let path = item.path();
+            let path = item.into_path();
             // follows symlinks, so a link to a folder opens like one
             let kind = if path.is_dir() {
                 EntryKind::Folder { is_expanded: false }
             } else {
                 EntryKind::File
             };
-            Some(Entry {
+            Entry {
                 path,
                 name,
                 depth,
                 kind,
-            })
+            }
         })
         .collect();
     entries.sort_by_key(|entry| (entry.kind == EntryKind::File, entry.name.to_lowercase()));
@@ -415,6 +458,36 @@ mod tests {
     }
 
     #[test]
+    fn hidden_and_ignored_files_are_left_out_until_the_filter_lets_them_in() {
+        let root = sample("filter");
+        std::fs::write(root.join(".env"), "").unwrap();
+        std::fs::write(root.join(".gitignore"), "*.txt\n").unwrap();
+        let mut tree = ProjectTree::open(&root).unwrap();
+        tree.open_selected().unwrap(); // src open
+        assert_eq!(rows(&tree), ["src", "  lib", "  main.rs", "README.md"]);
+        let everything = FileFilter {
+            shows_hidden: true,
+            shows_ignored: true,
+        };
+        tree.set_filter(everything).unwrap();
+        assert_eq!(tree.filter(), everything);
+        assert_eq!(
+            rows(&tree),
+            [
+                "src",
+                "  lib",
+                "  main.rs",
+                ".env",
+                ".gitignore",
+                "b.txt",
+                "README.md"
+            ],
+            "open folders stay open; .git is never shown"
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn folders_open_and_close() {
         let root = sample("expand");
         let mut tree = ProjectTree::open(&root).unwrap();
@@ -462,20 +535,13 @@ mod tests {
         let mut tree = ProjectTree::open(&root).unwrap();
         tree.open_selected().unwrap(); // src open
         tree.select_last(); // README.md
-        std::fs::create_dir_all(root.join(".github/workflows")).unwrap();
+        std::fs::create_dir_all(root.join("docs/guides")).unwrap();
         std::fs::write(root.join("src/new.rs"), "").unwrap();
         std::fs::remove_file(root.join("b.txt")).unwrap();
         assert!(tree.reload().unwrap());
         assert_eq!(
             rows(&tree),
-            [
-                ".github",
-                "src",
-                "  lib",
-                "  main.rs",
-                "  new.rs",
-                "README.md"
-            ],
+            ["docs", "src", "  lib", "  main.rs", "  new.rs", "README.md"],
             "open folders stay open"
         );
         assert_eq!(
@@ -509,8 +575,8 @@ mod tests {
             }
             false
         };
-        std::fs::create_dir_all(root.join(".github")).unwrap();
-        assert!(wait_for(&mut tree, ".github"), "{:?}", rows(&tree));
+        std::fs::create_dir_all(root.join("docs")).unwrap();
+        assert!(wait_for(&mut tree, "docs"), "{:?}", rows(&tree));
         std::fs::write(root.join("src/added.rs"), "").unwrap();
         assert!(wait_for(&mut tree, "added.rs"), "{:?}", rows(&tree));
         std::fs::remove_dir_all(root).unwrap();

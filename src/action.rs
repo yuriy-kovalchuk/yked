@@ -29,6 +29,10 @@ pub enum ProjectAction {
     Delete,
     /// `u`: reads the folders again.
     Refresh,
+    /// `H`: hidden files (`.env`, `.config/`) shown and searched, or not.
+    ToggleHidden,
+    /// `I`: files git ignores (`target/`, `*.log`) shown and searched, or not.
+    ToggleIgnored,
 }
 
 /// What the Commit tool window's keys do.

@@ -407,6 +407,8 @@ fn bind_project(keymap: &mut Keymap) {
         (chars("r"), Rename),
         (chars("d"), Delete),
         (chars("u"), Refresh),
+        (chars("H"), ToggleHidden),
+        (chars("I"), ToggleIgnored),
     ];
     for (keys, action) in keys {
         keymap.bind(tree, &keys, actions([Action::Project(action)]));

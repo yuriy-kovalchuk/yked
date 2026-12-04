@@ -254,6 +254,21 @@ pub(super) fn render_tips(frame: &mut Frame, find: &FindInFiles, area: Rect) {
             ),
         ]));
     }
+    let filter = find.filter();
+    lines.extend([
+        toggle(
+            "H",
+            "",
+            filter.shows_hidden,
+            "hidden files (.env, .config/); H / I in the Project tree",
+        ),
+        toggle(
+            "I",
+            "",
+            filter.shows_ignored,
+            "files git ignores (target/, *.log)",
+        ),
+    ]);
     let example = |text: &'static str| Line::styled(text, TIP_STYLE);
     lines.extend([
         Line::raw(""),

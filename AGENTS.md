@@ -141,7 +141,7 @@ a new session-only action goes in that arm.
 | `src/editor/command.rs`, `jumps.rs` | `:` ranges, `:42` and `:s`; the jump list (`Ctrl+O` / `Ctrl+I`, one per window). |
 | `src/text/` | `Buffer` (rope, undo history, save), `Position`. |
 | `src/syntax/` | Tree-sitter highlighting; `language.rs` is the language list. |
-| `src/project.rs` | Project tree model. |
+| `src/project.rs` | Project tree model; `FileFilter`, what the tree and searches leave out (`H` / `I`). |
 | `src/commit.rs` | Commit dialog model (ticks, message, Amend, commit); drawn as a popup by `src/ui/commit.rs`. Its message box (`src/message_box.rs`) is a small `Editor` with its own `Dispatcher`, borrowing the main editor's registers for each key. |
 | `src/branches.rs` | Git Branches popup model (list, a branch's actions, name prompt, confirmations); hands a `Request` to the session, which runs it with `src/git/branch.rs`; drawn by `src/ui/branches.rs`. |
 | `src/conflicts.rs`, `src/merge_view.rs` | Conflicts dialog and three-pane merge window models (with `src/git/merge.rs`: regions, versions, accept, resolve, continue / abort); drawn by `src/ui/conflicts.rs` and `src/ui/merge.rs`. |

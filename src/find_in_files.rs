@@ -13,6 +13,7 @@ use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use ignore::WalkState;
 use regex::{Regex, RegexBuilder};
 
+use crate::project::FileFilter;
 use crate::syntax::{Language, Syntax};
 use crate::text::Buffer;
 
@@ -70,6 +71,7 @@ pub struct FindInFiles {
     /// The folder the Directory scope searches (the active file's), if there is one.
     directory: Option<PathBuf>,
     is_in_directory: bool,
+    filter: FileFilter,
     query: String,
     /// What matches become, in Replace in Files; `None` when only finding.
     replacement: Option<String>,
@@ -98,11 +100,13 @@ pub struct FindInFiles {
 pub type OpenTexts = HashMap<PathBuf, String>;
 
 impl FindInFiles {
-    /// Find in Files over `root`; `directory` is what the Directory scope searches.
-    pub fn open(root: &Path, directory: Option<PathBuf>) -> Self {
+    /// Find in Files over `root`, through what `filter` lets through; `directory` is what the
+    /// Directory scope searches.
+    pub fn open(root: &Path, directory: Option<PathBuf>, filter: FileFilter) -> Self {
         Self {
             root: root.to_path_buf(),
             directory,
+            filter,
             is_in_directory: false,
             query: String::new(),
             replacement: None,
@@ -128,8 +132,8 @@ impl FindInFiles {
     }
 
     /// Replace in Files: the same, with a field for what matches become.
-    pub fn open_replace(root: &Path, directory: Option<PathBuf>) -> Self {
-        let mut find = Self::open(root, directory);
+    pub fn open_replace(root: &Path, directory: Option<PathBuf>, filter: FileFilter) -> Self {
+        let mut find = Self::open(root, directory, filter);
         find.replacement = Some(String::new());
         find
     }
@@ -150,6 +154,11 @@ impl FindInFiles {
                 Field::Replacement => Field::Query,
             };
         }
+    }
+
+    /// What the search leaves out, as the Project tool window shows (`H`, `I`).
+    pub fn filter(&self) -> FileFilter {
+        self.filter
     }
 
     /// The Directory scope's folder relative to the project, while that scope is on.
@@ -396,8 +405,9 @@ impl FindInFiles {
             _ => root.clone(),
         };
         let open_texts = Arc::clone(&self.open_texts);
+        let walk = self.filter.walk(&scope);
         std::thread::spawn(move || {
-            search(&root, &scope, &regex, &open_texts, &cancel, &sender);
+            search(&root, walk, &regex, &open_texts, &cancel, &sender);
             // the popup may be gone; then nobody is listening, which is fine
             let _ = sender.send(Message::Done);
         });
@@ -427,47 +437,42 @@ fn pattern(query: &str, options: Options) -> Result<Regex, String> {
         .map_err(|_| format!("Bad pattern: {query}"))
 }
 
-/// Searches every file under `scope` (as Search Everywhere lists them) on all cores, sending
-/// each file's matches until `cancel` is set, nobody listens, or enough have been found.
+/// Searches every file `walk` goes through (as Search Everywhere lists them) on all cores,
+/// sending each file's matches until `cancel` is set, nobody listens, or enough have been found.
 fn search(
     root: &Path,
-    scope: &Path,
+    walk: ignore::WalkBuilder,
     regex: &Regex,
     open_texts: &Arc<OpenTexts>,
     cancel: &Arc<AtomicBool>,
     sender: &Sender<Message>,
 ) {
     let total = Arc::new(AtomicUsize::new(0));
-    ignore::WalkBuilder::new(scope)
-        .hidden(false)
-        .require_git(false)
-        .filter_entry(|entry| entry.file_name() != ".git")
-        .build_parallel()
-        .run(|| {
-            let (root, regex, sender) = (root.to_path_buf(), regex.clone(), sender.clone());
-            let (cancel, total) = (Arc::clone(cancel), Arc::clone(&total));
-            let open_texts = Arc::clone(open_texts);
-            Box::new(move |entry| {
-                if cancel.load(Ordering::Relaxed) || total.load(Ordering::Relaxed) >= MAX_MATCHES {
-                    return WalkState::Quit;
-                }
-                let Ok(entry) = entry else {
-                    return WalkState::Continue;
-                };
-                if !entry.file_type().is_some_and(|kind| kind.is_file()) {
-                    return WalkState::Continue;
-                }
-                let matches = search_file(&root, entry.path(), &regex, &open_texts);
-                if matches.is_empty() {
-                    return WalkState::Continue;
-                }
-                total.fetch_add(matches.len(), Ordering::Relaxed);
-                match sender.send(Message::File { matches }) {
-                    Ok(()) => WalkState::Continue,
-                    Err(_) => WalkState::Quit,
-                }
-            })
-        });
+    walk.build_parallel().run(|| {
+        let (root, regex, sender) = (root.to_path_buf(), regex.clone(), sender.clone());
+        let (cancel, total) = (Arc::clone(cancel), Arc::clone(&total));
+        let open_texts = Arc::clone(open_texts);
+        Box::new(move |entry| {
+            if cancel.load(Ordering::Relaxed) || total.load(Ordering::Relaxed) >= MAX_MATCHES {
+                return WalkState::Quit;
+            }
+            let Ok(entry) = entry else {
+                return WalkState::Continue;
+            };
+            if !entry.file_type().is_some_and(|kind| kind.is_file()) {
+                return WalkState::Continue;
+            }
+            let matches = search_file(&root, entry.path(), &regex, &open_texts);
+            if matches.is_empty() {
+                return WalkState::Continue;
+            }
+            total.fetch_add(matches.len(), Ordering::Relaxed);
+            match sender.send(Message::File { matches }) {
+                Ok(()) => WalkState::Continue,
+                Err(_) => WalkState::Quit,
+            }
+        })
+    });
 }
 
 /// Writes `changes` (line, new text) into the file at `path`, keeping each line's ending.
@@ -554,7 +559,7 @@ mod tests {
     }
 
     fn found(root: &Path, query: &str, options: Options) -> Vec<(String, usize, usize, usize)> {
-        let mut find = FindInFiles::open(root, None);
+        let mut find = FindInFiles::open(root, None, FileFilter::default());
         find.toggle(|current| *current = options);
         for c in query.chars() {
             find.type_char(c);
@@ -578,6 +583,27 @@ mod tests {
             ]
         );
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn hidden_files_are_searched_only_when_the_filter_lets_them_in() {
+        let root = project("hidden");
+        std::fs::write(root.join(".env"), "sum=1\n").unwrap();
+        let search = |filter| {
+            let mut find = FindInFiles::open(&root, None, filter);
+            for c in "sum=".chars() {
+                find.type_char(c);
+            }
+            find.wait();
+            find.matches().len()
+        };
+        assert_eq!(search(FileFilter::default()), 0);
+        let hidden = FileFilter {
+            shows_hidden: true,
+            ..FileFilter::default()
+        };
+        assert_eq!(search(hidden), 1);
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
@@ -608,7 +634,7 @@ mod tests {
     #[test]
     fn unsaved_text_of_open_files_is_searched_instead_of_the_disk() {
         let root = project("unsaved");
-        let mut find = FindInFiles::open(&root, None);
+        let mut find = FindInFiles::open(&root, None, FileFilter::default());
         let main = root.join("src/main.rs").canonicalize().unwrap();
         find.set_open_texts(HashMap::from([(main, "fn renamed() {}\n".to_string())]));
         for c in "renamed".chars() {
@@ -623,13 +649,14 @@ mod tests {
     #[test]
     fn the_directory_scope_searches_one_folder() {
         let root = project("scope");
-        let mut find = FindInFiles::open(&root, Some(root.join("src")));
+        let mut find = FindInFiles::open(&root, Some(root.join("src")), FileFilter::default());
         for c in "fn".chars() {
             find.type_char(c);
         }
         find.wait();
         assert_eq!(find.files_with_matches(), 2);
-        let mut only_docs = FindInFiles::open(&root, Some(root.join("target")));
+        let mut only_docs =
+            FindInFiles::open(&root, Some(root.join("target")), FileFilter::default());
         only_docs.toggle_directory();
         assert_eq!(only_docs.directory_scope().as_deref(), Some("target"));
         for c in "fn".chars() {
@@ -638,14 +665,14 @@ mod tests {
         only_docs.wait();
         // choosing a folder searches it, even one .gitignore leaves out of the project
         assert_eq!(only_docs.matches().len(), 1);
-        let mut no_folder = FindInFiles::open(&root, None);
+        let mut no_folder = FindInFiles::open(&root, None, FileFilter::default());
         no_folder.toggle_directory();
         assert_eq!(no_folder.directory_scope(), None);
         std::fs::remove_dir_all(root).unwrap();
     }
 
     fn replacer(query: &str, replacement: &str, options: Options) -> FindInFiles {
-        let mut find = FindInFiles::open_replace(Path::new("."), None);
+        let mut find = FindInFiles::open_replace(Path::new("."), None, FileFilter::default());
         find.toggle(|current| *current = options);
         for c in query.chars() {
             find.type_char(c);
@@ -681,7 +708,7 @@ mod tests {
             groups.replace_line("a=b, c=d", None).as_deref(),
             Some("b=a, d=c")
         );
-        let finder = FindInFiles::open(Path::new("."), None);
+        let finder = FindInFiles::open(Path::new("."), None, FileFilter::default());
         assert_eq!(finder.replace_line("anything", None), None);
     }
 
@@ -756,7 +783,7 @@ mod tests {
     #[test]
     fn a_bad_regex_is_reported_not_searched() {
         let root = project("bad");
-        let mut find = FindInFiles::open(&root, None);
+        let mut find = FindInFiles::open(&root, None, FileFilter::default());
         find.toggle(|options| options.regex = true);
         find.type_char('(');
         assert!(!find.is_searching());
@@ -767,7 +794,7 @@ mod tests {
     #[test]
     fn a_new_query_replaces_the_old_results() {
         let root = project("restart");
-        let mut find = FindInFiles::open(&root, None);
+        let mut find = FindInFiles::open(&root, None, FileFilter::default());
         for c in "sum".chars() {
             find.type_char(c);
         }

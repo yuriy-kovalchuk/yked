@@ -31,7 +31,7 @@ use crate::help::Help;
 use crate::input::{Dispatcher, Key, Lookup};
 use crate::merge_view::MergeView;
 use crate::popup::{Everywhere, Popup};
-use crate::project::ProjectTree;
+use crate::project::{FileFilter, ProjectTree};
 use crate::text::Position;
 use crate::vim::ex::{self, ExCommand};
 use crate::vim::{Mode, default_keymap};
@@ -652,7 +652,7 @@ impl Session {
             match action {
                 Action::Project(action) => self.project_action(action),
                 Action::OpenSearch => {
-                    let mut everywhere = Everywhere::new(&self.project_root());
+                    let mut everywhere = Everywhere::new(&self.project_root(), self.file_filter());
                     everywhere.text.set_open_texts(self.editor.unsaved_texts());
                     self.open_popup(Popup::Everywhere(Box::new(everywhere)));
                 }
@@ -1036,6 +1036,13 @@ impl Session {
             .map_or_else(here, |tree| tree.root().to_path_buf())
     }
 
+    /// What searches leave out: as the Project tool window shows (`H`, `I`).
+    fn file_filter(&self) -> FileFilter {
+        self.project
+            .as_ref()
+            .map_or_else(FileFilter::default, ProjectTree::filter)
+    }
+
     fn open_popup(&mut self, popup: Popup) {
         self.popup = Some(popup);
         if self.focus != Focus::Popup {
@@ -1204,11 +1211,15 @@ impl Session {
 
     /// Find in Files, or with `replace` Replace in Files; it searches what open files hold.
     fn open_find_in_files(&mut self, replace: bool) {
-        let (root, folder) = (self.project_root(), self.active_folder());
+        let (root, folder, filter) = (
+            self.project_root(),
+            self.active_folder(),
+            self.file_filter(),
+        );
         let mut find = if replace {
-            FindInFiles::open_replace(&root, folder)
+            FindInFiles::open_replace(&root, folder, filter)
         } else {
-            FindInFiles::open(&root, folder)
+            FindInFiles::open(&root, folder, filter)
         };
         find.set_open_texts(self.editor.unsaved_texts());
         self.open_popup(Popup::Text(Box::new(find)));
@@ -2343,6 +2354,11 @@ impl Session {
                 }
                 return;
             }
+            ProjectAction::ToggleHidden | ProjectAction::ToggleIgnored => {
+                let message = toggle_filter(tree, action == ProjectAction::ToggleHidden);
+                self.editor.show_message(message);
+                return;
+            }
             ProjectAction::Open | ProjectAction::OpenInSplit { .. } => tree.open_selected(),
             ProjectAction::Toggle => tree.toggle_selected(),
             ProjectAction::Down => return tree.move_by(1),
@@ -2539,6 +2555,24 @@ fn relative_name(root: &Path, path: &Path) -> String {
         .to_string()
 }
 
+/// `H` / `I` in the Project tool window: hidden or ignored files on or off, in the tree and
+/// in searches; says which, as LazyVim's explorer.
+fn toggle_filter(tree: &mut ProjectTree, is_hidden: bool) -> String {
+    let mut filter = tree.filter();
+    let (shows, what) = if is_hidden {
+        (&mut filter.shows_hidden, "Hidden")
+    } else {
+        (&mut filter.shows_ignored, "Ignored")
+    };
+    *shows = !*shows;
+    let is_shown = *shows;
+    if let Err(error) = tree.set_filter(filter) {
+        return format!("project: {error}");
+    }
+    let state = if is_shown { "shown" } else { "left out" };
+    format!("{what} files {state} (tree and searches)")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2669,6 +2703,70 @@ mod tests {
             panic!("Search Everywhere is open");
         };
         assert_eq!(everywhere.query(), "notes");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn h_and_i_in_the_tree_take_hidden_and_ignored_files_into_the_tree_and_searches() {
+        let (mut session, root) = on_folder("filter", "");
+        std::fs::write(root.join(".env"), "SECRET=1\n").unwrap();
+        std::fs::write(root.join(".gitignore"), "build/\n").unwrap();
+        std::fs::create_dir_all(root.join("build")).unwrap();
+        std::fs::write(root.join("build/out.txt"), "").unwrap();
+        let rows = |session: &Session| -> Vec<String> {
+            let tree = session.project().unwrap();
+            tree.entries()
+                .iter()
+                .map(|entry| entry.name.clone())
+                .collect()
+        };
+        let files_found = |session: &mut Session| {
+            for key in keys("  ") {
+                session.handle_key(key);
+            }
+            let Some(Popup::Everywhere(everywhere)) = session.popup() else {
+                panic!("Search Everywhere is open");
+            };
+            let count = everywhere.files.file_count();
+            session.handle_key(Key::plain(KeyCode::Esc));
+            count
+        };
+        session.handle_key(Key::char('u'));
+        assert_eq!(rows(&session), ["docs", "notes.txt"], "left out at first");
+        assert_eq!(files_found(&mut session), 2);
+
+        session.handle_key(Key::char('H'));
+        assert_eq!(
+            session.editor().status(),
+            Some("Hidden files shown (tree and searches)")
+        );
+        assert_eq!(rows(&session), ["docs", ".env", ".gitignore", "notes.txt"]);
+        assert_eq!(files_found(&mut session), 4);
+
+        session.handle_key(Key::char('I'));
+        assert_eq!(rows(&session)[0], "build");
+        assert_eq!(files_found(&mut session), 5);
+        for key in keys(" /") {
+            session.handle_key(key);
+        }
+        let Some(Popup::Text(find)) = session.popup() else {
+            panic!("Find in Files is open");
+        };
+        assert_eq!(
+            find.filter(),
+            FileFilter {
+                shows_hidden: true,
+                shows_ignored: true
+            }
+        );
+        session.handle_key(Key::plain(KeyCode::Esc));
+
+        session.handle_key(Key::char('H'));
+        assert_eq!(
+            session.editor().status(),
+            Some("Hidden files left out (tree and searches)")
+        );
+        assert_eq!(files_found(&mut session), 3);
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -2863,11 +2961,11 @@ mod tests {
             session.is_watching(),
             "the event loop wakes up for the tree"
         );
-        std::fs::create_dir_all(root.join(".github/workflows")).unwrap();
+        std::fs::create_dir_all(root.join("docs/guides")).unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
         let has_it = |session: &Session| {
             let tree = session.project().unwrap();
-            tree.entries().iter().any(|entry| entry.name == ".github")
+            tree.entries().iter().any(|entry| entry.name == "docs")
         };
         while !has_it(&session) && Instant::now() < deadline {
             session.tick();

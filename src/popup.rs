@@ -8,6 +8,7 @@ use crate::conflicts::Conflicts;
 use crate::file_dialog::FileDialog;
 use crate::find_in_files::{FindInFiles, Options};
 use crate::help::Help;
+use crate::project::FileFilter;
 use crate::search::FileSearch;
 use crate::text::Position;
 
@@ -40,11 +41,11 @@ pub struct Everywhere {
 }
 
 impl Everywhere {
-    pub fn new(root: &Path) -> Self {
+    pub fn new(root: &Path, filter: FileFilter) -> Self {
         Self {
             tab: EverywhereTab::Files,
-            files: FileSearch::open(root),
-            text: FindInFiles::open(root, None),
+            files: FileSearch::open(root, filter),
+            text: FindInFiles::open(root, None, filter),
         }
     }
 

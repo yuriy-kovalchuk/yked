@@ -702,7 +702,8 @@ pub const SECTIONS: &[Section] = &[
         intro: &[
             "The file tree on the left. yked FOLDER opens with it. While it shows, the file you",
             "edit is selected in it, its folders opened. Renaming an open file keeps its tab (and",
-            "unsaved changes); deleting one closes its tab.",
+            "unsaved changes); deleting one closes its tab. Hidden files (.env) and files git",
+            "ignores (target/) are left out, as in LazyVim, until H / I; searches follow the tree.",
         ],
         entries: &[
             entry(
@@ -743,6 +744,14 @@ pub const SECTIONS: &[Section] = &[
             entry(
                 &["u"],
                 "read the folders again (files changed outside yked)",
+            ),
+            entry(
+                &["H"],
+                "hidden files (.env, .config/) shown or not, here and in searches",
+            ),
+            entry(
+                &["I"],
+                "files git ignores (target/, *.log) shown or not, here and in searches",
             ),
         ],
     },
@@ -809,6 +818,9 @@ pub const SECTIONS: &[Section] = &[
             r"    search (\w+)=(\w+)   replace $2=$1      a=b becomes b=a",
             r"    search (\w+)         replace ${1}_old   name becomes name_old",
             "  Write ${1}x, not $1x, when a letter, digit or _ follows: $1x means a group named 1x.",
+            "",
+            "Which files: hidden (.env) and git-ignored ones (target/) are skipped, as in LazyVim;",
+            "H / I in the Project tool window take them in.",
             "",
         ],
         entries: &[

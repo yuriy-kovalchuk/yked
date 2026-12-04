@@ -17,6 +17,11 @@ refuses a tag with no section or an empty one rather than publishing notes nobod
 - **Jump list**: `Ctrl+O` goes back to where `G`, a search, `%`, `:42` or opening a file came
   from, `Ctrl+I` (or `<Tab>` outside Markdown) forward again.
 
+### Changed
+
+- **Hidden and git-ignored files are left out** of the Project tree, Search Everywhere and
+  Find in Files, as in LazyVim; `H` / `I` in the Project tree take them in (`.env`, `target/`).
+
 ### Fixed
 
 - **Undo in Insert mode matches LazyVim**: typing `,` `.` or `;` ends an undo step (LazyVim's

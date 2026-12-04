@@ -1046,6 +1046,7 @@ fn char_width(c: char, col: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::project::FileFilter;
     use crate::search::FileSearch;
     use crate::testing::editor_after;
     use crate::text::Buffer;
@@ -1257,11 +1258,11 @@ mod tests {
     #[test]
     fn an_empty_window_shows_the_main_keys_until_you_type() {
         let shows_hints = |editor: &Editor| {
-            let rows = screen(editor, 60, 12);
+            let rows = screen(editor, 60, 14);
             rows.iter().any(|row| row.contains("Search Everywhere"))
         };
         let empty = editor_after(Buffer::default(), "");
-        let rows = screen(&empty, 60, 12);
+        let rows = screen(&empty, 60, 14);
         let hint = rows.iter().position(|row| row.contains("Git")).unwrap();
         assert!(rows[hint].contains("<Space>gg"), "{rows:#?}");
         assert!(
@@ -1877,7 +1878,7 @@ cd",
         std::fs::create_dir_all(root.join("src")).unwrap();
         std::fs::write(root.join("src/main.rs"), "").unwrap();
         std::fs::write(root.join("notes.txt"), "").unwrap();
-        let mut search = FileSearch::open(&root);
+        let mut search = FileSearch::open(&root, FileFilter::default());
         std::fs::remove_dir_all(&root).unwrap();
         for c in "main".chars() {
             search.type_char(c);
@@ -1890,7 +1891,11 @@ cd",
                 let popup = Popup::Everywhere(Box::new(crate::popup::Everywhere {
                     tab: crate::popup::EverywhereTab::Files,
                     files: search,
-                    text: crate::find_in_files::FindInFiles::open(&root, None),
+                    text: crate::find_in_files::FindInFiles::open(
+                        &root,
+                        None,
+                        FileFilter::default(),
+                    ),
                 }));
                 let screen = Screen {
                     popup: Some(&popup),
@@ -1990,7 +1995,7 @@ cd",
             "fn first() {}\n\n    let total = sum(1);\n",
         )
         .unwrap();
-        let mut find = crate::find_in_files::FindInFiles::open(&root, None);
+        let mut find = crate::find_in_files::FindInFiles::open(&root, None, FileFilter::default());
         for c in "sum".chars() {
             find.type_char(c);
         }
@@ -2080,7 +2085,11 @@ cd",
         std::fs::create_dir_all(&root).unwrap();
         let has = |rows: &[String], text: &str| rows.iter().any(|row| row.contains(text));
 
-        let mut popup = Popup::Text(Box::new(FindInFiles::open(&root, None)));
+        let mut popup = Popup::Text(Box::new(FindInFiles::open(
+            &root,
+            None,
+            FileFilter::default(),
+        )));
         let rows = popup_screen(&popup, 120, 40);
         assert!(has(&rows, "Tips"), "{rows:#?}");
         let regex_row = rows.iter().find(|row| row.contains("Ctrl+G")).unwrap();
@@ -2107,13 +2116,13 @@ cd",
         let rows = popup_screen(&popup, 120, 40);
         assert!(!has(&rows, "Tips"), "{rows:#?}");
 
-        let replace = FindInFiles::open_replace(&root, None);
+        let replace = FindInFiles::open_replace(&root, None, FileFilter::default());
         let rows = popup_screen(&Popup::Text(Box::new(replace)), 120, 40);
         assert!(has(&rows, "Replacing"), "{rows:#?}");
         assert!(has(&rows, "${1}x"), "{rows:#?}");
 
         // Search Everywhere's Text tab too
-        let mut everywhere = crate::popup::Everywhere::new(&root);
+        let mut everywhere = crate::popup::Everywhere::new(&root, FileFilter::default());
         everywhere.tab = crate::popup::EverywhereTab::Text;
         let rows = popup_screen(&Popup::Everywhere(Box::new(everywhere)), 120, 40);
         assert!(has(&rows, "Ctrl+T"), "{rows:#?}");
@@ -2124,8 +2133,11 @@ cd",
     fn replace_in_files_shows_the_replacement_and_scope() {
         let root = std::env::temp_dir().join(format!("yked-ui-replace-{}", std::process::id()));
         std::fs::create_dir_all(root.join("src")).unwrap();
-        let mut find =
-            crate::find_in_files::FindInFiles::open_replace(&root, Some(root.join("src")));
+        let mut find = crate::find_in_files::FindInFiles::open_replace(
+            &root,
+            Some(root.join("src")),
+            FileFilter::default(),
+        );
         std::fs::remove_dir_all(&root).unwrap();
         find.type_char('x');
         find.next_field();

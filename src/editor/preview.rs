@@ -108,7 +108,6 @@ impl Editor {
             let cursor = preview.cursor.get();
             let source = preview.sources.borrow().get(cursor.line).copied();
             if let Some(line) = source.filter(|_| preview.opened.get() != Some(cursor)) {
-                let line = line.min(self.doc.buffer.line_count() - 1);
                 self.place_cursor(Position::new(line, 0));
                 self.view.center_cursor.set(true);
             }

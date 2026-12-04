@@ -527,14 +527,9 @@ fn bind_diff(keymap: &mut Keymap) {
         &chars(&format!("{LEADER}gd")),
         actions([Action::OpenDiff]),
     );
-    for (keys, down) in [("j", true), ("k", false)] {
-        keymap.bind(
-            view,
-            &chars(keys),
-            Binding::Repeat(Action::Diff(Scroll { down })),
-        );
-    }
     let keys = [
+        (chars("j"), Scroll { down: true }),
+        (chars("k"), Scroll { down: false }),
         (vec![Key::plain(KeyCode::Down)], Scroll { down: true }),
         (vec![Key::plain(KeyCode::Up)], Scroll { down: false }),
         (vec![Key::ctrl('d')], HalfPage { down: true }),

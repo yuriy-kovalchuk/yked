@@ -78,7 +78,7 @@ pub fn prune(root: &Path, name: &str) -> Done {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testing::{clean_up_remote as clean_up, git_repository_with_remote as with_remote};
+    use crate::testing::git_repository_with_remote as with_remote;
 
     fn listed(root: &Path) -> Vec<(String, String)> {
         remotes(root)
@@ -99,7 +99,6 @@ mod tests {
         assert_eq!(name, "origin");
         assert_eq!(url, address, "the address it is fetched from");
         assert_eq!(default_remote(&mine).as_deref(), Some("origin"));
-        clean_up(&mine);
     }
 
     #[test]
@@ -122,7 +121,6 @@ mod tests {
         assert!(add(&mine, "second", &other).is_err());
         remove(&mine, "second").unwrap();
         assert!(!listed(&mine).iter().any(|(name, _)| name == "second"));
-        clean_up(&mine);
     }
 
     #[test]
@@ -147,7 +145,6 @@ mod tests {
             crate::git::run(&mine, &["rev-parse", "--verify", "-q", "origin/gone"]).is_err(),
             "origin/gone is forgotten"
         );
-        clean_up(&mine);
     }
 
     #[test]
@@ -156,6 +153,5 @@ mod tests {
         assert!(add(&mine, "--help", "https://example.org/x").is_err());
         assert!(add(&mine, "ok", "--help").is_err());
         assert!(remove(&mine, "-v").is_err());
-        clean_up(&mine);
     }
 }

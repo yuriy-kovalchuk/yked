@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 
 use crate::git::merge::{self, Region, RegionKind, Versions};
 use crate::syntax::{self, LineHighlights};
+use crate::text::moved_within;
 
 /// Rows kept above a change jumped to, so its context shows.
 const CONTEXT_ROWS: usize = 3;
@@ -208,9 +209,8 @@ impl MergeView {
     }
 
     pub fn scroll_by(&mut self, rows: isize) {
-        let last = self.rows().len().saturating_sub(1);
         self.top
-            .set(self.top.get().saturating_add_signed(rows).min(last));
+            .set(moved_within(self.top.get(), rows, self.rows().len()));
     }
 
     pub fn scroll_to_end(&mut self, is_bottom: bool) {

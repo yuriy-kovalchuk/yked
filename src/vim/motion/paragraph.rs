@@ -4,7 +4,7 @@ use crate::text::{Buffer, Position};
 use crate::vim::scan::is_empty_line;
 
 pub fn next(buffer: &Buffer, from: Position, count: usize) -> Position {
-    let last = buffer.line_count() - 1;
+    let last = buffer.last_line();
     let mut line = from.line;
     for _ in 0..count {
         let before = line;

@@ -267,7 +267,6 @@ mod tests {
         assert!(merge(&dir, name).is_err());
         assert!(delete(&dir, name, true).is_err());
         assert!(!dir.join("ran").exists(), "the script ran");
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     fn names(root: &Path) -> Vec<(String, bool)> {
@@ -321,7 +320,6 @@ mod tests {
         assert_eq!(delete(&dir, "topic", false), Err(BranchError::NotMerged));
         delete(&dir, "topic", true).unwrap();
         assert_eq!(names(&dir), [("main".into(), true)]);
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -349,7 +347,6 @@ mod tests {
             std::fs::read_to_string(dir.join("b.txt")).unwrap(),
             "other\n"
         );
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -367,7 +364,6 @@ mod tests {
             status.of(&dir.join("a.txt")),
             Some(super::super::FileStatus::Conflict)
         );
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

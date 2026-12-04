@@ -4,6 +4,15 @@ use ratatui::style::{Color, Modifier, Style};
 
 use crate::git::FileStatus;
 
+/// Popups and dialogs: their background, frame, and the grey of hints in them (the search
+/// popups and the help use a dimmer one).
+pub const POPUP_STYLE: Style = Style::new().bg(Color::Rgb(0x2b, 0x2d, 0x30));
+pub const BORDER_STYLE: Style = Style::new().fg(Color::Rgb(0x51, 0x51, 0x51));
+pub const HINT_STYLE: Style = Style::new().fg(Color::Rgb(0x80, 0x80, 0x80));
+pub const DIM_HINT_STYLE: Style = Style::new().fg(Color::Rgb(0x6f, 0x73, 0x7a));
+/// A popup's title.
+pub const TITLE_STYLE: Style = Style::new().add_modifier(Modifier::BOLD);
+
 const KEYWORD: Color = Color::Rgb(0xcc, 0x78, 0x32);
 const STRING: Color = Color::Rgb(0x6a, 0x87, 0x59);
 const NUMBER: Color = Color::Rgb(0x68, 0x97, 0xbb);

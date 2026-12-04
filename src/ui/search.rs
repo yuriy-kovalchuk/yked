@@ -5,19 +5,17 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Clear, Paragraph};
+use ratatui::widgets::Paragraph;
 
+use super::theme::{BORDER_STYLE, DIM_HINT_STYLE as HINT_STYLE};
 use super::{SELECTION_STYLE, icons, scrolled_to};
 use crate::popup::{Everywhere, EverywhereTab};
 use crate::search::{FileSearch, SearchResult};
 
-const POPUP_STYLE: Style = Style::new().bg(Color::Rgb(0x2b, 0x2d, 0x30));
-const BORDER_STYLE: Style = Style::new().fg(Color::Rgb(0x51, 0x51, 0x51));
 const TAB_STYLE: Style = Style::new()
     .fg(Color::Rgb(0xdf, 0xe1, 0xe5))
     .bg(Color::Rgb(0x4e, 0x52, 0x54))
     .add_modifier(Modifier::BOLD);
-const HINT_STYLE: Style = Style::new().fg(Color::Rgb(0x6f, 0x73, 0x7a));
 const MATCH_STYLE: Style = Style::new()
     .fg(Color::Rgb(0xff, 0xc6, 0x6d))
     .add_modifier(Modifier::BOLD);
@@ -26,13 +24,7 @@ const SEARCH_ICON: &str = "\u{f002}";
 /// Draws the popup over `screen`; returns the area of its result rows and the first shown.
 pub fn render(frame: &mut Frame, everywhere: &Everywhere, screen: Rect) -> (Rect, usize) {
     let area = popup_area(screen);
-    frame.render_widget(Clear, area);
-    let block = Block::bordered()
-        .border_type(BorderType::Rounded)
-        .border_style(BORDER_STYLE)
-        .style(POPUP_STYLE);
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
+    let inner = super::popup_frame(frame, area, "");
     let [header, input, separator, rows] = Layout::vertical([
         Constraint::Length(1),
         Constraint::Length(1),
@@ -133,11 +125,9 @@ fn render_files(frame: &mut Frame, search: &FileSearch, rows: Rect) -> usize {
 
 /// Centred, and near the top.
 fn popup_area(screen: Rect) -> Rect {
-    let width = (screen.width * 3 / 5).clamp(50, 110).min(screen.width);
-    let height = (screen.height * 3 / 5).clamp(10, 30).min(screen.height);
-    let x = screen.x + (screen.width - width) / 2;
-    let y = screen.y + (screen.height / 8).min(screen.height - height);
-    Rect::new(x, y, width, height)
+    let width = (screen.width * 3 / 5).clamp(50, 110);
+    let height = (screen.height * 3 / 5).clamp(10, 30);
+    super::popup_area(screen, width, height, |free| (screen.height / 8).min(free))
 }
 
 /// ` <icon> name  folder`, with the matched letters picked out, padded to `width`.

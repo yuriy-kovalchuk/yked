@@ -8,6 +8,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use crate::git::{self, Change};
+use crate::popup::QueryInput;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FileDialog {
@@ -90,35 +91,6 @@ impl FileDialog {
         match self {
             FileDialog::New { text, .. } | FileDialog::Rename { text, .. } => Some(text),
             FileDialog::Delete { .. } | FileDialog::RollBack { .. } => None,
-        }
-    }
-
-    pub fn type_char(&mut self, c: char) {
-        if let Some(text) = self.text_mut() {
-            text.push(c);
-        }
-    }
-
-    pub fn backspace(&mut self) {
-        if let Some(text) = self.text_mut() {
-            text.pop();
-        }
-    }
-
-    /// `<C-w>`: the last part of the path typed, back to the `/` before it.
-    pub fn delete_word(&mut self) {
-        if let Some(text) = self.text_mut() {
-            let kept = text
-                .trim_end_matches('/')
-                .rfind('/')
-                .map_or(0, |slash| slash + 1);
-            text.truncate(kept);
-        }
-    }
-
-    pub fn clear(&mut self) {
-        if let Some(text) = self.text_mut() {
-            text.clear();
         }
     }
 
@@ -207,15 +179,33 @@ fn shown(path: &Path, root: &Path) -> String {
     }
 }
 
+/// Typing goes to the name, in the New and Rename dialogs.
+impl QueryInput for FileDialog {
+    fn edit_query(&mut self, edit: impl FnOnce(&mut String)) {
+        if let Some(text) = self.text_mut() {
+            edit(text);
+        }
+    }
+
+    /// `<C-w>`: the last part of the path typed, back to the `/` before it.
+    fn delete_word(&mut self) {
+        self.edit_query(|text| {
+            let kept = text
+                .trim_end_matches('/')
+                .rfind('/')
+                .map_or(0, |slash| slash + 1);
+            text.truncate(kept);
+        });
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testing::TempDir;
 
-    fn temp(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("yked-files-{name}-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        dir
+    fn temp(name: &str) -> TempDir {
+        TempDir::new(&format!("files-{name}"))
     }
 
     fn typed(mut dialog: FileDialog, text: &str) -> FileDialog {
@@ -245,7 +235,6 @@ mod tests {
 
         typed(dialog, "docs/").open().unwrap().run().unwrap();
         assert!(dir.join("docs").is_dir());
-        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -265,7 +254,6 @@ mod tests {
         typed(dialog, "notes/c.md").open().unwrap().run().unwrap();
         assert_eq!(fs::read_to_string(dir.join("notes/c.md")).unwrap(), "a");
         assert!(!dir.join("a.txt").exists());
-        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -277,7 +265,6 @@ mod tests {
         assert!(matches!(&dialog, FileDialog::Delete { shown, .. } if shown == "old"));
         dialog.open().unwrap().run().unwrap();
         assert!(!dir.join("old").exists());
-        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

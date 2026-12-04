@@ -1,24 +1,8 @@
 //! `iw aw iW aW`, on the cursor line, as in vim.
 
 use crate::text::{Buffer, Position};
+use crate::vim::motion::{WordClass as Class, word_class as class};
 use crate::vim::{Range, WordKind};
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Class {
-    Blank,
-    Punctuation,
-    Word,
-}
-
-fn class(c: char, kind: WordKind) -> Class {
-    if c.is_whitespace() {
-        Class::Blank
-    } else if kind == WordKind::BigWord || c.is_alphanumeric() || c == '_' {
-        Class::Word
-    } else {
-        Class::Punctuation
-    }
-}
 
 /// The cursor line split into runs of same-class chars.
 struct Runs(Vec<Class>);

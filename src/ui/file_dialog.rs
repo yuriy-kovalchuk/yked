@@ -3,16 +3,12 @@
 
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
-use ratatui::style::{Color, Modifier, Style};
-use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Clear, Paragraph};
+use ratatui::text::Span;
+use ratatui::widgets::Paragraph;
 
+use super::theme::{HINT_STYLE, TITLE_STYLE};
 use crate::file_dialog::FileDialog;
 
-const POPUP_STYLE: Style = Style::new().bg(Color::Rgb(0x2b, 0x2d, 0x30));
-const BORDER_STYLE: Style = Style::new().fg(Color::Rgb(0x51, 0x51, 0x51));
-const HINT_STYLE: Style = Style::new().fg(Color::Rgb(0x80, 0x80, 0x80));
-const TITLE_STYLE: Style = Style::new().add_modifier(Modifier::BOLD);
 const WIDTH: u16 = 64;
 
 /// Draws the dialog over `screen`; returns its area (a click outside closes it) and 0.
@@ -28,23 +24,16 @@ pub fn render(frame: &mut Frame, dialog: &FileDialog, screen: Rect) -> (Rect, us
         FileDialog::Delete { .. } => " Delete ",
         FileDialog::RollBack { .. } => " Roll Back ",
     };
-    frame.render_widget(Clear, area);
-    let block = Block::bordered()
-        .border_type(BorderType::Rounded)
-        .border_style(BORDER_STYLE)
-        .title(Span::styled(title, TITLE_STYLE))
-        .style(POPUP_STYLE);
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
+    let inner = super::popup_frame(frame, area, title);
     let [header, hint] =
         Layout::vertical([Constraint::Length(1), Constraint::Length(1)]).areas(inner);
     let hint_text = match dialog {
         FileDialog::New { shown, text, .. } => {
-            input(frame, header, &format!(" {shown}/"), text);
+            super::input(frame, header, &format!(" {shown}/"), text);
             " Enter: create (end with / for a folder)   Esc: cancel"
         }
         FileDialog::Rename { text, .. } => {
-            input(frame, header, " New name: ", text);
+            super::input(frame, header, " New name: ", text);
             " Enter: rename   Esc: cancel"
         }
         FileDialog::Delete { shown, .. } => {
@@ -62,23 +51,10 @@ pub fn render(frame: &mut Frame, dialog: &FileDialog, screen: Rect) -> (Rect, us
     (area, 0)
 }
 
-/// `prompt` in grey, then `text` with the cursor after it.
-fn input(frame: &mut Frame, area: Rect, prompt: &str, text: &str) {
-    frame.render_widget(
-        Paragraph::new(Line::from(vec![
-            Span::styled(prompt.to_string(), HINT_STYLE),
-            Span::raw(text.to_string()),
-        ])),
-        area,
-    );
-    let typed = prompt.chars().count() + text.chars().count();
-    let column = typed.min(usize::from(area.width).saturating_sub(1)) as u16;
-    frame.set_cursor_position((area.x + column, area.y));
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::popup::QueryInput;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
     use std::path::Path;
@@ -91,9 +67,7 @@ mod tests {
             })
             .unwrap();
         let buffer = terminal.backend().buffer();
-        (0..12)
-            .map(|y| (0..70).map(|x| buffer[(x, y)].symbol()).collect())
-            .collect()
+        crate::testing::screen_rows(buffer)
     }
 
     #[test]

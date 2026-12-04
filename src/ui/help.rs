@@ -4,13 +4,11 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Clear, Paragraph};
+use ratatui::widgets::Paragraph;
 
+use super::theme::{BORDER_STYLE, DIM_HINT_STYLE as HINT_STYLE};
 use crate::help::{Help, Row};
 
-const POPUP_STYLE: Style = Style::new().bg(Color::Rgb(0x2b, 0x2d, 0x30));
-const BORDER_STYLE: Style = Style::new().fg(Color::Rgb(0x51, 0x51, 0x51));
-const HINT_STYLE: Style = Style::new().fg(Color::Rgb(0x6f, 0x73, 0x7a));
 const TITLE_STYLE: Style = Style::new()
     .fg(Color::Rgb(0xcc, 0x78, 0x32))
     .add_modifier(Modifier::BOLD);
@@ -25,17 +23,7 @@ const SEARCH_ICON: &str = "\u{f002}";
 /// Draws the popup over `screen`; returns the area of its rows and the first shown.
 pub fn render(frame: &mut Frame, help: &Help, screen: Rect) -> (Rect, usize) {
     let area = popup_area(screen);
-    frame.render_widget(Clear, area);
-    let block = Block::bordered()
-        .border_type(BorderType::Rounded)
-        .border_style(BORDER_STYLE)
-        .title(Span::styled(
-            " Help: keys and commands ",
-            Style::new().add_modifier(Modifier::BOLD),
-        ))
-        .style(POPUP_STYLE);
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
+    let inner = super::popup_frame(frame, area, " Help: keys and commands ");
     let [header, input, rule, rows] = Layout::vertical([
         Constraint::Length(1),
         Constraint::Length(1),
@@ -86,11 +74,9 @@ pub fn render(frame: &mut Frame, help: &Help, screen: Rect) -> (Rect, usize) {
 
 /// Nearly the whole screen: there is a lot to read.
 fn popup_area(screen: Rect) -> Rect {
-    let width = (screen.width * 9 / 10).clamp(60, 120).min(screen.width);
-    let height = (screen.height * 9 / 10).clamp(12, 60).min(screen.height);
-    let x = screen.x + (screen.width - width) / 2;
-    let y = screen.y + (screen.height - height) / 2;
-    Rect::new(x, y, width, height)
+    let width = (screen.width * 9 / 10).clamp(60, 120);
+    let height = (screen.height * 9 / 10).clamp(12, 60);
+    super::popup_area(screen, width, height, |free| free / 2)
 }
 
 fn row_line(row: &Row) -> Line<'static> {

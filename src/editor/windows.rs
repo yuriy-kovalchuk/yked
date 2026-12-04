@@ -4,10 +4,11 @@
 
 use std::path::{Path, PathBuf};
 
+use super::Editor;
 use super::document::{Document, View};
 use super::jumps::JumpList;
 use super::layout::{Area, Direction, Layout, WindowId};
-use super::{Editor, lines_label};
+use crate::text::counted;
 use crate::text::{Buffer, Position};
 use crate::vim::Mode;
 
@@ -213,13 +214,7 @@ impl Editor {
             }
         }
         if reloaded > 0 {
-            let line = self
-                .view
-                .cursor
-                .pos
-                .line
-                .min(self.doc.buffer.line_count() - 1);
-            self.place_cursor(Position::new(line, self.view.cursor.pos.col));
+            self.place_cursor(self.view.cursor.pos);
         }
         reloaded
     }
@@ -255,7 +250,7 @@ impl Editor {
         }
         match Buffer::open(path) {
             Ok(buffer) => {
-                let lines = lines_label(buffer.line_count());
+                let lines = counted(buffer.line_count(), "line");
                 self.record_jump();
                 self.open(buffer);
                 self.status = self
@@ -542,13 +537,7 @@ impl Editor {
             .remove(&tab.doc)
             .expect("every tab's document is open");
         // another window may have shortened the text since this view last looked
-        let line = self
-            .view
-            .cursor
-            .pos
-            .line
-            .min(self.doc.buffer.line_count() - 1);
-        self.place_cursor(Position::new(line, self.view.cursor.pos.col));
+        self.place_cursor(self.view.cursor.pos);
     }
 
     /// A new tab after the active one in the active window, showing `doc`.
@@ -684,8 +673,7 @@ mod tests {
 
     #[test]
     fn a_closed_window_hands_its_tabs_to_the_focused_one() {
-        let dir = std::env::temp_dir().join(format!("yked-unsplit-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::testing::TempDir::new("unsplit");
         for name in ["a", "b", "c"] {
             std::fs::write(dir.join(name), format!("{name}\n")).unwrap();
         }
@@ -711,7 +699,6 @@ mod tests {
         // splitting to the file already shown keeps it
         let editor = editor_after(open(), &format!(":vs {}<CR>", file("a")));
         assert_eq!(names(&editor.window(editor.active_window())), ["a"]);
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

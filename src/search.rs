@@ -6,7 +6,9 @@ use std::path::{Path, PathBuf};
 use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Config, Matcher, Utf32Str};
 
+use crate::popup::QueryInput;
 use crate::project::FileFilter;
+use crate::text::moved_within;
 
 /// More results than this aren't worth drawing or ranking further.
 const MAX_RESULTS: usize = 200;
@@ -73,16 +75,6 @@ impl FileSearch {
         self.selected
     }
 
-    pub fn type_char(&mut self, c: char) {
-        self.query.push(c);
-        self.refresh();
-    }
-
-    pub fn backspace(&mut self) {
-        self.query.pop();
-        self.refresh();
-    }
-
     /// The query typed on another tab of Search Everywhere.
     pub fn set_query(&mut self, query: &str) {
         if self.query != query {
@@ -91,23 +83,8 @@ impl FileSearch {
         }
     }
 
-    /// Ctrl-U: the whole query.
-    pub fn clear(&mut self) {
-        self.query.clear();
-        self.refresh();
-    }
-
-    /// Ctrl-W: the last word of the query, and the spaces after it.
-    pub fn delete_word(&mut self) {
-        let kept = self.query.trim_end().len();
-        let word_start = self.query[..kept].rfind(' ').map_or(0, |space| space + 1);
-        self.query.truncate(word_start);
-        self.refresh();
-    }
-
     pub fn move_by(&mut self, rows: isize) {
-        let last = self.results.len().saturating_sub(1);
-        self.selected = self.selected.saturating_add_signed(rows).min(last);
+        self.selected = moved_within(self.selected, rows, self.results.len());
     }
 
     pub fn select(&mut self, row: usize) {
@@ -150,13 +127,20 @@ impl FileSearch {
     }
 }
 
+impl QueryInput for FileSearch {
+    fn edit_query(&mut self, edit: impl FnOnce(&mut String)) {
+        edit(&mut self.query);
+        self.refresh();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     /// A project with a `.gitignore` that leaves out `target/` and `*.log`.
-    fn project(name: &str) -> PathBuf {
-        let root = std::env::temp_dir().join(format!("yked-search-{name}-{}", std::process::id()));
+    fn project(name: &str) -> crate::testing::TempDir {
+        let root = crate::testing::TempDir::new(&format!("search-{name}"));
         for folder in ["src/editor", "target/debug", ".git", "docs"] {
             std::fs::create_dir_all(root.join(folder)).unwrap();
         }
@@ -198,7 +182,6 @@ mod tests {
                 "src/main.rs"
             ]
         );
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -233,7 +216,6 @@ mod tests {
                 .any(|path| path.starts_with(".git/")),
             ".git never"
         );
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -248,7 +230,6 @@ mod tests {
         search.backspace();
         search.backspace();
         assert!(paths(&search).contains(&"src/editor/operate.rs"));
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -261,7 +242,6 @@ mod tests {
         let first = &search.results()[0];
         assert_eq!(first.path, "docs/guide.md");
         assert_eq!(first.matched, [5, 6, 7, 8, 9]);
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -273,7 +253,6 @@ mod tests {
         }
         search.delete_word();
         assert_eq!(search.query(), "src ");
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -288,6 +267,5 @@ mod tests {
             search.type_char(c);
         }
         assert_eq!(search.selected_path(), None);
-        std::fs::remove_dir_all(root).unwrap();
     }
 }

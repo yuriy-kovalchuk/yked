@@ -5,15 +5,14 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Clear, Paragraph};
+use ratatui::widgets::Paragraph;
 
+use super::theme::{BORDER_STYLE, DIM_HINT_STYLE as HINT_STYLE};
 use super::{Found, SEARCH_MATCH_STYLE, SELECTION_STYLE, line_styles, scrolled_to, visible_line};
 use crate::find_in_files::{Field, FindInFiles, TextMatch};
 use crate::text::Position;
+use crate::text::counted;
 
-const POPUP_STYLE: Style = Style::new().bg(Color::Rgb(0x2b, 0x2d, 0x30));
-const BORDER_STYLE: Style = Style::new().fg(Color::Rgb(0x51, 0x51, 0x51));
-const HINT_STYLE: Style = Style::new().fg(Color::Rgb(0x6f, 0x73, 0x7a));
 const ERROR_STYLE: Style = Style::new().fg(Color::Rgb(0xff, 0x6b, 0x68));
 const TOGGLE_ON_STYLE: Style = Style::new()
     .fg(Color::Rgb(0xdf, 0xe1, 0xe5))
@@ -32,21 +31,15 @@ const SEARCH_ICON: &str = "\u{f002}";
 /// Draws the popup over `screen`; returns the area of its result rows and the first shown.
 pub fn render(frame: &mut Frame, find: &FindInFiles, screen: Rect) -> (Rect, usize) {
     let area = popup_area(screen);
-    frame.render_widget(Clear, area);
-    let block = Block::bordered()
-        .border_type(BorderType::Rounded)
-        .border_style(BORDER_STYLE)
-        .title(Span::styled(
-            if find.replacement().is_some() {
-                " Replace in Files "
-            } else {
-                " Find in Files "
-            },
-            Style::new().add_modifier(Modifier::BOLD),
-        ))
-        .style(POPUP_STYLE);
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
+    let inner = super::popup_frame(
+        frame,
+        area,
+        if find.replacement().is_some() {
+            " Replace in Files "
+        } else {
+            " Find in Files "
+        },
+    );
     let replace_rows = u16::from(find.replacement().is_some());
     let rest = inner.height.saturating_sub(4 + replace_rows);
     let [header, input, replace, rule, results, file_rule, preview] = Layout::vertical([
@@ -93,11 +86,9 @@ pub fn render(frame: &mut Frame, find: &FindInFiles, screen: Rect) -> (Rect, usi
 
 /// Most of the screen.
 fn popup_area(screen: Rect) -> Rect {
-    let width = (screen.width * 4 / 5).clamp(60, 160).min(screen.width);
-    let height = (screen.height * 4 / 5).clamp(14, 50).min(screen.height);
-    let x = screen.x + (screen.width - width) / 2;
-    let y = screen.y + (screen.height - height) / 2;
-    Rect::new(x, y, width, height)
+    let width = (screen.width * 4 / 5).clamp(60, 160);
+    let height = (screen.height * 4 / 5).clamp(14, 50);
+    super::popup_area(screen, width, height, |free| free / 2)
 }
 
 fn render_header(frame: &mut Frame, find: &FindInFiles, area: Rect) {
@@ -194,11 +185,10 @@ pub(super) fn status(find: &FindInFiles) -> Span<'static> {
     } else {
         let files = find.files_with_matches();
         let count = find.matches().len();
-        let plural = |n: usize| if n == 1 { "" } else { "s" };
         let label = format!(
-            "{count} match{} in {files} file{} ",
+            "{count} match{} in {} ",
             if count == 1 { "" } else { "es" },
-            plural(files)
+            counted(files, "file")
         );
         Span::styled(label, HINT_STYLE)
     }

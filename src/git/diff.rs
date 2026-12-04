@@ -393,7 +393,6 @@ mod tests {
             [hunk(0..1, HunkKind::Modified)]
         );
         assert_eq!(changes.of(&dir.join("loose.txt")), []);
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -573,7 +572,6 @@ mod tests {
         );
         assert_eq!(kinds("new.txt"), [(DiffLineKind::Added, "n".to_string())]);
         assert!(diff_of("blob.bin").is_err());
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

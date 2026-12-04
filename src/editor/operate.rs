@@ -55,7 +55,7 @@ impl Editor {
         register: Option<char>,
     ) {
         let first = self.view.cursor.pos.line;
-        let last = (first + count.unwrap_or(1) - 1).min(self.doc.buffer.line_count() - 1);
+        let last = (first + count.unwrap_or(1) - 1).min(self.doc.buffer.last_line());
         self.operate(operator, Range::Lines { first, last }, register);
     }
 
@@ -257,8 +257,7 @@ impl Editor {
                 // Neovim keeps the column ('nostartofline'), unlike classic vim
                 let col = self.view.cursor.pos.col;
                 self.remove_lines(first, last);
-                let line = first.min(self.doc.buffer.line_count() - 1);
-                self.place_cursor(Position::new(line, col));
+                self.place_cursor(Position::new(first, col));
             }
             (Operator::Change, Range::Chars { start, end }) => {
                 self.doc.buffer.remove(start, end);

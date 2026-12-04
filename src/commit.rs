@@ -8,6 +8,8 @@ use std::path::{Path, PathBuf};
 use crate::git::{self, Change, CommitFile, DiffLine, DiffLineKind, FileStatus, LineId, Status};
 use crate::message_box::MessageBox;
 use crate::syntax::{self, LineHighlights};
+use crate::text::counted;
+use crate::text::moved_within;
 
 /// Diff lines kept above a block `]c` jumps to.
 const CHUNK_CONTEXT: usize = 2;
@@ -276,6 +278,23 @@ impl CommitPanel {
         self.is_checked(path) && self.excluded.get(path).is_some_and(|left| !left.is_empty())
     }
 
+    /// How much of the file goes into the commit: all its changes, some, or none.
+    pub fn file_tick(&self, path: &Path) -> Tick {
+        if self.is_partial(path) {
+            Tick::Some
+        } else if self.is_checked(path) {
+            Tick::All
+        } else {
+            Tick::None
+        }
+    }
+
+    /// The Changes group's files (`tracked`), or the Unversioned Files'.
+    fn group(&self, tracked: bool) -> &[Change] {
+        let (changes, unversioned) = self.rows.split_at(self.tracked_count());
+        if tracked { changes } else { unversioned }
+    }
+
     /// How much of a folder title's files (in its group) goes into the commit: `[x]` when
     /// all are ticked with all their changes, `[-]` when only some are or any is partly
     /// ticked, `[ ]` when none is.
@@ -283,26 +302,16 @@ impl CommitPanel {
         let Some(DisplayRow::Folder { path, .. }) = self.display.get(index) else {
             return Tick::None;
         };
-        let tracked = index < self.tracked_display;
-        let tracked_count = self.tracked_count();
-        let (start, end) = if tracked {
-            (0, tracked_count)
-        } else {
-            (tracked_count, self.rows.len())
-        };
         let mut any = false;
         let mut all = true;
-        for change in &self.rows[start..end] {
+        for change in self.group(index < self.tracked_display) {
             if !change.path.starts_with(path) {
                 continue;
             }
-            if self.is_partial(&change.path) {
-                return Tick::Some;
-            }
-            if self.is_checked(&change.path) {
-                any = true;
-            } else {
-                all = false;
+            match self.file_tick(&change.path) {
+                Tick::Some => return Tick::Some,
+                Tick::All => any = true,
+                Tick::None => all = false,
             }
         }
         match (all, any) {
@@ -459,8 +468,7 @@ impl CommitPanel {
     }
 
     pub fn move_by(&mut self, rows: isize) {
-        let last = self.display.len().saturating_sub(1);
-        self.selected = self.selected.saturating_add_signed(rows).min(last);
+        self.selected = moved_within(self.selected, rows, self.display.len());
     }
 
     /// A click on the display row `row` (a file or a folder title).
@@ -489,13 +497,8 @@ impl CommitPanel {
 
     /// `<Space>` on a folder title: every file under it in that group in or out of the commit.
     fn toggle_folder_files(&mut self, folder: &Path, tracked: bool) {
-        let tracked_count = self.tracked_count();
-        let (start, end) = if tracked {
-            (0, tracked_count)
-        } else {
-            (tracked_count, self.rows.len())
-        };
-        let files: Vec<PathBuf> = self.rows[start..end]
+        let files: Vec<PathBuf> = self
+            .group(tracked)
             .iter()
             .map(|change| &change.path)
             .filter(|path| path.starts_with(folder))
@@ -766,9 +769,11 @@ impl Request {
         } else {
             "Committed"
         };
-        let count = files.len();
-        let noun = if count == 1 { "file" } else { "files" };
-        Ok(format!("{what} {count} {noun}: {}", self.subject))
+        Ok(format!(
+            "{what} {}: {}",
+            counted(files.len(), "file"),
+            self.subject
+        ))
     }
 }
 
@@ -893,7 +898,6 @@ mod tests {
             ]
         );
         assert_eq!(panel.selected(), 2);
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// The display rows as text: a folder's title with its arrow and count, a file's name.
@@ -909,12 +913,11 @@ mod tests {
                     count,
                     ..
                 } => format!(
-                    "{}{} {}/ {} {}",
+                    "{}{} {}/ {}",
                     "  ".repeat(*depth),
                     if *is_open { "▾" } else { "▸" },
                     name,
-                    count,
-                    if *count == 1 { "file" } else { "files" }
+                    counted(*count, "file")
                 ),
                 DisplayRow::File { index, depth } => format!(
                     "{}{}",
@@ -982,7 +985,6 @@ mod tests {
         panel.toggle_folder();
         assert!(!shown(&panel)[1].contains('▸'));
         assert_eq!(shown(&panel)[2], "    b.txt");
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -1026,7 +1028,6 @@ mod tests {
         assert!(panel.is_checked(&dir.join("docs/new.txt")));
         panel.toggle_selected();
         assert!(!panel.is_checked(&dir.join("docs/new.txt")));
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -1037,7 +1038,6 @@ mod tests {
         let mut panel = CommitPanel::default();
         panel.update(&dir, &git::status(&dir).unwrap());
         assert_eq!(shown(&panel), ["b.txt", "Zed.txt"]);
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -1074,7 +1074,6 @@ mod tests {
         panel.close_or_up();
         assert_eq!(panel.selected(), 0);
         assert!(shown(&panel)[0].contains('▸'));
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -1094,7 +1093,6 @@ mod tests {
         panel.select(2);
         panel.close_or_up();
         assert_eq!(panel.selected(), 2);
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -1134,7 +1132,6 @@ mod tests {
         assert!(!panel.is_checked(&dir.join("src/ui/deep/er/x.rs")));
         panel.toggle_selected();
         assert!(panel.is_checked(&dir.join("src/ui/deep/er/x.rs")));
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -1157,7 +1154,6 @@ mod tests {
         panel.select(2);
         panel.toggle_selected();
         assert_eq!(panel.folder_tick(0), Tick::None);
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -1177,7 +1173,6 @@ mod tests {
         panel.toggle_chunk();
         assert!(panel.is_partial(&dir.join("docs/f.txt")));
         assert_eq!(panel.folder_tick(0), Tick::Some);
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -1213,7 +1208,6 @@ mod tests {
         // amend starts from the last message
         panel.toggle_amend(|| git::last_message(&dir));
         assert_eq!(panel.message_box().text(), "Fix a");
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -1236,7 +1230,6 @@ mod tests {
         let added_y = lines.iter().position(|line| line.text == "y").unwrap();
         assert_eq!(names(removed_y), ["comment"]);
         assert!(!names(added_y).contains(&"comment"));
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -1272,7 +1265,6 @@ mod tests {
         panel.toggle_selected();
         panel.toggle_selected();
         assert!(panel.is_checked(&path) && !panel.is_partial(&path));
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -1308,6 +1300,5 @@ mod tests {
         assert_eq!(shown(&panel).1, "b2", "same file: kept until forced");
         panel.refresh_preview(&dir, true);
         assert_eq!(shown(&panel).1, "b3");
-        std::fs::remove_dir_all(dir).unwrap();
     }
 }

@@ -7,10 +7,9 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Clear, Paragraph};
 
+use super::theme::{BORDER_STYLE, POPUP_STYLE};
 use crate::which_key::Guide;
 
-const POPUP_STYLE: Style = Style::new().bg(Color::Rgb(0x2b, 0x2d, 0x30));
-const BORDER_STYLE: Style = Style::new().fg(Color::Rgb(0x51, 0x51, 0x51));
 const TITLE_STYLE: Style = Style::new()
     .fg(Color::Rgb(0xcc, 0x78, 0x32))
     .add_modifier(Modifier::BOLD);

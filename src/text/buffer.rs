@@ -94,6 +94,11 @@ impl Buffer {
         self.text.len_lines()
     }
 
+    /// The last line's number: there is always one, even in an empty buffer.
+    pub fn last_line(&self) -> usize {
+        self.line_count() - 1
+    }
+
     /// Chars on `line`, not counting its `\n` or `\r\n`.
     pub fn line_len(&self, line: usize) -> usize {
         let slice = self.text.line(line);
@@ -278,12 +283,6 @@ fn split_final_newline(mut text: Rope) -> (Rope, &'static str) {
 mod tests {
     use super::*;
 
-    fn temp_dir(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("yked-{name}-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
-    }
-
     #[test]
     fn the_final_newline_is_held_aside() {
         let cases = [
@@ -306,7 +305,7 @@ mod tests {
 
     #[test]
     fn files_round_trip_unchanged() {
-        let dir = temp_dir("roundtrip");
+        let dir = crate::testing::TempDir::new("roundtrip");
         for (name, content) in [
             ("lf", "a\nb\n"),
             ("crlf", "a\r\nb\r\n"),
@@ -324,7 +323,6 @@ mod tests {
             buffer.save().unwrap();
             assert_eq!(std::fs::read_to_string(&path).unwrap(), content, "{name}");
         }
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -349,7 +347,7 @@ mod tests {
 
     #[test]
     fn save_writes_the_file_and_clears_dirty() {
-        let dir = temp_dir("save");
+        let dir = crate::testing::TempDir::new("save");
         let path = dir.join("new.txt");
 
         let mut buffer = Buffer::open(&path).unwrap();
@@ -361,7 +359,6 @@ mod tests {
         assert!(!buffer.is_dirty());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "hello\nworld\n");
         assert_eq!(Buffer::open(&path).unwrap().line_count(), 2);
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

@@ -10,6 +10,8 @@ use crate::branches::{Branches, Row};
 use crate::git::graph::{self, Cell as GraphCell};
 use crate::git::log::{self, Commit};
 use crate::git::{Change, branch, remotes, tag};
+use crate::popup::QueryInput;
+use crate::text::moved_within;
 
 /// How close to the last commit read the selection gets before more are read.
 const LOAD_AHEAD: usize = 100;
@@ -303,12 +305,10 @@ impl GitPanel {
 
     /// `j` / `k` and the like, in the focused pane.
     pub fn move_by(&mut self, rows: isize) {
-        let move_in =
-            |at: usize, count: usize| at.saturating_add_signed(rows).min(count.saturating_sub(1));
         match self.pane {
             Pane::Branches => self.branches.move_by(rows),
             Pane::Log => {
-                self.selected = move_in(self.selected, self.shown.len());
+                self.selected = moved_within(self.selected, rows, self.shown.len());
                 self.read_more_near_the_end();
                 self.load_details();
             }
@@ -317,7 +317,7 @@ impl GitPanel {
                     .details
                     .as_ref()
                     .map_or(0, |details| details.files.len());
-                self.file = move_in(self.file, count);
+                self.file = moved_within(self.file, rows, count);
             }
         }
     }
@@ -389,24 +389,6 @@ impl GitPanel {
         }
     }
 
-    pub fn type_char(&mut self, c: char) {
-        if self.filtering == Some(Pane::Branches) {
-            self.branches.type_char(c);
-            return;
-        }
-        self.filter.push(c);
-        self.refilter();
-    }
-
-    pub fn backspace(&mut self) {
-        if self.filtering == Some(Pane::Branches) {
-            self.branches.backspace();
-            return;
-        }
-        self.filter.pop();
-        self.refilter();
-    }
-
     fn refilter(&mut self) {
         let selected = self.shown.get(self.selected).copied();
         self.apply_filter();
@@ -456,6 +438,18 @@ impl GitPanel {
     }
 }
 
+/// Typing filters the pane being filtered.
+impl QueryInput for GitPanel {
+    fn edit_query(&mut self, edit: impl FnOnce(&mut String)) {
+        if self.filtering == Some(Pane::Branches) {
+            self.branches.edit_query(edit);
+            return;
+        }
+        edit(&mut self.filter);
+        self.refilter();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -488,7 +482,6 @@ mod tests {
         panel.panes_area.set(Rect::new(0, 0, 30, 20));
         panel.drag_divider(Divider::Right, 29);
         assert_eq!(panel.widths(), (10, 68));
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -591,7 +584,6 @@ mod tests {
         let history = GitPanel::open(&dir, Some(&dir.join("b.txt"))).unwrap();
         assert_eq!(history.shown().count(), 2);
         assert_eq!(history.title(), "History: b.txt");
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -619,7 +611,6 @@ mod tests {
             "the filter that no longer exists goes"
         );
         assert_eq!(panel.shown().count(), 2);
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -662,7 +653,6 @@ mod tests {
             panel.branches.rows().contains(&Row::NewBranch),
             "the popup's top rows are back"
         );
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -690,6 +680,5 @@ mod tests {
         panel.toggle_branch_filter().unwrap();
         assert_eq!(panel.branch(), None);
         assert_eq!(panel.shown().count(), 3, "every branch again");
-        std::fs::remove_dir_all(dir).unwrap();
     }
 }

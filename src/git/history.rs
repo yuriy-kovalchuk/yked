@@ -72,7 +72,6 @@ mod tests {
         );
         let changes = String::from_utf8(run(&dir, &["status", "--porcelain"]).unwrap()).unwrap();
         assert!(changes.contains("a.txt"), "{changes}");
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -95,7 +94,6 @@ mod tests {
             changes.contains(" M a.txt"),
             "the changed file is an unstaged edit: {changes}"
         );
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -112,7 +110,6 @@ mod tests {
         let reason = undo_last(&dir, &older).unwrap_err().to_string();
         assert!(reason.contains("not the last commit"), "{reason}");
         assert_eq!(subject(&dir), "newer", "nothing moved");
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -121,7 +118,6 @@ mod tests {
         let hash = String::from_utf8(run(&dir, &["rev-parse", "HEAD"]).unwrap()).unwrap();
         let reason = undo_last(&dir, hash.trim()).unwrap_err().to_string();
         assert!(reason.contains("HEAD~1"), "{reason}");
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -157,7 +153,6 @@ mod tests {
             "1\n",
             "the change is still there to commit"
         );
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -171,7 +166,6 @@ mod tests {
         commit_all(&dir, "and another");
 
         assert_eq!(revert(&dir, &added).unwrap_err(), BranchError::Conflicts);
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -179,6 +173,5 @@ mod tests {
         let dir = git_repository("revert-unknown", &[("a.txt", "1\n")]);
         let reason = revert(&dir, "-x").unwrap_err().to_string();
         assert!(reason.contains("starts with '-'"), "{reason}");
-        std::fs::remove_dir_all(dir).unwrap();
     }
 }

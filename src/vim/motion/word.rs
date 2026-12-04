@@ -9,15 +9,15 @@ pub enum WordKind {
     BigWord,
 }
 
+/// What a char counts as, for words of `kind`: `iw` uses it too.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Class {
+pub enum Class {
     Blank,
     Punctuation,
     Word,
 }
 
-fn class_at(buffer: &Buffer, pos: Position, kind: WordKind) -> Class {
-    let c = char_at(buffer, pos);
+pub fn class(c: char, kind: WordKind) -> Class {
     if c.is_whitespace() {
         Class::Blank
     } else if kind == WordKind::BigWord || c.is_alphanumeric() || c == '_' {
@@ -25,6 +25,10 @@ fn class_at(buffer: &Buffer, pos: Position, kind: WordKind) -> Class {
     } else {
         Class::Punctuation
     }
+}
+
+fn class_at(buffer: &Buffer, pos: Position, kind: WordKind) -> Class {
+    class(char_at(buffer, pos), kind)
 }
 
 /// An empty line counts as a word of its own, as in vim.

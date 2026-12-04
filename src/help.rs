@@ -1030,31 +1030,8 @@ impl Help {
         self.top
     }
 
-    pub fn type_char(&mut self, c: char) {
-        self.query.push(c);
-        self.refresh();
-    }
-
-    pub fn backspace(&mut self) {
-        self.query.pop();
-        self.refresh();
-    }
-
-    pub fn delete_word(&mut self) {
-        let kept = self.query.trim_end().len();
-        let word_start = self.query[..kept].rfind(' ').map_or(0, |space| space + 1);
-        self.query.truncate(word_start);
-        self.refresh();
-    }
-
-    pub fn clear(&mut self) {
-        self.query.clear();
-        self.refresh();
-    }
-
     pub fn scroll_by(&mut self, rows: isize) {
-        let last = self.rows.len().saturating_sub(1);
-        self.top = self.top.saturating_add_signed(rows).min(last);
+        self.top = crate::text::moved_within(self.top, rows, self.rows.len());
     }
 
     /// Everything when the query is empty; otherwise the matching entries under their titles.
@@ -1108,10 +1085,18 @@ fn entry_matches(entry: &Entry, query: &str) -> bool {
             .any(|keys| keys.to_lowercase().contains(query))
 }
 
+impl crate::popup::QueryInput for Help {
+    fn edit_query(&mut self, edit: impl FnOnce(&mut String)) {
+        edit(&mut self.query);
+        self.refresh();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::input::Key;
+    use crate::popup::QueryInput;
     use crate::vim::{default_keymap, ex};
 
     /// What stands for "the thing you type next" in the help's keys.

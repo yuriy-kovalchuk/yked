@@ -7,16 +7,13 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Clear, Paragraph};
+use ratatui::widgets::Paragraph;
 
 use super::SELECTION_STYLE;
+use super::theme::{BORDER_STYLE, HINT_STYLE, TITLE_STYLE};
 use crate::branches::{Branches, Naming, Row, Stage, Target};
 use crate::git::remote::Operation;
 
-const POPUP_STYLE: Style = Style::new().bg(Color::Rgb(0x2b, 0x2d, 0x30));
-const BORDER_STYLE: Style = Style::new().fg(Color::Rgb(0x51, 0x51, 0x51));
-const HINT_STYLE: Style = Style::new().fg(Color::Rgb(0x80, 0x80, 0x80));
-const TITLE_STYLE: Style = Style::new().add_modifier(Modifier::BOLD);
 const CURRENT_STYLE: Style = Style::new()
     .fg(Color::Rgb(0xff, 0xc6, 0x6d))
     .add_modifier(Modifier::BOLD);
@@ -31,7 +28,6 @@ const WIDTH: u16 = 64;
 /// Draws the popup over `screen`; returns the area of its rows and the first one shown.
 pub fn render(frame: &mut Frame, branches: &Branches, screen: Rect) -> (Rect, usize) {
     let area = popup_area(screen);
-    frame.render_widget(Clear, area);
     // a commit picked in the Git panel's Log is not one of the popup's lists: say what it is
     let title = match branches.stage() {
         Stage::Commands {
@@ -40,13 +36,7 @@ pub fn render(frame: &mut Frame, branches: &Branches, screen: Rect) -> (Rect, us
         } => " Commit ",
         _ => " Branches, Tags, Remotes ",
     };
-    let block = Block::bordered()
-        .border_type(BorderType::Rounded)
-        .border_style(BORDER_STYLE)
-        .title(Span::styled(title, TITLE_STYLE))
-        .style(POPUP_STYLE);
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
+    let inner = super::popup_frame(frame, area, title);
     let [header, rule, rows] = Layout::vertical([
         Constraint::Length(1),
         Constraint::Length(1),
@@ -60,7 +50,7 @@ pub fn render(frame: &mut Frame, branches: &Branches, screen: Rect) -> (Rect, us
     let width = usize::from(rows.width);
     let (lines, selected) = match branches.stage() {
         Stage::List => {
-            input(frame, header, &format!(" {SEARCH_ICON} "), branches.query());
+            super::input(frame, header, &format!(" {SEARCH_ICON} "), branches.query());
             list(branches, width, true)
         }
         Stage::Commands { target, selected } => {
@@ -106,7 +96,7 @@ pub fn render(frame: &mut Frame, branches: &Branches, screen: Rect) -> (Rect, us
                 Naming::RemoteUrl { name } => (format!(" Address of '{name}': "), "add it"),
                 Naming::SetUrl { name } => (format!(" New address of '{name}': "), "change"),
             };
-            input(frame, header, &prompt, text);
+            super::input(frame, header, &prompt, text);
             let hint = Line::styled(
                 format!("   Enter: {verb}   Esc: {}", back_word(branches)),
                 HINT_STYLE,
@@ -241,20 +231,6 @@ fn icon_of(target: Target) -> &'static str {
     }
 }
 
-/// A prompt and what is typed after it, with the cursor at its end.
-fn input(frame: &mut Frame, area: Rect, prompt: &str, text: &str) {
-    frame.render_widget(
-        Paragraph::new(Line::from(vec![
-            Span::styled(prompt.to_string(), HINT_STYLE),
-            Span::raw(text.to_string()),
-        ])),
-        area,
-    );
-    let typed = prompt.chars().count() + text.chars().count();
-    let column = typed.min(usize::from(area.width).saturating_sub(1)) as u16;
-    frame.set_cursor_position((area.x + column, area.y));
-}
-
 /// `line` with spaces to `width`, so a selection is highlighted across the popup.
 fn padded(mut line: Line<'static>, width: usize) -> Line<'static> {
     let padding = width.saturating_sub(line.width());
@@ -263,11 +239,8 @@ fn padded(mut line: Line<'static>, width: usize) -> Line<'static> {
 }
 
 fn popup_area(screen: Rect) -> Rect {
-    let width = WIDTH.min(screen.width);
-    let height = (screen.height * 3 / 5).clamp(10, 30).min(screen.height);
-    let x = screen.x + (screen.width - width) / 2;
-    let y = screen.y + (screen.height / 8).min(screen.height - height);
-    Rect::new(x, y, width, height)
+    let height = (screen.height * 3 / 5).clamp(10, 30);
+    super::popup_area(screen, WIDTH, height, |free| (screen.height / 8).min(free))
 }
 
 #[cfg(test)]
@@ -331,9 +304,7 @@ mod tests {
             })
             .unwrap();
         let screen = terminal.backend().buffer();
-        let rows: Vec<String> = (0..14)
-            .map(|y| (0..64).map(|x| screen[(x, y)].symbol()).collect())
-            .collect();
+        let rows: Vec<String> = crate::testing::screen_rows(screen);
         assert!(
             rows.concat().contains("follows origin/main ↑1 ↓2"),
             "{rows:?}"
@@ -353,9 +324,7 @@ mod tests {
             })
             .unwrap();
         let screen = terminal.backend().buffer();
-        let rows: Vec<String> = (0..14)
-            .map(|y| (0..64).map(|x| screen[(x, y)].symbol()).collect())
-            .collect();
+        let rows: Vec<String> = crate::testing::screen_rows(screen);
         assert!(rows.concat().contains("Esc: close"), "{rows:?}");
     }
 

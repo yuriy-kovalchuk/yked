@@ -253,7 +253,7 @@ mod tests {
     use super::*;
     use crate::git::branch;
     use crate::git::history;
-    use crate::testing::{commit_all, git_repository};
+    use crate::testing::{TempDir, commit_all, git_repository};
 
     fn kinds(base: &str, ours: &str, theirs: &str) -> Vec<(RegionKind, Range<usize>)> {
         regions(base, ours, theirs)
@@ -303,7 +303,7 @@ mod tests {
         }
     }
 
-    fn conflicted(name: &str) -> PathBuf {
+    fn conflicted(name: &str) -> TempDir {
         let dir = git_repository(name, &[("a.txt", "a\nb\nc\n")]);
         let commit = |dir: &Path, message: &str| {
             run(
@@ -334,7 +334,7 @@ mod tests {
 
     /// A repository whose last-but-one commit cannot be reverted cleanly: the revert stopped at
     /// conflicts, and with it the commit it wanted to undo.
-    fn conflicted_revert(name: &str) -> (PathBuf, String) {
+    fn conflicted_revert(name: &str) -> (TempDir, String) {
         let dir = git_repository(name, &[("a.txt", "1\n")]);
         std::fs::write(dir.join("a.txt"), "1\n2\n").unwrap();
         commit_all(&dir, "added a line");
@@ -364,7 +364,6 @@ mod tests {
         assert!(!subjects.contains("Revert"), "{subjects}");
         let changes = String::from_utf8(run(&dir, &["status", "--porcelain"]).unwrap()).unwrap();
         assert!(changes.contains("a.txt"), "left to commit: {changes}");
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -381,7 +380,6 @@ mod tests {
         );
         let subjects = String::from_utf8(run(&dir, &["log", "--format=%s"]).unwrap()).unwrap();
         assert!(!subjects.contains("Revert"), "{subjects}");
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -412,7 +410,6 @@ mod tests {
         assert!(crate::git::conflicted_files(&dir).is_empty());
         abort(&dir).unwrap();
         assert_eq!(operation(&dir), Operation::Other);
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -459,7 +456,6 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "a\nTOPIC\nc\n");
         continue_rebase(&dir).unwrap();
         assert_eq!(operation(&dir), Operation::Other);
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -469,6 +465,5 @@ mod tests {
         accept(&dir, &path, false).unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "a\nTHEIRS\nc\n");
         assert!(crate::git::conflicted_files(&dir).is_empty());
-        std::fs::remove_dir_all(dir).unwrap();
     }
 }

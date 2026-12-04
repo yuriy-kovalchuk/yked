@@ -108,8 +108,7 @@ impl Editor {
             }
             self.show_document(jump.doc);
         }
-        let line = jump.pos.line.min(self.doc.buffer.line_count() - 1);
-        self.place_cursor(Position::new(line, jump.pos.col));
+        self.place_cursor(jump.pos);
         true
     }
 }
@@ -153,8 +152,7 @@ mod tests {
 
     #[test]
     fn ctrl_o_goes_back_to_the_file_a_jump_left() {
-        let dir = std::env::temp_dir().join(format!("yked-jumps-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::testing::TempDir::new("jumps");
         let (first, second) = (dir.join("first.txt"), dir.join("second.txt"));
         std::fs::write(&first, "one\ntwo\n").unwrap();
         std::fs::write(&second, "x\n").unwrap();
@@ -171,6 +169,5 @@ mod tests {
         assert_eq!(name(&forward), "second.txt");
         let tabs = editor_after(Buffer::open(&first).unwrap(), &format!("{keys}H<C-o>"));
         assert_eq!(name(&tabs), "second.txt", "H to another tab is a jump too");
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

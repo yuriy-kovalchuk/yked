@@ -23,6 +23,7 @@ use windows::{DocumentId, Tab, Window};
 
 use crate::action::{Action, PreviewAction};
 use crate::syntax::Syntax;
+use crate::text::counted;
 use crate::text::{Buffer, Cursor, Position};
 use crate::vim::ex::{self, ExCommand};
 use crate::vim::register::{Clipboard, Registers};
@@ -199,8 +200,7 @@ impl Editor {
     pub fn go_to(&mut self, pos: Position) {
         self.set_mode(Mode::Normal);
         self.record_jump();
-        let line = pos.line.min(self.doc.buffer.line_count() - 1);
-        self.place_cursor(Position::new(line, pos.col));
+        self.place_cursor(pos);
         self.view.center_cursor.set(true);
     }
 
@@ -249,7 +249,7 @@ impl Editor {
             self.preview_scroll(lines, height);
             return;
         }
-        let last = self.doc.buffer.line_count() - 1;
+        let last = self.doc.buffer.last_line();
         let mut viewport = self.view.viewport.get();
         viewport.top = viewport.top.saturating_add_signed(lines).min(last);
         self.view.viewport.set(viewport);
@@ -519,7 +519,7 @@ impl Editor {
         };
         match Buffer::open(&path) {
             Ok(buffer) => {
-                let lines = lines_label(buffer.line_count());
+                let lines = counted(buffer.line_count(), "line");
                 let (doc, error) = Document::new(buffer);
                 self.doc = doc;
                 self.mode = Mode::Normal;
@@ -698,7 +698,7 @@ impl Editor {
         self.status = Some(match &result {
             Ok(()) => format!(
                 "\"{name}\" written, {}",
-                lines_label(self.doc.buffer.line_count())
+                counted(self.doc.buffer.line_count(), "line")
             ),
             Err(error) => format!("save failed: {error}"),
         });
@@ -706,9 +706,12 @@ impl Editor {
     }
 
     /// Moves the cursor to `pos`, kept within what the mode allows, and remembers its column.
+    /// The cursor to `pos`, kept on the text: on the last line when `pos` is below it, and on
+    /// the line's last char when past its end.
     fn place_cursor(&mut self, pos: Position) {
-        let col = pos.col.min(last_col(&self.doc.buffer, pos.line, self.mode));
-        self.view.cursor = Cursor::at(Position::new(pos.line, col));
+        let line = pos.line.min(self.doc.buffer.last_line());
+        let col = pos.col.min(last_col(&self.doc.buffer, line, self.mode));
+        self.view.cursor = Cursor::at(Position::new(line, col));
     }
 }
 
@@ -726,14 +729,6 @@ fn matches_on(
                 .map(move |(start, end)| (Position::new(line, start), Position::new(line, end)))
         })
         .collect()
-}
-
-fn lines_label(count: usize) -> String {
-    if count == 1 {
-        "1 line".to_string()
-    } else {
-        format!("{count} lines")
-    }
 }
 
 /// Where an Insert session's undo step ends early: after LazyVim's `,` `.` `;` break points,
@@ -880,8 +875,7 @@ mod tests {
 
     #[test]
     fn write_quit_saves_then_closes_the_file() {
-        let dir = std::env::temp_dir().join(format!("yked-editor-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::testing::TempDir::new("editor");
         for command in ["wq", "x"] {
             let path = dir.join(command);
             std::fs::write(&path, "ab\n").unwrap();
@@ -890,7 +884,6 @@ mod tests {
             assert_eq!(active_name(&editor), "[No Name]", "{command}");
             assert_eq!(std::fs::read_to_string(&path).unwrap(), "b\n", "{command}");
         }
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -983,21 +976,18 @@ mod tests {
 
     #[test]
     fn undo_after_saving_counts_as_modified() {
-        let dir = std::env::temp_dir().join(format!("yked-undo-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::testing::TempDir::new("undo");
         let path = dir.join("file");
         std::fs::write(&path, "ab\n").unwrap();
 
         let editor = editor_after(Buffer::open(&path).unwrap(), "x:w<CR>u");
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "b\n");
         assert!(editor.buffer().is_dirty());
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
     fn saving_mid_insert_keeps_modified_accurate() {
-        let dir = std::env::temp_dir().join(format!("yked-insert-save-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::testing::TempDir::new("insert-save");
         let path = dir.join("file");
         std::fs::write(&path, "a\n").unwrap();
 
@@ -1005,13 +995,11 @@ mod tests {
         assert!(!editor.buffer().is_dirty());
         let editor = editor_after(Buffer::open(&path).unwrap(), "ix<C-s>y<Esc>");
         assert!(editor.buffer().is_dirty());
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
     fn edit_opens_files_in_tabs() {
-        let dir = std::env::temp_dir().join(format!("yked-edit-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::testing::TempDir::new("edit");
         let (first, second) = (dir.join("first"), dir.join("second"));
         std::fs::write(&first, "one\n").unwrap();
         std::fs::write(&second, "two\nlines\n").unwrap();
@@ -1063,13 +1051,11 @@ mod tests {
         );
         let editor = open("x:e<CR>");
         assert!(editor.status().unwrap().starts_with("E37"));
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// An editor with files `a`, `b`, `c` open in tabs (each holding its own name), `a` active.
-    fn three_tabs(dir_name: &str, keys: &str) -> (Editor, std::path::PathBuf) {
-        let dir = std::env::temp_dir().join(format!("yked-{dir_name}-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+    fn three_tabs(dir_name: &str, keys: &str) -> (Editor, crate::testing::TempDir) {
+        let dir = crate::testing::TempDir::new(dir_name);
         for name in ["a", "b", "c"] {
             std::fs::write(dir.join(name), format!("{name}\n")).unwrap();
         }
@@ -1100,15 +1086,14 @@ mod tests {
             ("H", "c"),
             ("]b]b[b", "b"),
         ] {
-            let (editor, dir) = three_tabs("cycle", keys);
+            let (editor, _dir) = three_tabs("cycle", keys);
             assert_eq!(active_name(&editor), expected, "{keys:?}");
-            std::fs::remove_dir_all(dir).unwrap();
         }
     }
 
     #[test]
     fn each_tab_keeps_its_cursor_and_text() {
-        let (editor, dir) = three_tabs("keep", "jxLLxH");
+        let (editor, _dir) = three_tabs("keep", "jxLLxH");
         assert_eq!(active_name(&editor), "b");
         let (tabs, _) = editor.tabs();
         let lines: Vec<String> = tabs
@@ -1116,12 +1101,11 @@ mod tests {
             .map(|doc| doc.buffer().line(0).to_string())
             .collect();
         assert_eq!(lines, ["", "b", ""]);
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
     fn closing_a_tab_activates_its_neighbour() {
-        let (editor, dir) = three_tabs("close", "L:bd<CR>");
+        let (editor, _dir) = three_tabs("close", "L:bd<CR>");
         let (tabs, active) = editor.tabs();
         assert_eq!(
             tabs.iter().map(|doc| doc.name()).collect::<Vec<_>>(),
@@ -1135,24 +1119,22 @@ mod tests {
         let (editor, _) = three_tabs("close", "x:bd!<CR>:bd<CR>:bd<CR>");
         assert_eq!(editor.tabs().0.len(), 1);
         assert_eq!(active_name(&editor), "[No Name]");
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
     fn quitting_checks_every_tab() {
-        let (editor, dir) = three_tabs("quit", "LxH:qa<CR>");
+        let (editor, _dir) = three_tabs("quit", "LxH:qa<CR>");
         assert!(!editor.should_quit());
         assert_eq!(
             editor.status(),
             Some("E162: No write since last change for buffer \"b\"")
         );
 
-        let (editor, _) = three_tabs("quit", "xLx:wqa<CR>");
+        let (editor, dir) = three_tabs("quit", "xLx:wqa<CR>");
         assert!(editor.should_quit());
         assert_eq!(std::fs::read_to_string(dir.join("a")).unwrap(), "\n");
         assert_eq!(std::fs::read_to_string(dir.join("b")).unwrap(), "\n");
         assert_eq!(std::fs::read_to_string(dir.join("c")).unwrap(), "c\n");
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

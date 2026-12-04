@@ -8,12 +8,14 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Clear, Paragraph};
+use ratatui::widgets::Paragraph;
 use ropey::Rope;
 
+use super::theme::{BORDER_STYLE, HINT_STYLE, TITLE_STYLE};
 use super::{theme, visible_line};
 use crate::diff_view::{DiffView, Right, Side};
 use crate::git::RowKind;
+use crate::text::counted;
 
 /// Darcula's diff colours: added lines on green, removed on grey, changed on blue.
 pub(super) const ADDED_STYLE: Style = Style::new().bg(Color::Rgb(0x29, 0x44, 0x36));
@@ -22,10 +24,6 @@ pub(super) const MODIFIED_STYLE: Style = Style::new().bg(Color::Rgb(0x2c, 0x3d, 
 /// Where one side has no line opposite the other's.
 pub(super) const GAP_STYLE: Style = Style::new().bg(Color::Rgb(0x32, 0x33, 0x35));
 pub(super) const LINE_NUMBER_STYLE: Style = Style::new().fg(Color::Rgb(0x60, 0x63, 0x66));
-const POPUP_STYLE: Style = Style::new().bg(Color::Rgb(0x2b, 0x2d, 0x30));
-const BORDER_STYLE: Style = Style::new().fg(Color::Rgb(0x51, 0x51, 0x51));
-const TITLE_STYLE: Style = Style::new().add_modifier(Modifier::BOLD);
-const HINT_STYLE: Style = Style::new().fg(Color::Rgb(0x80, 0x80, 0x80));
 const ARROW_STYLE: Style = Style::new()
     .fg(Color::Rgb(0xff, 0xc6, 0x6d))
     .add_modifier(Modifier::BOLD);
@@ -71,14 +69,7 @@ pub fn render(frame: &mut Frame, view: &DiffView, screen: Rect) {
         screen.width,
         screen.height.saturating_sub(2),
     );
-    frame.render_widget(Clear, area);
-    let block = Block::bordered()
-        .border_type(BorderType::Rounded)
-        .border_style(BORDER_STYLE)
-        .title(Span::styled(format!(" Diff: {} ", view.title), TITLE_STYLE))
-        .style(POPUP_STYLE);
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
+    let inner = super::popup_frame(frame, area, &format!(" Diff: {} ", view.title));
     let [header, body] =
         Layout::vertical([Constraint::Length(1), Constraint::Fill(1)]).areas(inner);
     let [left, divider, right] = Layout::horizontal([
@@ -94,8 +85,7 @@ pub fn render(frame: &mut Frame, view: &DiffView, screen: Rect) {
     ])
     .areas(header);
 
-    let changes = view.change_count();
-    let noun = if changes == 1 { "change" } else { "changes" };
+    let changes = counted(view.change_count(), "change");
     frame.render_widget(
         Paragraph::new(Span::styled(format!(" {}", view.left_title), TITLE_STYLE)),
         left_header,
@@ -106,9 +96,9 @@ pub fn render(frame: &mut Frame, view: &DiffView, screen: Rect) {
             Span::styled(
                 // a commit is history: nothing to roll back
                 match view.right {
-                    Right::Commit => format!("   {changes} {noun}   ]c [c jump   q close"),
+                    Right::Commit => format!("   {changes}   ]c [c jump   q close"),
                     Right::Editor | Right::WorkingTree => {
-                        format!("   {changes} {noun}   ]c [c jump   >> roll back   q close")
+                        format!("   {changes}   ]c [c jump   >> roll back   q close")
                     }
                 },
                 HINT_STYLE,
@@ -198,7 +188,7 @@ mod tests {
             .draw(|frame| render(frame, &view, frame.area()))
             .unwrap();
         let screen = terminal.backend().buffer();
-        let row = |y: u16| -> String { (0..60).map(|x| screen[(x, y)].symbol()).collect() };
+        let row = |y: u16| crate::testing::screen_row(screen, y);
         assert!(row(0).contains("Diff: src/x.rs"), "{}", row(0));
         assert!(row(1).contains("HEAD (last commit)") && row(1).contains("Working tree"));
         assert!(row(2).contains(" 1 fn a() {}") && row(2).contains(" 1 fn b() {}"));

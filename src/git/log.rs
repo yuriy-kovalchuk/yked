@@ -189,7 +189,6 @@ mod tests {
         crate::git::run(&dir, &["update-ref", &format!("refs/heads/{name}"), "HEAD"]).unwrap();
         assert!(log(&dir, None, Some(&name), PAGE).is_err());
         assert!(!written.exists(), "git wrote the file");
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -236,6 +235,5 @@ mod tests {
             ["start"],
             "only main's commits that changed b.txt"
         );
-        std::fs::remove_dir_all(dir).unwrap();
     }
 }

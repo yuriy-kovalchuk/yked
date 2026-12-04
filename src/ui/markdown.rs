@@ -1018,8 +1018,7 @@ mod tests {
 
     #[test]
     fn a_file_read_again_from_disk_shows_its_new_text() {
-        let dir = std::env::temp_dir().join(format!("yked-md-reload-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::testing::TempDir::new("md-reload");
         let path = dir.join("notes.md");
         let text = |page: &Page| {
             page.lines
@@ -1032,7 +1031,6 @@ mod tests {
         let before = page(&Buffer::open(&path).unwrap(), 40);
         std::fs::write(&path, "second\n").unwrap();
         let after = page(&Buffer::open(&path).unwrap(), 40);
-        std::fs::remove_dir_all(&dir).unwrap();
         assert!(text(&before).contains("first"));
         assert!(text(&after).contains("second"), "got {:?}", text(&after));
     }

@@ -6,6 +6,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
+use super::theme::HINT_STYLE;
 use super::{SELECTION_STYLE, icons, scrolled_to, theme};
 use crate::git::Status as GitStatus;
 use crate::project::{EntryKind, ProjectTree};
@@ -17,7 +18,6 @@ const HEADER_STYLE: Style = Style::new()
 /// The selection while the editor has focus: still visible, but quieter.
 pub(super) const UNFOCUSED_SELECTION_STYLE: Style = Style::new().bg(Color::Rgb(0x3c, 0x3f, 0x41));
 pub(super) const SEPARATOR_STYLE: Style = Style::new().fg(Color::Rgb(0x51, 0x51, 0x51));
-const HINT_STYLE: Style = Style::new().fg(Color::Rgb(0x80, 0x80, 0x80));
 /// The tree's own keys, at its foot while it has focus (cut short when it is narrow).
 const HINTS: &str = " a new  r rename  d delete  u refresh";
 

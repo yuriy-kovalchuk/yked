@@ -5,17 +5,14 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Clear, Paragraph};
+use ratatui::widgets::Paragraph;
 
 use super::diff::{ADDED_STYLE, GAP_STYLE, LINE_NUMBER_STYLE, MODIFIED_STYLE, code_line};
+use super::theme::{BORDER_STYLE, HINT_STYLE, TITLE_STYLE};
 use crate::git::merge::RegionKind;
 use crate::merge_view::{MergeRow, MergeView, Resolution};
 
 const CONFLICT_STYLE: Style = Style::new().bg(Color::Rgb(0x5c, 0x35, 0x35));
-const POPUP_STYLE: Style = Style::new().bg(Color::Rgb(0x2b, 0x2d, 0x30));
-const BORDER_STYLE: Style = Style::new().fg(Color::Rgb(0x51, 0x51, 0x51));
-const TITLE_STYLE: Style = Style::new().add_modifier(Modifier::BOLD);
-const HINT_STYLE: Style = Style::new().fg(Color::Rgb(0x80, 0x80, 0x80));
 const ARROW_STYLE: Style = Style::new()
     .fg(Color::Rgb(0xff, 0xc6, 0x6d))
     .add_modifier(Modifier::BOLD);
@@ -35,17 +32,7 @@ pub fn render(frame: &mut Frame, view: &MergeView, screen: Rect) {
         screen.width,
         screen.height.saturating_sub(2),
     );
-    frame.render_widget(Clear, area);
-    let block = Block::bordered()
-        .border_type(BorderType::Rounded)
-        .border_style(BORDER_STYLE)
-        .title(Span::styled(
-            format!(" Merge: {} ", view.title),
-            TITLE_STYLE,
-        ))
-        .style(POPUP_STYLE);
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
+    let inner = super::popup_frame(frame, area, &format!(" Merge: {} ", view.title));
     let [header, body, keys] = Layout::vertical([
         Constraint::Length(1),
         Constraint::Fill(1),

@@ -89,7 +89,6 @@ mod tests {
             listed.iter().all(|tag| tag.commit == head),
             "both mark the last commit: {listed:?}"
         );
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -106,7 +105,6 @@ mod tests {
                 .to_string()
         };
         assert_eq!(at("from-v1"), at("v1"));
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -123,7 +121,6 @@ mod tests {
         assert_eq!(names(&dir), ["before", "v1.0"]);
         delete(&dir, "v1.0").unwrap();
         assert_eq!(names(&dir), ["before"]);
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -144,7 +141,6 @@ mod tests {
             String::from_utf8_lossy(&tagged).trim(),
             "HEAD is at the tagged commit"
         );
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -154,6 +150,5 @@ mod tests {
         assert!(create(&dir, &format!("--output={}", written.display()), "HEAD").is_err());
         assert!(delete(&dir, "--format=%H").is_err());
         assert!(!written.exists(), "git wrote the file");
-        std::fs::remove_dir_all(dir).unwrap();
     }
 }

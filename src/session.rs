@@ -30,9 +30,10 @@ use crate::git_panel::{GitPanel, Pane};
 use crate::help::Help;
 use crate::input::{Dispatcher, Key, Lookup};
 use crate::merge_view::MergeView;
-use crate::popup::{Everywhere, Popup};
+use crate::popup::{Everywhere, Popup, QueryInput};
 use crate::project::{FileFilter, ProjectTree};
 use crate::text::Position;
+use crate::text::counted;
 use crate::vim::ex::{self, ExCommand};
 use crate::vim::{Mode, default_keymap};
 use crate::which_key::{self, Guide};
@@ -44,8 +45,13 @@ struct Change {
     count: Option<usize>,
 }
 
-fn plural(count: usize) -> &'static str {
-    if count == 1 { "" } else { "s" }
+/// The rows a turn of the mouse wheel moves: up is back; None for other mouse events.
+fn wheel_rows(kind: MouseKind) -> Option<isize> {
+    match kind {
+        MouseKind::ScrollUp => Some(-SCROLL_LINES),
+        MouseKind::ScrollDown => Some(SCROLL_LINES),
+        _ => None,
+    }
 }
 
 /// Two presses on the same spot within this make a double click.
@@ -374,6 +380,10 @@ impl Session {
         self.project.as_ref().filter(|_| self.is_project_shown)
     }
 
+    fn project_mut(&mut self) -> Option<&mut ProjectTree> {
+        self.project.as_mut().filter(|_| self.is_project_shown)
+    }
+
     /// The top folder of the repository, while the project is in one.
     pub fn git_root(&self) -> Option<&Path> {
         self.git.as_ref().map(GitWatch::root)
@@ -546,6 +556,14 @@ impl Session {
     #[cfg(test)]
     pub fn into_editor(self) -> Editor {
         self.editor
+    }
+
+    /// Types `notation` (vim notation, as `crate::testing::keys` reads it).
+    #[cfg(test)]
+    pub fn press(&mut self, notation: &str) {
+        for key in crate::testing::keys(notation) {
+            self.handle_key(key);
+        }
     }
 
     /// The `/` or `?` prompt and its pattern, while one is typed.
@@ -830,18 +848,14 @@ impl Session {
             return;
         }
         if let Some(view) = &mut self.merge_view {
-            match kind {
-                MouseKind::ScrollUp => view.scroll_by(-SCROLL_LINES),
-                MouseKind::ScrollDown => view.scroll_by(SCROLL_LINES),
-                _ => {}
+            if let Some(rows) = wheel_rows(kind) {
+                view.scroll_by(rows);
             }
             return;
         }
         if let Some(view) = &mut self.diff_view {
-            match kind {
-                MouseKind::ScrollUp => view.scroll_by(-SCROLL_LINES),
-                MouseKind::ScrollDown => view.scroll_by(SCROLL_LINES),
-                _ => {}
+            if let Some(rows) = wheel_rows(kind) {
+                view.scroll_by(rows);
             }
             return;
         }
@@ -850,10 +864,8 @@ impl Session {
             return;
         }
         if let Some(panel) = &mut self.git_panel {
-            match kind {
-                MouseKind::ScrollUp => panel.move_by(-SCROLL_LINES),
-                MouseKind::ScrollDown => panel.move_by(SCROLL_LINES),
-                _ => {}
+            if let Some(rows) = wheel_rows(kind) {
+                panel.move_by(rows);
             }
             return;
         }
@@ -926,7 +938,7 @@ impl Session {
             }
             (MouseKind::Press, MouseTarget::TreeRow(row)) => {
                 self.dispatcher.cancel();
-                if let Some(tree) = self.project.as_mut().filter(|_| self.is_project_shown) {
+                if let Some(tree) = self.project_mut() {
                     tree.select(row);
                     self.focus = Focus::Project;
                 }
@@ -985,9 +997,7 @@ impl Session {
             }
             (MouseKind::Press, MouseTarget::Nothing) => self.close_commit(),
             (MouseKind::ScrollUp | MouseKind::ScrollDown, MouseTarget::CommitFile { .. }) => {
-                let up = kind == MouseKind::ScrollUp;
-                self.commit
-                    .move_by(if up { -SCROLL_LINES } else { SCROLL_LINES });
+                self.commit.move_by(wheel_rows(kind).unwrap_or(0));
                 self.refresh_commit_preview();
             }
             _ => {}
@@ -1198,9 +1208,9 @@ impl Session {
         let count = targets.len();
         self.editor.show_message(if failures.is_empty() {
             format!(
-                "Replaced {count} occurrence{} in {files} file{}",
-                plural(count),
-                plural(files)
+                "Replaced {} in {}",
+                counted(count, "occurrence"),
+                counted(files, "file")
             )
         } else {
             format!("Replace failed: {}", failures.join(", "))
@@ -1321,7 +1331,7 @@ impl Session {
     }
 
     fn move_tree_selection(&mut self, rows: isize) {
-        if let Some(tree) = self.project.as_mut().filter(|_| self.is_project_shown) {
+        if let Some(tree) = self.project_mut() {
             tree.move_by(rows);
         }
     }
@@ -1641,12 +1651,10 @@ impl Session {
     /// Commits the ticked files in the background (a slow hook leaves the screen working);
     /// one git operation at a time.
     fn start_commit(&mut self, then_push: bool) {
-        let Some(root) = self.git.as_ref().map(|git| git.root().to_path_buf()) else {
+        let Some(root) = self.git_root().map(Path::to_path_buf) else {
             return;
         };
-        if let Some(running) = &self.remote {
-            let message = format!("{} is still running", running.label);
-            self.editor.show_message(message);
+        if self.says_busy() {
             return;
         }
         let request = match self.commit.prepare(&root) {
@@ -1679,6 +1687,17 @@ impl Session {
         }
     }
 
+    /// Whether a git operation is running; if so, the message line says which, as only one
+    /// runs at a time.
+    fn says_busy(&mut self) -> bool {
+        let Some(running) = &self.remote else {
+            return false;
+        };
+        let message = format!("{} is still running", running.label);
+        self.editor.show_message(message);
+        true
+    }
+
     /// Update Project, Push or Fetch, in the background; one at a time.
     fn start_remote(&mut self, operation: Operation) {
         let Some(root) = self.git_root().map(Path::to_path_buf) else {
@@ -1686,9 +1705,7 @@ impl Session {
                 .show_message(format!("{}: not in a git repository", operation.label()));
             return;
         };
-        if let Some(running) = &self.remote {
-            let message = format!("{} is still running", running.label);
-            self.editor.show_message(message);
+        if self.says_busy() {
             return;
         }
         // git works on files, so unsaved edits are saved first
@@ -1712,9 +1729,7 @@ impl Session {
         ) {
             return false;
         }
-        if let Some(running) = &self.remote {
-            let message = format!("{} is still running", running.label);
-            self.editor.show_message(message);
+        if self.says_busy() {
             return true;
         }
         self.remote = Some(match request {
@@ -2339,7 +2354,7 @@ impl Session {
     }
 
     fn project_action(&mut self, action: ProjectAction) {
-        let Some(tree) = self.project.as_mut().filter(|_| self.is_project_shown) else {
+        let Some(tree) = self.project_mut() else {
             return;
         };
         let selected = tree.selected_entry().map(|entry| entry.path.clone());
@@ -2594,19 +2609,14 @@ mod tests {
 
     /// A session on a folder holding `docs/guide.md` and `notes.txt`, as `yked folder` starts,
     /// after typing `notation`.
-    fn on_folder(name: &str, notation: &str) -> (Session, std::path::PathBuf) {
-        let root = std::env::temp_dir().join(format!("yked-session-{name}-{}", std::process::id()));
+    fn on_folder(name: &str, notation: &str) -> (Session, crate::testing::TempDir) {
+        let root = crate::testing::TempDir::new(&format!("session-{name}"));
         std::fs::create_dir_all(root.join("docs")).unwrap();
         std::fs::write(root.join("docs/guide.md"), "# Guide\n").unwrap();
         std::fs::write(root.join("notes.txt"), "note\n").unwrap();
-        // the project works with canonical paths, and a temp folder can be a symlink: on macOS
-        // it is /var/folders/… where the real path is /private/var/folders/…
-        let root = root.canonicalize().unwrap();
         let editor = Editor::for_test(Buffer::default());
         let mut session = Session::new(editor).with_project(ProjectTree::open(&root).unwrap());
-        for key in keys(notation) {
-            session.handle_key(key);
-        }
+        session.press(notation);
         (session, root)
     }
 
@@ -2615,13 +2625,9 @@ mod tests {
     fn after_paste(start: &str, before: &str, text: &str, after: &str) -> (String, Mode) {
         let (buffer, pos) = crate::testing::parse_marked(start);
         let mut session = Session::new(Editor::with_cursor(buffer, pos));
-        for key in keys(before) {
-            session.handle_key(key);
-        }
+        session.press(before);
         session.paste(text);
-        for key in keys(after) {
-            session.handle_key(key);
-        }
+        session.press(after);
         let editor = session.editor();
         let text = crate::testing::marked(editor.buffer(), editor.cursor().pos);
         (text, editor.mode())
@@ -2698,21 +2704,18 @@ mod tests {
 
     #[test]
     fn a_paste_types_the_popups_query_and_never_runs_tree_keys() {
-        let (mut session, root) = on_folder("paste", "");
+        let (mut session, _root) = on_folder("paste", "");
         assert_eq!(session.focus(), Focus::Project);
         session.paste("dd:q\n");
         assert!(session.popup().is_none(), "`d` would ask to delete");
         assert!(!session.editor().should_quit());
 
-        for key in keys("  ") {
-            session.handle_key(key);
-        }
+        session.press("  ");
         session.paste("notes\n");
         let Some(Popup::Everywhere(everywhere)) = session.popup() else {
             panic!("Search Everywhere is open");
         };
         assert_eq!(everywhere.query(), "notes");
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -2730,9 +2733,7 @@ mod tests {
                 .collect()
         };
         let files_found = |session: &mut Session| {
-            for key in keys("  ") {
-                session.handle_key(key);
-            }
+            session.press("  ");
             let Some(Popup::Everywhere(everywhere)) = session.popup() else {
                 panic!("Search Everywhere is open");
             };
@@ -2755,9 +2756,7 @@ mod tests {
         session.handle_key(Key::char('I'));
         assert_eq!(rows(&session)[0], "build");
         assert_eq!(files_found(&mut session), 5);
-        for key in keys(" /") {
-            session.handle_key(key);
-        }
+        session.press(" /");
         let Some(Popup::Text(find)) = session.popup() else {
             panic!("Find in Files is open");
         };
@@ -2776,7 +2775,15 @@ mod tests {
             Some("Hidden files left out (tree and searches)")
         );
         assert_eq!(files_found(&mut session), 3);
-        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A session on the repository `dir` with `buffer` open, once git's first status is in.
+    fn on_repository(dir: &std::path::Path, buffer: Buffer) -> Session {
+        let mut session = Session::new(Editor::for_test(buffer))
+            .with_project(ProjectTree::open(dir).unwrap())
+            .with_git();
+        session.wait_for_background();
+        session
     }
 
     fn open_file(session: &Session) -> Option<String> {
@@ -2787,38 +2794,33 @@ mod tests {
     #[test]
     fn files_are_added_renamed_and_deleted_from_the_tree() {
         let (mut session, root) = on_folder("file-ops", "");
-        let type_keys = |session: &mut Session, notation: &str| {
-            for key in keys(notation) {
-                session.handle_key(key);
-            }
-        };
         let selected = |session: &Session| {
             let tree = session.project().unwrap();
             tree.selected_entry().unwrap().path.clone()
         };
 
         // `a` on the docs folder: a file in a new folder there, selected once made
-        type_keys(&mut session, "a");
+        session.press("a");
         assert!(matches!(session.popup(), Some(Popup::File(_))));
-        type_keys(&mut session, "src/x.rs<CR>");
+        session.press("src/x.rs<CR>");
         assert!(root.join("docs/src/x.rs").is_file());
         assert!(session.popup().is_none());
         assert_eq!(session.focus(), Focus::Project);
         assert_eq!(selected(&session), root.join("docs/src/x.rs"));
         assert_eq!(session.editor().status(), Some("Created docs/src/x.rs"));
         // on a file: beside it; a name ending in / is a folder
-        type_keys(&mut session, "anew/<CR>");
+        session.press("anew/<CR>");
         assert!(root.join("docs/src/new").is_dir());
         // a name taken keeps the dialog open to type another
-        type_keys(&mut session, "Ganotes.txt<CR>");
+        session.press("Ganotes.txt<CR>");
         assert!(session.popup().is_some());
         let status = session.editor().status().unwrap_or_default();
         assert!(status.contains("already exists"), "{status}");
-        type_keys(&mut session, "<Esc>");
+        session.press("<Esc>");
         assert_eq!(session.focus(), Focus::Project);
 
         // an open file with unsaved changes follows its rename
-        type_keys(&mut session, "lAhi<Esc> er<C-u>renamed.md<CR>");
+        session.press("lAhi<Esc> er<C-u>renamed.md<CR>");
         let renamed = root.join("renamed.md");
         assert_eq!(std::fs::read_to_string(&renamed).unwrap(), "note\n");
         assert_eq!(session.editor().buffer().path(), Some(renamed.as_path()));
@@ -2826,16 +2828,15 @@ mod tests {
         assert_eq!(selected(&session), renamed);
 
         // deleting asks first; Esc keeps it, Enter deletes it and closes its tab
-        type_keys(&mut session, "d<Esc>");
+        session.press("d<Esc>");
         assert!(renamed.exists());
-        type_keys(&mut session, "d<CR>");
+        session.press("d<CR>");
         assert!(!renamed.exists());
         assert_eq!(session.editor().buffer().path(), None, "its tab closed");
         assert_eq!(session.editor().status(), Some("Deleted renamed.md"));
         // a folder goes with what is in it
-        type_keys(&mut session, "ggd<CR>");
+        session.press("ggd<CR>");
         assert!(!root.join("docs").exists());
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -2846,9 +2847,7 @@ mod tests {
         let name = outside.file_name().unwrap().to_string_lossy().into_owned();
         // `a` on docs/: two folders up is beside the project, an absolute path anywhere
         for typed in [format!("../../{name}"), outside.display().to_string()] {
-            for key in keys(&format!("a{typed}<CR>")) {
-                session.handle_key(key);
-            }
+            session.press(&format!("a{typed}<CR>"));
             assert!(!outside.exists(), "made outside: {typed}");
             let status = session.editor().status().unwrap_or_default();
             assert!(status.contains("outside the project"), "{status}");
@@ -2859,27 +2858,19 @@ mod tests {
             session.handle_key(Key::plain(KeyCode::Esc));
         }
         // a rename can't move a file out either
-        for key in keys(&format!("Gr<C-u>../{name}<CR>")) {
-            session.handle_key(key);
-        }
+        session.press(&format!("Gr<C-u>../{name}<CR>"));
         assert!(!outside.exists() && root.join("notes.txt").exists());
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
     fn the_tree_follows_the_current_file_and_u_reads_it_again() {
         let (mut session, root) = on_folder("follow", "");
-        let type_keys = |session: &mut Session, notation: &str| {
-            for key in keys(notation) {
-                session.handle_key(key);
-            }
-        };
         let selected = |session: &Session| {
             let tree = session.project().unwrap();
             tree.selected_entry().unwrap().path.clone()
         };
         let guide = root.join("docs/guide.md");
-        type_keys(&mut session, &format!("<Esc>:e {}<CR>", guide.display()));
+        session.press(&format!("<Esc>:e {}<CR>", guide.display()));
         assert_eq!(
             selected(&session),
             guide,
@@ -2887,32 +2878,30 @@ mod tests {
         );
 
         // hidden, it doesn't follow; shown again, it finds the file
-        type_keys(&mut session, " e e");
+        session.press(" e e");
         assert!(session.project().is_none());
         let notes = root.join("notes.txt");
-        type_keys(&mut session, &format!(":e {}<CR>", notes.display()));
-        type_keys(&mut session, " e");
+        session.press(&format!(":e {}<CR>", notes.display()));
+        session.press(" e");
         assert_eq!(selected(&session), notes);
 
         // `u`: files made outside show at once
         std::fs::write(root.join("fresh.txt"), "").unwrap();
-        type_keys(&mut session, "u");
+        session.press("u");
         let tree = session.project().unwrap();
         assert!(tree.entries().iter().any(|entry| entry.name == "fresh.txt"));
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
     fn ctrl_z_in_the_tree_asks_to_suspend_and_keeps_the_tree_focused() {
-        let (mut session, root) = on_folder("suspend", "<C-z>");
+        let (mut session, _root) = on_folder("suspend", "<C-z>");
         assert_eq!(session.focus(), Focus::Project);
         assert!(session.editor_mut().take_suspend());
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
     fn the_leader_shows_its_guide_after_a_pause() {
-        let (mut session, root) = on_folder("which-key", "<Esc> ");
+        let (mut session, _root) = on_folder("which-key", "<Esc> ");
         let later = Instant::now() + which_key::DELAY;
         assert_eq!(session.which_key(Instant::now()), None, "not at once");
         let wait = session.which_key_wait(Instant::now()).unwrap();
@@ -2935,12 +2924,11 @@ mod tests {
         // other keys have no guide
         session.handle_key(Key::char('g'));
         assert_eq!(session.which_key(later), None);
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
     fn a_click_in_the_leaders_guide_types_its_key() {
-        let (mut session, root) = on_folder("which-key-click", "<Esc> ");
+        let (mut session, _root) = on_folder("which-key-click", "<Esc> ");
         assert_eq!(session.focus(), Focus::Editor);
         let later = Instant::now() + which_key::DELAY;
         let guide = session.which_key(later).unwrap();
@@ -2960,7 +2948,6 @@ mod tests {
         session.handle_mouse(MouseKind::Press, MouseTarget::Nothing, later, 10);
         assert!(session.pending().is_empty());
         assert_eq!(session.which_key(later), None);
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -2981,79 +2968,73 @@ mod tests {
             std::thread::sleep(Duration::from_millis(50));
         }
         assert!(has_it(&session));
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
     fn a_folder_opens_with_the_tree_focused() {
-        let (session, root) = on_folder("start", "");
+        let (session, _root) = on_folder("start", "");
         assert_eq!(session.focus(), Focus::Project);
         assert_eq!(session.input_mode(), Mode::ProjectTree);
         assert_eq!(session.project().unwrap().entries().len(), 2);
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
     fn opening_a_file_from_the_tree_focuses_the_editor() {
-        let (session, root) = on_folder("open", "jl");
+        let (session, _root) = on_folder("open", "jl");
         assert_eq!(open_file(&session).as_deref(), Some("notes.txt"));
         assert_eq!(session.focus(), Focus::Editor);
         assert_eq!(session.editor().tabs().0.len(), 1);
 
         // into a folder and to the file inside it, which opens in a second tab
-        let (session, _) = on_folder("open", "jl<C-h>kll<CR>");
+        let (session, _root) = on_folder("open", "jl<C-h>kll<CR>");
         assert_eq!(open_file(&session).as_deref(), Some("guide.md"));
         assert_eq!(session.editor().tabs().0.len(), 2);
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
     fn tree_keys_do_not_reach_the_editor() {
-        let (session, root) = on_folder("keys", "jlx<C-h>dd");
+        let (session, _root) = on_folder("keys", "jlx<C-h>dd");
         // `x` deleted in the editor; `dd` in the tree did nothing
         assert_eq!(session.editor().buffer().line(0).to_string(), "ote");
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
     fn leader_e_and_alt_1_show_hide_and_focus_the_tree() {
-        let (session, root) = on_folder("toggle", " e");
+        let (session, _root) = on_folder("toggle", " e");
         assert!(session.project().is_none());
         assert_eq!(session.focus(), Focus::Editor);
 
-        let (session, _) = on_folder("toggle", " e e");
+        let (session, _root) = on_folder("toggle", " e e");
         assert!(session.project().is_some());
         assert_eq!(session.focus(), Focus::Project);
 
         // shown but unfocused: the toggle focuses it rather than hiding it
-        let (session, _) = on_folder("toggle", "<Esc> e");
+        let (session, _root) = on_folder("toggle", "<Esc> e");
         assert!(session.project().is_some());
         assert_eq!(session.focus(), Focus::Project);
 
         // Alt-1 is not a key for it any more
-        let (session, _) = on_folder("toggle", "<Esc><M-1>");
+        let (session, _root) = on_folder("toggle", "<Esc><M-1>");
         assert_eq!(session.focus(), Focus::Editor);
 
-        let (session, _) = on_folder("toggle", "q");
+        let (session, _root) = on_folder("toggle", "q");
         assert!(session.project().is_none());
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
     fn ctrl_h_moves_left_through_windows_then_into_the_tree() {
-        let (session, root) = on_folder("windows", "jl<C-w>v<C-h>");
+        let (session, _root) = on_folder("windows", "jl<C-w>v<C-h>");
         assert_eq!(session.focus(), Focus::Editor);
         let left = session.editor().layout().windows()[0];
         assert_eq!(session.editor().active_window(), left);
 
-        let (session, _) = on_folder("windows", "jl<C-w>v<C-h><C-h>");
+        let (session, _root) = on_folder("windows", "jl<C-w>v<C-h><C-h>");
         assert_eq!(session.focus(), Focus::Project);
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
     fn ctrl_v_and_ctrl_s_open_the_tree_file_in_a_split() {
-        let (session, root) = on_folder("split-open", "j<C-v>");
+        let (session, _root) = on_folder("split-open", "j<C-v>");
         let editor = session.editor();
         assert_eq!(open_file(&session).as_deref(), Some("notes.txt"));
         assert_eq!(session.focus(), Focus::Editor);
@@ -3065,7 +3046,7 @@ mod tests {
         // only the opened file, not the tabs of the window it split from
         assert_eq!(editor.tabs().0.len(), 1);
 
-        let (session, _) = on_folder("split-open", "j<C-s>");
+        let (session, _root) = on_folder("split-open", "j<C-s>");
         let editor = session.editor();
         assert!(matches!(
             editor.layout(),
@@ -3076,28 +3057,18 @@ mod tests {
         ));
 
         // a folder just expands
-        let (session, _) = on_folder("split-open", "<C-v>");
+        let (session, _root) = on_folder("split-open", "<C-v>");
         assert_eq!(session.editor().layout().windows().len(), 1);
         assert_eq!(session.project().unwrap().entries().len(), 3);
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
     fn the_gutter_follows_edits_and_bracket_h_jumps_between_changes() {
         let committed = "a\nb\nc\nd\ne\nf\n";
         let dir = crate::testing::git_repository("hunks", &[("f.txt", committed)]);
-        let editor = Editor::for_test(Buffer::open(&dir.join("f.txt")).unwrap());
-        let mut session = Session::new(editor)
-            .with_project(ProjectTree::open(&dir).unwrap())
-            .with_git();
-        session.wait_for_background();
-        let type_keys = |session: &mut Session, notation: &str| {
-            for key in keys(notation) {
-                session.handle_key(key);
-            }
-        };
+        let mut session = on_repository(&dir, Buffer::open(&dir.join("f.txt")).unwrap());
         // the first line changed, a line added after the fourth, the last one deleted
-        type_keys(&mut session, "<Esc>ccA<Esc>jjjoNEW<Esc>jjdd");
+        session.press("<Esc>ccA<Esc>jjjoNEW<Esc>jjdd");
         session.update_line_changes();
         let path = dir.join("f.txt");
         let kinds: Vec<_> = session
@@ -3111,19 +3082,18 @@ mod tests {
         assert_eq!(kinds, [(0..1, Modified), (4..5, Added), (6..6, Deleted)]);
 
         let line = |session: &Session| session.editor().cursor().pos.line;
-        type_keys(&mut session, "gg]h");
+        session.press("gg]h");
         assert_eq!(line(&session), 4);
-        type_keys(&mut session, "]h");
+        session.press("]h");
         assert_eq!(
             line(&session),
             5,
             "a deletion at the end lands on the last line"
         );
-        type_keys(&mut session, "[h[h");
+        session.press("[h[h");
         assert_eq!(line(&session), 0);
-        type_keys(&mut session, "[h");
+        session.press("[h");
         assert_eq!(line(&session), 5, "wraps around to the last change");
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -3131,18 +3101,9 @@ mod tests {
         let dir = crate::testing::git_repository("commit-window", &[("a.txt", "a\n")]);
         std::fs::write(dir.join("a.txt"), "a2\n").unwrap();
         std::fs::write(dir.join("new.txt"), "n\n").unwrap();
-        let editor = Editor::for_test(Buffer::default());
-        let mut session = Session::new(editor)
-            .with_project(ProjectTree::open(&dir).unwrap())
-            .with_git();
-        session.wait_for_background();
-        let type_keys = |session: &mut Session, notation: &str| {
-            for key in keys(notation) {
-                session.handle_key(key);
-            }
-        };
+        let mut session = on_repository(&dir, Buffer::default());
 
-        type_keys(&mut session, " gc");
+        session.press(" gc");
         assert_eq!(session.input_mode(), Mode::CommitFiles);
         assert!(
             session.project().is_some(),
@@ -3150,11 +3111,11 @@ mod tests {
         );
         // Esc: the message's Normal mode, then the file list; Esc again closes the dialog,
         // keeping what was typed; focus goes back to the tree
-        type_keys(&mut session, "<Tab>Add new<Esc><Esc><Esc>");
+        session.press("<Tab>Add new<Esc><Esc><Esc>");
         assert!(session.commit_panel().is_none());
         assert_eq!(session.focus(), Focus::Project);
         // tick the unversioned file too, finish the message and commit with `c`
-        type_keys(&mut session, " gcj <Tab><CR><CR>With a body<C-c>");
+        session.press(" gcj <Tab><CR><CR>With a body<C-c>");
         session.wait_for_background();
         assert_eq!(
             session.editor().status(),
@@ -3168,25 +3129,15 @@ mod tests {
         );
 
         // a click outside closes it
-        type_keys(&mut session, " gc");
+        session.press(" gc");
         session.handle_mouse(MouseKind::Press, MouseTarget::Nothing, Instant::now(), 10);
         assert!(session.commit_panel().is_none());
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
     fn an_undone_commit_and_a_deleted_file_leave_the_commit_window() {
         let dir = crate::testing::git_repository("commit-undone-deleted", &[("a.txt", "a\n")]);
-        let editor = Editor::for_test(Buffer::default());
-        let mut session = Session::new(editor)
-            .with_project(ProjectTree::open(&dir).unwrap())
-            .with_git();
-        session.wait_for_background();
-        let type_keys = |session: &mut Session, notation: &str| {
-            for key in keys(notation) {
-                session.handle_key(key);
-            }
-        };
+        let mut session = on_repository(&dir, Buffer::default());
         let listed = |session: &Session| -> Vec<String> {
             session
                 .commit_panel()
@@ -3205,45 +3156,35 @@ mod tests {
         };
 
         // a new file made in the Project tree, committed, and that commit undone in the Git panel
-        type_keys(&mut session, "anew.txt<CR>");
-        type_keys(&mut session, " gcj <Tab>the bad one<C-c>");
+        session.press("anew.txt<CR>");
+        session.press(" gcj <Tab>the bad one<C-c>");
         session.wait_for_background();
         assert_eq!(git::last_message(&dir).as_deref(), Some("the bad one"));
-        type_keys(&mut session, " gg<CR><CR><Esc>");
+        session.press(" gg<CR><CR><Esc>");
         session.wait_for_background();
         assert_eq!(git::last_message(&dir).as_deref(), Some("start"));
 
         // undone, its changes come back: the file is offered for a commit
-        type_keys(&mut session, " gc");
+        session.press(" gc");
         assert_eq!(listed(&session), ["new.txt"]);
         // deleted in the Project tree, so nothing of it is left
-        type_keys(&mut session, "<Esc> ed<CR>");
+        session.press("<Esc> ed<CR>");
         assert!(!dir.join("new.txt").exists(), "the tree deleted it");
         session.wait_for_background();
 
-        type_keys(&mut session, " gc");
+        session.press(" gc");
         assert_eq!(
             listed(&session),
             Vec::<String>::new(),
             "a file that is not there is not offered"
         );
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
     fn the_diff_viewer_opens_from_the_editor_and_the_commit_dialog() {
         let dir = crate::testing::git_repository("diff-view", &[("a.txt", "one\ntwo\n")]);
         std::fs::write(dir.join("b.txt"), "new\n").unwrap();
-        let editor = Editor::for_test(Buffer::open(&dir.join("a.txt")).unwrap());
-        let mut session = Session::new(editor)
-            .with_project(ProjectTree::open(&dir).unwrap())
-            .with_git();
-        session.wait_for_background();
-        let type_keys = |session: &mut Session, notation: &str| {
-            for key in keys(notation) {
-                session.handle_key(key);
-            }
-        };
+        let mut session = on_repository(&dir, Buffer::open(&dir.join("a.txt")).unwrap());
         let sides = |session: &Session| -> Vec<(Option<String>, Option<String>)> {
             let view = session.diff_view().unwrap();
             (0..view.rows().len())
@@ -3256,7 +3197,7 @@ mod tests {
         };
 
         // the editor's unsaved text against the last commit
-        type_keys(&mut session, "<Esc>jccTWO<Esc> gd");
+        session.press("<Esc>jccTWO<Esc> gd");
         assert_eq!(session.input_mode(), Mode::DiffView);
         assert_eq!(session.diff_view().unwrap().title, "a.txt");
         assert_eq!(
@@ -3266,17 +3207,16 @@ mod tests {
                 (Some("two".into()), Some("TWO".into()))
             ]
         );
-        type_keys(&mut session, "q");
+        session.press("q");
         assert!(session.diff_view().is_none());
         assert_eq!(session.focus(), Focus::Editor);
 
         // <CR> on a file in the Commit dialog; q goes back to the dialog
-        type_keys(&mut session, " gc<CR>");
+        session.press(" gc<CR>");
         assert_eq!(sides(&session), [(None, Some("new".into()))]);
-        type_keys(&mut session, "q");
+        session.press("q");
         assert_eq!(session.focus(), Focus::Commit);
         assert!(session.commit_panel().is_some());
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -3284,50 +3224,41 @@ mod tests {
         let dir = crate::testing::git_repository("git-panel", &[("a.txt", "one\n")]);
         std::fs::write(dir.join("a.txt"), "two\n").unwrap();
         crate::testing::commit_all(&dir, "second");
-        let editor = Editor::for_test(Buffer::open(&dir.join("a.txt")).unwrap());
-        let mut session = Session::new(editor)
-            .with_project(ProjectTree::open(&dir).unwrap())
-            .with_git();
-        session.wait_for_background();
-        let type_keys = |session: &mut Session, notation: &str| {
-            for key in keys(notation) {
-                session.handle_key(key);
-            }
-        };
+        let mut session = on_repository(&dir, Buffer::open(&dir.join("a.txt")).unwrap());
         let selected = |session: &Session| {
             let panel = session.git_panel().unwrap();
             panel.selected_commit().unwrap().subject.clone()
         };
 
-        type_keys(&mut session, "<Esc> gg");
+        session.press("<Esc> gg");
         assert_eq!(session.input_mode(), Mode::GitPanel);
         assert_eq!(selected(&session), "second");
 
         // a commit's file, then its diff in that commit; q comes back to the panel
-        type_keys(&mut session, "<Tab><CR>");
+        session.press("<Tab><CR>");
         let view = session.diff_view().unwrap();
         assert_eq!(view.title, "a.txt");
         assert_eq!(view.old_side(0).unwrap().text, "one");
         assert_eq!(view.new_side(0).unwrap().text, "two");
-        type_keys(&mut session, "q");
+        session.press("q");
         assert_eq!(session.input_mode(), Mode::GitPanel);
 
         // the filter types; <Esc> clears it
-        type_keys(&mut session, "/sta");
+        session.press("/sta");
         assert_eq!(session.input_mode(), Mode::GitFilter);
         assert_eq!(selected(&session), "start");
-        type_keys(&mut session, "<Esc>");
+        session.press("<Esc>");
         assert_eq!(session.git_panel().unwrap().shown().count(), 2);
 
         // the Commit dialog over the panel, and back
-        type_keys(&mut session, "c");
+        session.press("c");
         assert_eq!(session.focus(), Focus::Commit);
-        type_keys(&mut session, "<Esc>");
+        session.press("<Esc>");
         assert_eq!(session.focus(), Focus::Git);
 
         // <CR> on a branch: its actions in the Git Branches popup; checking out a new
         // branch reads the panel again
-        type_keys(&mut session, "<Tab><Tab>");
+        session.press("<Tab><Tab>");
         let branches = &session.git_panel().unwrap().branches;
         let main = branches
             .rows()
@@ -3340,21 +3271,20 @@ mod tests {
             .take(main)
             .filter(|row| !matches!(row, crate::branches::Row::Title(_)))
             .count();
-        type_keys(&mut session, &"j".repeat(pickable_before));
-        type_keys(&mut session, "<CR>");
+        session.press(&"j".repeat(pickable_before));
+        session.press("<CR>");
         assert!(matches!(session.popup(), Some(Popup::Branches(_))));
         // the current branch's first action: New Branch from it
-        type_keys(&mut session, "<CR>topic<CR>");
+        session.press("<CR>topic<CR>");
         assert!(session.popup().is_none());
         assert_eq!(session.focus(), Focus::Git);
         let panel = session.git_panel().unwrap();
         let (newest, _) = panel.shown().next().unwrap();
         assert_eq!(newest.refs, ["topic", "main"]);
 
-        type_keys(&mut session, "q");
+        session.press("q");
         assert!(session.git_panel().is_none());
         assert_eq!(session.focus(), Focus::Editor);
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -3362,18 +3292,9 @@ mod tests {
         let dir = crate::testing::git_repository("blame-keys", &[("a.txt", "one\ntwo\n")]);
         std::fs::write(dir.join("a.txt"), "one\nTWO\n").unwrap();
         crate::testing::commit_all(&dir, "change two");
-        let editor = Editor::for_test(Buffer::open(&dir.join("a.txt")).unwrap());
-        let mut session = Session::new(editor)
-            .with_project(ProjectTree::open(&dir).unwrap())
-            .with_git();
-        session.wait_for_background();
-        let type_keys = |session: &mut Session, notation: &str| {
-            for key in keys(notation) {
-                session.handle_key(key);
-            }
-        };
+        let mut session = on_repository(&dir, Buffer::open(&dir.join("a.txt")).unwrap());
 
-        type_keys(&mut session, "<Esc>j ghb");
+        session.press("<Esc>j ghb");
         let message = session.editor().status().unwrap_or_default().to_string();
         assert!(
             message.contains("t, ") && message.ends_with(": change two"),
@@ -3381,7 +3302,7 @@ mod tests {
         );
 
         // the column: each line's date and author, none for a line typed since
-        type_keys(&mut session, " ghBOnew<Esc>");
+        session.press(" ghBOnew<Esc>");
         session.update_line_changes();
         let backend = ratatui::backend::TestBackend::new(60, 6);
         let mut terminal = ratatui::Terminal::new(backend).unwrap();
@@ -3395,7 +3316,7 @@ mod tests {
             })
             .unwrap();
         let buffer = terminal.backend().buffer();
-        let row = |y: u16| -> String { (0..60).map(|x| buffer[(x, y)].symbol()).collect() };
+        let row = |y: u16| crate::testing::screen_row(buffer, y);
         let date = |y| row(y).chars().take(10).collect::<String>();
         assert!(
             row(1).starts_with(&format!("{} yked ", date(1))),
@@ -3414,9 +3335,8 @@ mod tests {
             row(3)
         );
 
-        type_keys(&mut session, " ghB");
+        session.press(" ghB");
         assert!(session.annotations().is_empty(), "again: hidden");
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -3424,14 +3344,8 @@ mod tests {
         let committed = "a\nb\nc\nd\ne\n";
         let dir = crate::testing::git_repository("roll-back", &[("f.txt", committed)]);
         let session_on = |keys_typed: &str| {
-            let editor = Editor::for_test(Buffer::open(&dir.join("f.txt")).unwrap());
-            let mut session = Session::new(editor)
-                .with_project(ProjectTree::open(&dir).unwrap())
-                .with_git();
-            session.wait_for_background();
-            for key in keys(&format!("<Esc>{keys_typed}")) {
-                session.handle_key(key);
-            }
+            let mut session = on_repository(&dir, Buffer::open(&dir.join("f.txt")).unwrap());
+            session.press(&format!("<Esc>{keys_typed}"));
             session
         };
         let text = |session: &Session| session.editor().buffer().text();
@@ -3453,11 +3367,8 @@ mod tests {
         let mut session = session_on(&format!("{edits} gd]c]c>>"));
         assert_eq!(text(&session), "a\nB\nc\nd\ne");
         assert_eq!(session.diff_view().unwrap().change_count(), 1);
-        for key in keys("q") {
-            session.handle_key(key);
-        }
+        session.press("q");
         assert_eq!(session.focus(), Focus::Editor);
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -3466,15 +3377,9 @@ mod tests {
         let dir = crate::testing::git_repository("partial-commit", &[("f.txt", committed)]);
         let edited = "ONE\n2\n3\n4\n5\n6\n7\n8\nNINE\n";
         std::fs::write(dir.join("f.txt"), edited).unwrap();
-        let editor = Editor::for_test(Buffer::default());
-        let mut session = Session::new(editor)
-            .with_project(ProjectTree::open(&dir).unwrap())
-            .with_git();
-        session.wait_for_background();
+        let mut session = on_repository(&dir, Buffer::default());
         // second change out, then commit
-        for key in keys(" gc]c]cx<Tab>Change one<Esc><Esc>c") {
-            session.handle_key(key);
-        }
+        session.press(" gc]c]cx<Tab>Change one<Esc><Esc>c");
         session.wait_for_background();
         assert_eq!(
             session.editor().status(),
@@ -3486,7 +3391,6 @@ mod tests {
             "ONE\n2\n3\n4\n5\n6\n7\n8\n9\n"
         );
         assert_eq!(std::fs::read_to_string(dir.join("f.txt")).unwrap(), edited);
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -3494,15 +3398,9 @@ mod tests {
         let committed = "1\n2\n3\n4\n5\n6\n7\n8\n9\n";
         let dir = crate::testing::git_repository("disk-roll-back", &[("f.txt", committed)]);
         std::fs::write(dir.join("f.txt"), "ONE\n2\n3\n4\n5\n6\n7\n8\nNINE\n").unwrap();
-        let editor = Editor::for_test(Buffer::open(&dir.join("f.txt")).unwrap());
-        let mut session = Session::new(editor)
-            .with_project(ProjectTree::open(&dir).unwrap())
-            .with_git();
-        session.wait_for_background();
+        let mut session = on_repository(&dir, Buffer::open(&dir.join("f.txt")).unwrap());
         // the file's diff from the Commit dialog: the file on disk, not the editor's text
-        for key in keys("<Esc> gc<CR>]c>>") {
-            session.handle_key(key);
-        }
+        session.press("<Esc> gc<CR>]c>>");
         let on_disk = std::fs::read_to_string(dir.join("f.txt")).unwrap();
         assert_eq!(on_disk, "1\n2\n3\n4\n5\n6\n7\n8\nNINE\n");
         assert_eq!(
@@ -3525,7 +3423,6 @@ mod tests {
                 .block_count,
             1
         );
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -3549,15 +3446,9 @@ mod tests {
         let dir = crate::testing::git_repository("line-commit", &[("f.txt", "1\n2\n3\n")]);
         let edited = "1\nTWO\nnew\n3\n";
         std::fs::write(dir.join("f.txt"), edited).unwrap();
-        let editor = Editor::for_test(Buffer::default());
-        let mut session = Session::new(editor)
-            .with_project(ProjectTree::open(&dir).unwrap())
-            .with_git();
-        session.wait_for_background();
+        let mut session = on_repository(&dir, Buffer::default());
         // the change: 2 removed, TWO and new added; »on the removed 2, then down to "new"
-        for key in keys(" gc]cJJX") {
-            session.handle_key(key);
-        }
+        session.press(" gc]cJJX");
         let panel = session.commit_panel().unwrap();
         assert_eq!(panel.block_tick(0), crate::commit::Tick::Some);
         // a click on a line's tick column ticks it too: "new" in and out again
@@ -3566,28 +3457,19 @@ mod tests {
         for _ in 0..2 {
             session.handle_mouse(MouseKind::Press, click, Instant::now(), 10);
         }
-        for key in keys("<Tab>Just TWO<Esc><Esc>c") {
-            session.handle_key(key);
-        }
+        session.press("<Tab>Just TWO<Esc><Esc>c");
         session.wait_for_background();
         let at_head = git::run(&dir, &["show", "HEAD:f.txt"]).unwrap();
         assert_eq!(String::from_utf8(at_head).unwrap(), "1\nTWO\n3\n");
         assert_eq!(std::fs::read_to_string(dir.join("f.txt")).unwrap(), edited);
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
     fn dragging_a_git_panel_divider_resizes_its_panes() {
         use MouseKind::*;
         let dir = crate::testing::git_repository("panel-drag", &[("a.txt", "1\n")]);
-        let editor = Editor::for_test(Buffer::default());
-        let mut session = Session::new(editor)
-            .with_project(ProjectTree::open(&dir).unwrap())
-            .with_git();
-        session.wait_for_background();
-        for key in keys(" gg") {
-            session.handle_key(key);
-        }
+        let mut session = on_repository(&dir, Buffer::default());
+        session.press(" gg");
         assert_eq!(session.git_panel().unwrap().widths(), (30, 44));
         let start = Instant::now();
         let right = Divider::Right;
@@ -3671,7 +3553,6 @@ mod tests {
             (38, 18),
             "a drag that did not start on a divider moves nothing"
         );
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -3680,41 +3561,26 @@ mod tests {
         let bare = dir.with_extension("remote.git");
         std::fs::write(dir.join("a.txt"), "1\n2\n3\nmine\n").unwrap();
         crate::testing::commit_all(&dir, "mine");
-        let editor = Editor::for_test(Buffer::default());
-        let mut session = Session::new(editor)
-            .with_project(ProjectTree::open(&dir).unwrap())
-            .with_git();
-        session.wait_for_background();
+        let mut session = on_repository(&dir, Buffer::default());
         let subjects = || {
             let said = crate::git::run(&bare, &["log", "--format=%s"]).unwrap();
             String::from_utf8(said).unwrap()
         };
         // `P` asks first, and <Esc> says no: the remote keeps what it has
-        for key in keys(" ggP<Esc>") {
-            session.handle_key(key);
-        }
+        session.press(" ggP<Esc>");
         assert!(session.popup().is_none(), "one <Esc> is back at the panel");
         assert!(!subjects().contains("mine"), "nothing was sent");
-        for key in keys("P<CR>") {
-            session.handle_key(key);
-        }
+        session.press("P<CR>");
         session.wait_for_background();
         assert!(subjects().contains("mine"), "{}", subjects());
-        crate::testing::clean_up_remote(&dir);
     }
 
     #[test]
     fn clicking_a_panel_operation_picks_it_and_runs_nothing() {
         use MouseKind::*;
         let dir = crate::testing::git_repository("panel-click-operation", &[("a.txt", "1\n")]);
-        let editor = Editor::for_test(Buffer::default());
-        let mut session = Session::new(editor)
-            .with_project(ProjectTree::open(&dir).unwrap())
-            .with_git();
-        session.wait_for_background();
-        for key in keys(" gg<Tab><Tab>") {
-            session.handle_key(key);
-        }
+        let mut session = on_repository(&dir, Buffer::default());
+        session.press(" gg<Tab><Tab>");
         session.handle_mouse(
             Press,
             MouseTarget::GitRow {
@@ -3730,7 +3596,6 @@ mod tests {
             Some(Row::Operation(Operation::Update)),
             "the line under the mouse is picked all the same"
         );
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -3738,16 +3603,10 @@ mod tests {
         let dir = crate::testing::git_repository("undo-from-log", &[("a.txt", "1\n")]);
         std::fs::write(dir.join("a.txt"), "1\n2\n").unwrap();
         crate::testing::commit_all(&dir, "added a line");
-        let editor = Editor::for_test(Buffer::default());
-        let mut session = Session::new(editor)
-            .with_project(ProjectTree::open(&dir).unwrap())
-            .with_git();
-        session.wait_for_background();
+        let mut session = on_repository(&dir, Buffer::default());
         // the panel opens on the Log; Enter asks about the commit under its cursor, Enter again
         // takes Undo
-        for key in keys(" gg<CR><CR>") {
-            session.handle_key(key);
-        }
+        session.press(" gg<CR><CR>");
         let subject = subject_of_head(&dir);
         assert_eq!(subject, "start", "the commit is off the branch");
         assert_eq!(
@@ -3756,7 +3615,6 @@ mod tests {
             "its changes are here again"
         );
         assert!(session.git_panel().is_some(), "the panel stays open");
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -3767,15 +3625,9 @@ mod tests {
         std::fs::write(dir.join("b.txt"), "b\n").unwrap();
         crate::git::run(&dir, &["add", "b.txt"]).unwrap();
         crate::testing::commit_all(&dir, "and a file");
-        let editor = Editor::for_test(Buffer::default());
-        let mut session = Session::new(editor)
-            .with_project(ProjectTree::open(&dir).unwrap())
-            .with_git();
-        session.wait_for_background();
+        let mut session = on_repository(&dir, Buffer::default());
         // one line down: the older commit, which can only be reverted
-        for key in keys(" ggj<CR><CR>") {
-            session.handle_key(key);
-        }
+        session.press(" ggj<CR><CR>");
         assert_eq!(subject_of_head(&dir), "and a file", "nothing was committed");
         assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "1\n");
         assert_eq!(std::fs::read_to_string(dir.join("b.txt")).unwrap(), "b\n");
@@ -3791,12 +3643,9 @@ mod tests {
             panel.message_box().text()
         );
         // and it is the Commit window that makes the commit
-        for key in keys("<C-c>") {
-            session.handle_key(key);
-        }
+        session.press("<C-c>");
         session.wait_for_background();
         assert_eq!(subject_of_head(&dir), "Revert \"added a line\"");
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// The last commit's subject, as git has it.
@@ -3807,21 +3656,12 @@ mod tests {
 
     #[test]
     fn one_esc_from_typing_a_new_name_is_back_at_the_panel() {
-        fn type_keys(session: &mut Session, notation: &str) {
-            for key in keys(notation) {
-                session.handle_key(key);
-            }
-        }
         let dir = crate::testing::git_repository("panel-new-names", &[("a.txt", "1\n")]);
-        let editor = Editor::for_test(Buffer::default());
-        let mut session = Session::new(editor)
-            .with_project(ProjectTree::open(&dir).unwrap())
-            .with_git();
-        session.wait_for_background();
-        type_keys(&mut session, " gg<Tab><Tab>");
+        let mut session = on_repository(&dir, Buffer::default());
+        session.press(" gg<Tab><Tab>");
         // New Branch…, New Tag… and Add Remote… are the fifth, sixth and seventh line
         for down in ["jjjj", "jjjjj", "jjjjjj"] {
-            type_keys(&mut session, &format!("gg{down}<CR>na<Esc>"));
+            session.press(&format!("gg{down}<CR>na<Esc>"));
             assert!(session.popup().is_none(), "{down}: one <Esc> is enough");
             assert!(
                 session.git_panel().is_some(),
@@ -3834,24 +3674,14 @@ mod tests {
             1,
             "nothing was created"
         );
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
     fn one_esc_from_a_refs_actions_view_is_back_at_the_panel() {
-        fn type_keys(session: &mut Session, notation: &str) {
-            for key in keys(notation) {
-                session.handle_key(key);
-            }
-        }
         let dir = crate::testing::git_repository("panel-one-esc", &[("a.txt", "1\n")]);
-        let editor = Editor::for_test(Buffer::default());
-        let mut session = Session::new(editor)
-            .with_project(ProjectTree::open(&dir).unwrap())
-            .with_git();
-        session.wait_for_background();
+        let mut session = on_repository(&dir, Buffer::default());
         // the Branches pane, narrowed to the branch, then <Enter> on it
-        type_keys(&mut session, " gg<Tab><Tab>/main<CR><CR>");
+        session.press(" gg<Tab><Tab>/main<CR><CR>");
         let Some(Popup::Branches(popup)) = session.popup() else {
             panic!("the branch's actions opened");
         };
@@ -3859,11 +3689,10 @@ mod tests {
             popup.stage(),
             crate::branches::Stage::Commands { .. }
         ));
-        type_keys(&mut session, "<Esc>");
+        session.press("<Esc>");
         assert!(session.popup().is_none(), "one <Esc> is enough");
         assert!(session.git_panel().is_some(), "the panel stays open");
         assert_eq!(session.focus(), Focus::Git);
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -3872,14 +3701,8 @@ mod tests {
         let dir = crate::testing::git_repository("panel-click-log", &[("a.txt", "1\n")]);
         std::fs::write(dir.join("a.txt"), "2\n").unwrap();
         crate::testing::commit_all(&dir, "later");
-        let editor = Editor::for_test(Buffer::default());
-        let mut session = Session::new(editor)
-            .with_project(ProjectTree::open(&dir).unwrap())
-            .with_git();
-        session.wait_for_background();
-        for key in keys(" gg") {
-            session.handle_key(key);
-        }
+        let mut session = on_repository(&dir, Buffer::default());
+        session.press(" gg");
         let start = Instant::now();
         session.handle_mouse(
             Press,
@@ -3912,21 +3735,14 @@ mod tests {
             1,
             "an older commit is only reverted"
         );
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
     fn clicking_a_panel_ref_selects_it_and_a_double_click_shows_its_actions() {
         use MouseKind::*;
         let dir = crate::testing::git_repository("panel-click-ref", &[("a.txt", "1\n")]);
-        let editor = Editor::for_test(Buffer::default());
-        let mut session = Session::new(editor)
-            .with_project(ProjectTree::open(&dir).unwrap())
-            .with_git();
-        session.wait_for_background();
-        for key in keys(" gg<Tab><Tab>") {
-            session.handle_key(key);
-        }
+        let mut session = on_repository(&dir, Buffer::default());
+        session.press(" gg<Tab><Tab>");
         // the first branch line: after the seven operations and the Local group title
         let branch = MouseTarget::GitRow {
             pane: Pane::Branches,
@@ -3944,22 +3760,15 @@ mod tests {
             popup.stage(),
             crate::branches::Stage::Commands { .. }
         ));
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
     fn enter_on_a_filtered_ref_opens_that_ref_and_not_the_line_it_fell_on() {
         let dir = crate::testing::git_repository("refs-filter-enter", &[("a.txt", "1\n")]);
         crate::git::tag::create(&dir, "v1", "HEAD").unwrap();
-        let editor = Editor::for_test(Buffer::default());
-        let mut session = Session::new(editor)
-            .with_project(ProjectTree::open(&dir).unwrap())
-            .with_git();
-        session.wait_for_background();
+        let mut session = on_repository(&dir, Buffer::default());
         // filter to the tag (its first line, where "Update Project" was) and open it
-        for key in keys(" gg<Tab><Tab>/v1<CR><CR>") {
-            session.handle_key(key);
-        }
+        session.press(" gg<Tab><Tab>/v1<CR><CR>");
         let Some(Popup::Branches(popup)) = session.popup() else {
             panic!("the tag's actions opened");
         };
@@ -3968,21 +3777,14 @@ mod tests {
         };
         let labels = popup.command_labels(*target);
         assert!(labels.iter().any(|l| l == "Delete the tag"), "{labels:?}");
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
     fn typing_in_the_git_panel_filters_the_refs_of_the_branches_pane() {
         let dir = crate::testing::git_repository("refs-filter-keys", &[("a.txt", "1\n")]);
         crate::git::tag::create(&dir, "v1", "HEAD").unwrap();
-        let editor = Editor::for_test(Buffer::default());
-        let mut session = Session::new(editor)
-            .with_project(ProjectTree::open(&dir).unwrap())
-            .with_git();
-        session.wait_for_background();
-        for key in keys(" gg<Tab><Tab>/v1") {
-            session.handle_key(key);
-        }
+        let mut session = on_repository(&dir, Buffer::default());
+        session.press(" gg<Tab><Tab>/v1");
         assert_eq!(session.input_mode(), Mode::GitFilter, "keys type");
         let panel = session.git_panel().unwrap();
         assert_eq!(panel.filtering(), Some(Pane::Branches));
@@ -3990,11 +3792,8 @@ mod tests {
         assert_eq!(panel.branches.rows(), [Row::Title("Tags"), Row::Tag(0)]);
         assert_eq!(panel.filter(), "", "the log's filter stays empty");
         // <Esc> clears the filter, <Esc> again closes the panel
-        for key in keys("<Esc><Esc>") {
-            session.handle_key(key);
-        }
+        session.press("<Esc><Esc>");
         assert!(session.git_panel().is_none());
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -4002,18 +3801,9 @@ mod tests {
         let dir = crate::testing::git_repository("log-tag", &[("a.txt", "1\n")]);
         std::fs::write(dir.join("a.txt"), "2\n").unwrap();
         crate::testing::commit_all(&dir, "later");
-        let editor = Editor::for_test(Buffer::default());
-        let mut session = Session::new(editor)
-            .with_project(ProjectTree::open(&dir).unwrap())
-            .with_git();
-        session.wait_for_background();
-        let type_keys = |session: &mut Session, notation: &str| {
-            for key in keys(notation) {
-                session.handle_key(key);
-            }
-        };
+        let mut session = on_repository(&dir, Buffer::default());
 
-        type_keys(&mut session, " ggj");
+        session.press(" ggj");
         let at = session
             .git_panel()
             .unwrap()
@@ -4021,7 +3811,7 @@ mod tests {
             .unwrap()
             .hash
             .clone();
-        type_keys(&mut session, "tv1.0<CR>");
+        session.press("tv1.0<CR>");
         assert!(session.popup().is_none(), "the popup closed");
         let expected = format!("Tagged '{}' 'v1.0'", &at[..8]);
         assert_eq!(session.editor().status(), Some(expected.as_str()));
@@ -4035,29 +3825,19 @@ mod tests {
             at,
             "an older commit than the last one was marked"
         );
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
     fn a_tag_is_deleted_and_a_remote_readdressed_from_the_popup() {
         let dir = crate::testing::git_repository("tag-remote-popup", &[("a.txt", "1\n")]);
-        let editor = Editor::for_test(Buffer::default());
-        let mut session = Session::new(editor)
-            .with_project(ProjectTree::open(&dir).unwrap())
-            .with_git();
-        session.wait_for_background();
-        let type_keys = |session: &mut Session, notation: &str| {
-            for key in keys(notation) {
-                session.handle_key(key);
-            }
-        };
+        let mut session = on_repository(&dir, Buffer::default());
         let listed = |dir: &std::path::Path, args: &[&str]| {
             let out = git::run(dir, args).unwrap();
             String::from_utf8(out).unwrap().trim().to_string()
         };
 
         // New Tag, typed in the popup: the last commit gets the mark
-        type_keys(&mut session, " gb<C-n><C-n><C-n><C-n><C-n><CR>v2.0<CR>");
+        session.press(" gb<C-n><C-n><C-n><C-n><C-n><CR>v2.0<CR>");
         assert_eq!(listed(&dir, &["tag", "-l"]), "v2.0");
         assert_eq!(
             session.editor().status(),
@@ -4065,21 +3845,18 @@ mod tests {
         );
 
         // the tag's actions: Delete, which is asked about first
-        type_keys(&mut session, " gbv2.0<CR><C-n><C-n><C-n><CR>");
+        session.press(" gbv2.0<CR><C-n><C-n><C-n><CR>");
         assert_eq!(
             listed(&dir, &["tag", "-l"]),
             "v2.0",
             "the question is shown"
         );
-        type_keys(&mut session, "<CR>");
+        session.press("<CR>");
         assert_eq!(listed(&dir, &["tag", "-l"]), "");
         assert_eq!(session.editor().status(), Some("Deleted the tag 'v2.0'"));
 
         // Add Remote: its name, then where it is
-        type_keys(
-            &mut session,
-            " gb<C-n><C-n><C-n><C-n><C-n><C-n><CR>fork<CR>https://example.org/fork<CR>",
-        );
+        session.press(" gb<C-n><C-n><C-n><C-n><C-n><C-n><CR>fork<CR>https://example.org/fork<CR>");
         assert_eq!(
             listed(&dir, &["remote"]),
             "fork",
@@ -4090,7 +3867,6 @@ mod tests {
             listed(&dir, &["config", "--get", "remote.fork.url"]),
             "https://example.org/fork"
         );
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -4113,16 +3889,10 @@ mod tests {
         )
         .unwrap();
         git::run(&theirs, &["push", "-q"]).unwrap();
-        let editor = Editor::for_test(Buffer::default());
-        let mut session = Session::new(editor)
-            .with_project(ProjectTree::open(&mine).unwrap())
-            .with_git();
-        session.wait_for_background();
+        let mut session = on_repository(&mine, Buffer::default());
 
         // filter to 'origin': its branch, then the remote itself: Fetch
-        for key in keys(" gborigin<C-n><CR><CR>") {
-            session.handle_key(key);
-        }
+        session.press(" gborigin<C-n><CR><CR>");
         assert_eq!(session.progress().map(|(name, _)| name), Some("Fetch"));
         assert!(session.popup().is_none(), "the popup steps aside");
         assert_eq!(session.focus(), Focus::Project, "focus where it was");
@@ -4132,45 +3902,31 @@ mod tests {
         assert_eq!(String::from_utf8(subject).unwrap().trim(), "theirs");
 
         // the same from the Git panel's Branches pane: the panel stays open under it
-        for key in keys(" gg<Tab><Tab>") {
-            session.handle_key(key);
-        }
+        session.press(" gg<Tab><Tab>");
         while !matches!(
             session.git_panel().unwrap().branches.selected_row(),
             Some(crate::branches::Row::Remote(_))
         ) {
             session.handle_key(Key::char('j'));
         }
-        for key in keys("<CR><CR>") {
-            session.handle_key(key);
-        }
+        session.press("<CR><CR>");
         assert_eq!(session.progress().map(|(name, _)| name), Some("Fetch"));
         assert_eq!(session.focus(), Focus::Git, "back in the Git panel");
         session.wait_for_background();
         assert!(session.git_panel().is_some(), "the panel stays");
-        crate::testing::clean_up_remote(&mine);
     }
 
     #[test]
     fn branches_are_made_and_checked_out_from_the_popup() {
         let dir = crate::testing::git_repository("branch-popup", &[("a.txt", "main\n")]);
-        let editor = Editor::for_test(Buffer::open(&dir.join("a.txt")).unwrap());
-        let mut session = Session::new(editor)
-            .with_project(ProjectTree::open(&dir).unwrap())
-            .with_git();
-        session.wait_for_background();
-        let type_keys = |session: &mut Session, notation: &str| {
-            for key in keys(notation) {
-                session.handle_key(key);
-            }
-        };
+        let mut session = on_repository(&dir, Buffer::open(&dir.join("a.txt")).unwrap());
         let current = |dir: &std::path::Path| {
             let head = git::run(dir, &["branch", "--show-current"]).unwrap();
             String::from_utf8(head).unwrap().trim().to_string()
         };
 
         // New Branch comes after Update Project, Push and Fetch
-        type_keys(&mut session, "<Esc> gb<C-n><C-n><C-n><C-n><CR>topic<CR>");
+        session.press("<Esc> gb<C-n><C-n><C-n><C-n><CR>topic<CR>");
         assert_eq!(current(&dir), "topic");
         assert_eq!(
             session.editor().status(),
@@ -4197,7 +3953,7 @@ mod tests {
         .unwrap();
         session.editor_mut().reload_changed_files();
         // filter to main, its actions, Checkout
-        type_keys(&mut session, " gbmain<CR><CR>");
+        session.press(" gbmain<CR><CR>");
         assert_eq!(current(&dir), "main");
         assert_eq!(
             session.editor().buffer().text(),
@@ -4209,7 +3965,7 @@ mod tests {
         std::fs::write(dir.join("a.txt"), "mine\n").unwrap();
         std::fs::write(dir.join("b.txt"), "new\n").unwrap();
         git::run(&dir, &["add", "b.txt"]).unwrap();
-        type_keys(&mut session, " gbtopic<CR><CR>");
+        session.press(" gbtopic<CR><CR>");
         let Some(Popup::Branches(popup)) = session.popup() else {
             panic!("the popup asks");
         };
@@ -4217,9 +3973,8 @@ mod tests {
             popup.stage(),
             crate::branches::Stage::Confirm { .. }
         ));
-        type_keys(&mut session, "<Esc>");
+        session.press("<Esc>");
         assert_eq!(current(&dir), "main", "Esc says no");
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -4243,15 +3998,9 @@ mod tests {
         )
         .unwrap();
         git::run(&dir, &["checkout", "-q", "main"]).unwrap();
-        let editor = Editor::for_test(Buffer::default());
-        let mut session = Session::new(editor)
-            .with_project(ProjectTree::open(&dir).unwrap())
-            .with_git();
-        session.wait_for_background();
+        let mut session = on_repository(&dir, Buffer::default());
         // the work branch's actions: Delete is the last
-        for key in keys("<Esc> gbwork<CR><C-n><C-n><C-n><C-n><C-n><CR>") {
-            session.handle_key(key);
-        }
+        session.press("<Esc> gbwork<CR><C-n><C-n><C-n><C-n><C-n><CR>");
         let Some(Popup::Branches(popup)) = session.popup() else {
             panic!("the popup asks");
         };
@@ -4259,13 +4008,10 @@ mod tests {
             popup.stage(),
             crate::branches::Stage::Confirm { .. }
         ));
-        for key in keys("<CR>") {
-            session.handle_key(key);
-        }
+        session.press("<CR>");
         assert_eq!(session.editor().status(), Some("Deleted branch 'work'"));
         let left = git::run(&dir, &["branch", "--list", "work"]).unwrap();
         assert!(left.is_empty());
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -4285,14 +4031,8 @@ mod tests {
         git::run(&theirs, &commit).unwrap();
         git::run(&theirs, &["push", "-q"]).unwrap();
 
-        let editor = Editor::for_test(Buffer::open(&mine.join("a.txt")).unwrap());
-        let mut session = Session::new(editor)
-            .with_project(ProjectTree::open(&mine).unwrap())
-            .with_git();
-        session.wait_for_background();
-        for key in keys("<Esc> gu") {
-            session.handle_key(key);
-        }
+        let mut session = on_repository(&mine, Buffer::open(&mine.join("a.txt")).unwrap());
+        session.press("<Esc> gu");
         assert_eq!(
             session.progress().map(|(name, _)| name),
             Some("Update Project")
@@ -4303,7 +4043,6 @@ mod tests {
             Some("Updated: 1 commit from origin/main")
         );
         assert_eq!(session.editor().buffer().line(0).to_string(), "ONE");
-        crate::testing::clean_up_remote(&mine);
     }
 
     #[test]
@@ -4329,33 +4068,24 @@ mod tests {
         std::fs::write(dir.join("a.txt"), "a\nYOURS\nc\n").unwrap();
         commit_all("yours");
 
-        let editor = Editor::for_test(Buffer::open(&dir.join("a.txt")).unwrap());
-        let mut session = Session::new(editor)
-            .with_project(ProjectTree::open(&dir).unwrap())
-            .with_git();
-        session.wait_for_background();
-        let type_keys = |session: &mut Session, notation: &str| {
-            for key in keys(notation) {
-                session.handle_key(key);
-            }
-        };
+        let mut session = on_repository(&dir, Buffer::open(&dir.join("a.txt")).unwrap());
         // the other branch's actions: Merge is the third
-        type_keys(&mut session, "<Esc> gbother<CR><C-n><C-n><CR>");
+        session.press("<Esc> gbother<CR><C-n><C-n><CR>");
         let Some(Popup::Conflicts(conflicts)) = session.popup() else {
             panic!("the Conflicts dialog opens by itself");
         };
         assert_eq!(conflicts.files(), [dir.join("a.txt")]);
 
         // merge window: the conflict is current; take yours, then theirs too, and save
-        type_keys(&mut session, "<CR>");
+        session.press("<CR>");
         assert_eq!(session.input_mode(), Mode::MergeView);
         assert_eq!(session.merge_view().unwrap().unresolved_count(), 1);
-        type_keys(&mut session, "<C-s>");
+        session.press("<C-s>");
         assert!(
             session.merge_view().is_some(),
             "not saved while a conflict is left"
         );
-        type_keys(&mut session, ">><lt><lt><C-s>");
+        session.press(">><lt><lt><C-s>");
         assert!(session.merge_view().is_none());
         assert_eq!(
             std::fs::read_to_string(dir.join("a.txt")).unwrap(),
@@ -4375,7 +4105,7 @@ mod tests {
                 .text()
                 .starts_with("Merge branch 'other'")
         );
-        type_keys(&mut session, "c");
+        session.press("c");
         session.wait_for_background();
         let parents = git::run(&dir, &["rev-list", "--parents", "-n1", "HEAD"]).unwrap();
         assert_eq!(
@@ -4383,7 +4113,6 @@ mod tests {
             3
         );
         assert_eq!(git::merge::operation(&dir), git::merge::Operation::Other);
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -4404,19 +4133,10 @@ mod tests {
         std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
         git::run(&dir, &["config", "core.hooksPath", hooks.to_str().unwrap()]).unwrap();
         std::fs::write(dir.join(".git/reject"), "").unwrap();
-        let editor = Editor::for_test(Buffer::default());
-        let mut session = Session::new(editor)
-            .with_project(ProjectTree::open(&dir).unwrap())
-            .with_git();
-        session.wait_for_background();
-        let type_keys = |session: &mut Session, notation: &str| {
-            for key in keys(notation) {
-                session.handle_key(key);
-            }
-        };
+        let mut session = on_repository(&dir, Buffer::default());
 
         // the hook says no: the dialog stays, with its message, and tells why
-        type_keys(&mut session, " gc<Tab>Fix<Esc><Esc>c");
+        session.press(" gc<Tab>Fix<Esc><Esc>c");
         session.wait_for_background();
         let status = session.editor().status().unwrap_or_default().to_string();
         assert!(status.starts_with("Commit failed"), "{status}");
@@ -4426,17 +4146,16 @@ mod tests {
 
         // a slow hook: keys are taken while it runs, and a second commit waits its turn
         std::fs::remove_file(dir.join(".git/reject")).unwrap();
-        type_keys(&mut session, "c");
+        session.press("c");
         assert_eq!(session.progress().map(|(name, _)| name), Some("Commit"));
         assert_eq!(git::last_message(&dir).as_deref(), Some("start"));
-        type_keys(&mut session, "c");
+        session.press("c");
         assert_eq!(session.editor().status(), Some("Commit is still running"));
         std::fs::write(dir.join(".git/go"), "").unwrap();
         session.wait_for_background();
         assert_eq!(session.editor().status(), Some("Committed 1 file: Fix"));
         assert!(session.commit_panel().is_none(), "committing closes it");
         assert_eq!(git::last_message(&dir).as_deref(), Some("Fix"));
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -4444,26 +4163,17 @@ mod tests {
         let dir = crate::testing::git_repository("commit-roll-back", &[("a.txt", "a\n")]);
         std::fs::write(dir.join("a.txt"), "a2\n").unwrap();
         std::fs::write(dir.join("new.txt"), "n\n").unwrap();
-        let editor = Editor::for_test(Buffer::open(&dir.join("a.txt")).unwrap());
-        let mut session = Session::new(editor)
-            .with_project(ProjectTree::open(&dir).unwrap())
-            .with_git();
-        session.wait_for_background();
-        let type_keys = |session: &mut Session, notation: &str| {
-            for key in keys(notation) {
-                session.handle_key(key);
-            }
-        };
+        let mut session = on_repository(&dir, Buffer::open(&dir.join("a.txt")).unwrap());
         // an unsaved edit in the editor goes too
-        type_keys(&mut session, "<Esc>Ax<Esc> gc");
+        session.press("<Esc>Ax<Esc> gc");
         // Esc keeps the changes
-        type_keys(&mut session, "d");
+        session.press("d");
         assert!(matches!(session.popup(), Some(Popup::File(_))));
-        type_keys(&mut session, "<Esc>");
+        session.press("<Esc>");
         assert_eq!(session.focus(), Focus::Commit);
         assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "a2\n");
 
-        type_keys(&mut session, "d<CR>");
+        session.press("d<CR>");
         assert_eq!(session.editor().status(), Some("Rolled back a.txt"));
         assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "a\n");
         assert_eq!(session.editor().buffer().line(0).to_string(), "a");
@@ -4478,11 +4188,10 @@ mod tests {
         assert_eq!(names, [dir.join("new.txt")]);
 
         // an unversioned file has nothing to go back to
-        type_keys(&mut session, "d");
+        session.press("d");
         assert!(session.popup().is_none());
         let status = session.editor().status().unwrap_or_default();
         assert!(status.contains("unversioned"), "{status}");
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -4490,14 +4199,8 @@ mod tests {
         let dir = crate::testing::git_repository("annotation-click", &[("a.txt", "one\n")]);
         std::fs::write(dir.join("a.txt"), "one\ntwo\n").unwrap();
         crate::testing::commit_all(&dir, "add two");
-        let editor = Editor::for_test(Buffer::open(&dir.join("a.txt")).unwrap());
-        let mut session = Session::new(editor)
-            .with_project(ProjectTree::open(&dir).unwrap())
-            .with_git();
-        session.wait_for_background();
-        for key in keys("<Esc> ghB") {
-            session.handle_key(key);
-        }
+        let mut session = on_repository(&dir, Buffer::open(&dir.join("a.txt")).unwrap());
+        session.press("<Esc> ghB");
         let tip = session.editor().status().unwrap_or_default();
         assert!(tip.contains("a click on one shows its commit"), "{tip}");
         let window = session.editor().active_window();
@@ -4506,20 +4209,13 @@ mod tests {
         assert_eq!(session.focus(), Focus::Git);
         let panel = session.git_panel().unwrap();
         assert_eq!(panel.selected_commit().unwrap().subject, "start");
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
     fn space_on_a_branch_limits_the_git_log_to_it() {
         let dir = crate::testing::git_repository("log-branch", &[("a.txt", "a\n")]);
-        let editor = Editor::for_test(Buffer::default());
-        let mut session = Session::new(editor)
-            .with_project(ProjectTree::open(&dir).unwrap())
-            .with_git();
-        session.wait_for_background();
-        for key in keys("<Esc> gg<Tab><Tab>") {
-            session.handle_key(key);
-        }
+        let mut session = on_repository(&dir, Buffer::default());
+        session.press("<Esc> gg<Tab><Tab>");
         // down the Branches pane to the first branch
         while !matches!(
             session.git_panel().unwrap().branches.selected_row(),
@@ -4531,7 +4227,6 @@ mod tests {
         assert_eq!(session.git_panel().unwrap().branch(), Some("main"));
         session.handle_key(Key::char(' '));
         assert_eq!(session.git_panel().unwrap().branch(), None);
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     thread_local! {
@@ -4546,9 +4241,8 @@ mod tests {
 
     #[test]
     fn links_open_only_web_pages_and_files_inside_the_project() {
-        let base = std::env::temp_dir().join(format!("yked-unsafe-links-{}", std::process::id()));
+        let base = crate::testing::TempDir::new("unsafe-links");
         std::fs::create_dir_all(base.join("project/docs")).unwrap();
-        let base = base.canonicalize().unwrap();
         let dir = base.join("project");
         std::fs::write(base.join("outside.md"), "secret\n").unwrap();
         std::fs::write(dir.join("top.md"), "# Top\n").unwrap();
@@ -4562,12 +4256,7 @@ mod tests {
         let editor = Editor::for_test(Buffer::open(&dir.join("docs/a.md")).unwrap());
         let mut session = Session::new(editor).with_project(ProjectTree::open(&dir).unwrap());
         session.open_url = record_url;
-        let type_keys = |session: &mut Session, notation: &str| {
-            for key in keys(notation) {
-                session.handle_key(key);
-            }
-        };
-        type_keys(&mut session, "<Esc><Tab>");
+        session.press("<Esc><Tab>");
         let backend = ratatui::backend::TestBackend::new(80, 12);
         let mut terminal = ratatui::Terminal::new(backend).unwrap();
         terminal
@@ -4577,7 +4266,7 @@ mod tests {
             .unwrap();
         let a = dir.join("docs/a.md");
         // a scheme other than http, https or mailto is not handed to the system
-        type_keys(&mut session, "gx");
+        session.press("gx");
         assert!(OPENED.with_borrow(Vec::is_empty));
         assert!(
             session
@@ -4586,41 +4275,33 @@ mod tests {
                 .unwrap_or_default()
                 .contains("evil://x")
         );
-        type_keys(&mut session, "wgx");
+        session.press("wgx");
         assert!(
             OPENED.with_borrow(Vec::is_empty),
             "file:// is not a web page"
         );
         // files outside the project stay closed, an absolute path too
         for _ in 0..2 {
-            type_keys(&mut session, "wgx");
+            session.press("wgx");
             assert_eq!(session.editor().buffer().path(), Some(a.as_path()));
             let status = session.editor().status().unwrap_or_default();
             assert!(status.contains("outside the project"), "{status}");
         }
         // up a folder, still inside: opens
-        type_keys(&mut session, "wgx");
+        session.press("wgx");
         let top = dir.join("top.md");
         assert_eq!(session.editor().buffer().path(), Some(top.as_path()));
-        std::fs::remove_dir_all(base).unwrap();
     }
 
     #[test]
     fn links_on_a_markdown_preview_open_pages_headings_and_files() {
-        let dir = std::env::temp_dir().join(format!("yked-links-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let dir = dir.canonicalize().unwrap();
+        let dir = crate::testing::TempDir::new("links");
         let page = "[site](https://x.dev) [b](b.md) [down](#usage)\n\n## Usage\n\ntext\n";
         std::fs::write(dir.join("a.md"), page).unwrap();
         std::fs::write(dir.join("b.md"), "# B\n").unwrap();
         let editor = Editor::for_test(Buffer::open(&dir.join("a.md")).unwrap());
         let mut session = Session::new(editor).with_project(ProjectTree::open(&dir).unwrap());
         session.open_url = record_url;
-        let type_keys = |session: &mut Session, notation: &str| {
-            for key in keys(notation) {
-                session.handle_key(key);
-            }
-        };
         // drawing lays the page out and notes where its links are
         let draw = |session: &Session| {
             let backend = ratatui::backend::TestBackend::new(60, 12);
@@ -4636,16 +4317,16 @@ mod tests {
             let content = editor.window(editor.active_window());
             content.view.preview.as_ref().unwrap().cursor.get()
         };
-        type_keys(&mut session, "<Esc><Tab>");
+        session.press("<Esc><Tab>");
         draw(&session);
 
-        type_keys(&mut session, "gx");
+        session.press("gx");
         assert_eq!(OPENED.with_borrow(Vec::clone), ["https://x.dev"]);
         assert_eq!(session.editor().status(), Some("Opened https://x.dev"));
         // a heading on the page
-        type_keys(&mut session, "ww<CR>");
+        session.press("ww<CR>");
         assert_eq!(page_cursor(&session).line, 2, "at 'Usage'");
-        type_keys(&mut session, "gx");
+        session.press("gx");
         assert_eq!(session.editor().status(), Some("No link at the cursor"));
         // a click (no drag) on a link follows it
         let window = session.editor().active_window();
@@ -4655,7 +4336,7 @@ mod tests {
         session.handle_mouse(MouseKind::Release, on_site, now, 10);
         assert_eq!(OPENED.with_borrow(Vec::len), 2);
         // a file beside this one opens in a tab
-        type_keys(&mut session, "wgx");
+        session.press("wgx");
         assert_eq!(
             session.editor().buffer().path(),
             Some(dir.join("b.md").as_path())
@@ -4666,24 +4347,20 @@ mod tests {
         std::fs::write(dir.join("d.md"), page).unwrap();
         std::fs::write(dir.join("c.md"), "# C\n\ntext\n\n## Second part\n").unwrap();
         let open_d = format!(":e {}<CR><Tab>", dir.join("d.md").display());
-        type_keys(&mut session, &open_d);
+        session.press(&open_d);
         draw(&session);
-        type_keys(&mut session, "gx");
+        session.press("gx");
         let c = dir.join("c.md");
         assert_eq!(session.editor().buffer().path(), Some(c.as_path()));
         assert!(session.editor().is_previewing());
         draw(&session);
         assert_eq!(page_cursor(&session).line, 5, "at 'Second part'");
         // back to d.md's tab, which still shows its page: the wikilink at the end
-        type_keys(
-            &mut session,
-            &format!("<Tab>:e {}<CR>", dir.join("d.md").display()),
-        );
+        session.press(&format!("<Tab>:e {}<CR>", dir.join("d.md").display()));
         assert!(session.editor().is_previewing());
         draw(&session);
-        type_keys(&mut session, "$gx");
+        session.press("$gx");
         assert_eq!(session.editor().buffer().path(), Some(c.as_path()));
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -4691,16 +4368,10 @@ mod tests {
         let dir =
             crate::testing::git_repository("roll-back-one", &[("a.txt", "a\n"), ("b.txt", "b\n")]);
         std::fs::write(dir.join("a.txt"), "a2\n").unwrap();
-        let editor = Editor::for_test(Buffer::open(&dir.join("a.txt")).unwrap());
-        let mut session = Session::new(editor)
-            .with_project(ProjectTree::open(&dir).unwrap())
-            .with_git();
-        session.wait_for_background();
+        let mut session = on_repository(&dir, Buffer::open(&dir.join("a.txt")).unwrap());
         // b.txt edited in the editor, not saved
         let open_b = format!("<Esc>:e {}<CR>Ax<Esc>", dir.join("b.txt").display());
-        for key in keys(&format!("{open_b} gcd<CR>")) {
-            session.handle_key(key);
-        }
+        session.press(&format!("{open_b} gcd<CR>"));
         assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "a\n");
         assert_eq!(
             std::fs::read_to_string(dir.join("b.txt")).unwrap(),
@@ -4708,17 +4379,12 @@ mod tests {
             "b.txt saved"
         );
         assert!(session.editor().buffer().is_dirty(), "b.txt still unsaved");
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
     fn commit_and_push_pushes_what_was_committed() {
         let (mine, _) = crate::testing::git_repository_with_remote("commit-push");
-        let editor = Editor::for_test(Buffer::default());
-        let mut session = Session::new(editor)
-            .with_project(ProjectTree::open(&mine).unwrap())
-            .with_git();
-        session.wait_for_background();
+        let mut session = on_repository(&mine, Buffer::default());
         let pushed = |dir: &Path| {
             let subject = git::run(dir, &["log", "-1", "--format=%s", "origin/main"]).unwrap();
             String::from_utf8(subject).unwrap().trim().to_string()
@@ -4729,9 +4395,7 @@ mod tests {
             ("TWO\n", " gc<Tab>Second<Esc><Esc>P", "Second"),
         ] {
             std::fs::write(mine.join("a.txt"), edit).unwrap();
-            for key in keys(notation) {
-                session.handle_key(key);
-            }
+            session.press(notation);
             session.wait_for_background();
             assert_eq!(
                 session.editor().status(),
@@ -4740,7 +4404,6 @@ mod tests {
             assert!(session.commit_panel().is_none());
             assert_eq!(pushed(&mine), subject);
         }
-        crate::testing::clean_up_remote(&mine);
     }
 
     #[test]
@@ -4749,14 +4412,8 @@ mod tests {
             crate::testing::git_repository("commit-mouse", &[("a.txt", "a\n"), ("b.txt", "b\n")]);
         std::fs::write(dir.join("a.txt"), "a2\n").unwrap();
         std::fs::write(dir.join("b.txt"), "b2\n").unwrap();
-        let editor = Editor::for_test(Buffer::default());
-        let mut session = Session::new(editor)
-            .with_project(ProjectTree::open(&dir).unwrap())
-            .with_git();
-        session.wait_for_background();
-        for key in keys(" gc<Tab>") {
-            session.handle_key(key);
-        }
+        let mut session = on_repository(&dir, Buffer::default());
+        session.press(" gc<Tab>");
         let start = Instant::now();
         let press = |session: &mut Session, row, on_tick, after_ms| {
             let target = MouseTarget::CommitFile { row, on_tick };
@@ -4795,36 +4452,27 @@ mod tests {
         assert!(session.diff_view().is_none());
         press(&mut session, 0, false, 2100);
         assert!(session.diff_view().is_some());
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
     fn text_copied_in_the_commit_message_pastes_in_the_editor() {
         let dir = crate::testing::git_repository("message-copy", &[("a.txt", "a\n")]);
         std::fs::write(dir.join("a.txt"), "b\n").unwrap();
-        let editor = Editor::for_test(Buffer::default());
-        let mut session = Session::new(editor).with_git();
-        session.wait_for_background();
-        for key in keys(" gc<Tab>Fix parser<Esc>") {
-            session.handle_key(key);
-        }
+        let mut session = on_repository(&dir, Buffer::default());
+        // from the editor, so closing the dialog goes back there
+        session.press("<Esc> gc<Tab>Fix parser<Esc>");
         assert_eq!(session.cursor_mode(), Mode::Normal, "a block cursor");
         assert_eq!(session.input_mode(), Mode::CommitMessage);
         // copy "parser", leave the message and the dialog, paste in the editor
-        for key in keys("bvey<Esc><Esc>P") {
-            session.handle_key(key);
-        }
+        session.press("bvey<Esc><Esc>P");
         assert!(session.commit_panel().is_none());
         assert_eq!(session.editor().buffer().text(), "parser");
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
     fn the_commit_window_needs_a_repository() {
         let mut session = Session::new(Editor::for_test(Buffer::default()));
-        for key in keys(" gc") {
-            session.handle_key(key);
-        }
+        session.press(" gc");
         assert!(session.commit_panel().is_none());
         assert_eq!(
             session.editor().status(),
@@ -4849,9 +4497,8 @@ mod tests {
 
     #[test]
     fn the_tree_keeps_its_state_while_hidden() {
-        let (session, root) = on_folder("keep", "l e e");
+        let (session, _root) = on_folder("keep", "l e e");
         assert_eq!(session.project().unwrap().entries().len(), 3);
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     fn text(line: usize, col: usize) -> MouseTarget {
@@ -4871,7 +4518,7 @@ mod tests {
     #[test]
     fn dragging_the_trees_edge_resizes_it() {
         use MouseKind::*;
-        let (mut session, root) = on_folder("resize", "");
+        let (mut session, _root) = on_folder("resize", "");
         let width = |session: &Session| session.project().unwrap().width();
         let start = Instant::now();
         let mut mouse = |kind, target| session.handle_mouse(kind, target, start, 10);
@@ -4887,16 +4534,13 @@ mod tests {
         let mut mouse = |kind, target| session.handle_mouse(kind, target, start, 10);
         mouse(Drag, MouseTarget::TreeEdge(30));
         assert_eq!(width(&session), 16, "a drag that didn't start on the edge");
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
     fn dragging_a_windows_edge_resizes_the_split() {
         use MouseKind::*;
         let mut session = Session::new(Editor::for_test(Buffer::from_text("a")));
-        for key in keys("<C-w>v") {
-            session.handle_key(key);
-        }
+        session.press("<C-w>v");
         let right = session.editor().active_window();
         let widths = |session: &Session| -> Vec<u16> {
             let editor = session.editor();
@@ -5021,7 +4665,7 @@ mod tests {
 
     #[test]
     fn clicking_the_tree_selects_and_double_clicking_opens() {
-        let (mut session, root) = on_folder("click", "<Esc>");
+        let (mut session, _root) = on_folder("click", "<Esc>");
         let start = Instant::now();
         session.handle_mouse(MouseKind::Press, MouseTarget::TreeRow(1), start, 10);
         assert_eq!(session.focus(), Focus::Project);
@@ -5036,16 +4680,14 @@ mod tests {
         );
         assert_eq!(open_file(&session).as_deref(), Some("notes.txt"));
         assert_eq!(session.focus(), Focus::Editor);
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
     fn clicking_a_tab_switches_to_it() {
-        let (mut session, root) = on_folder("tabs", "jl<C-h>kll<CR>");
+        let (mut session, _root) = on_folder("tabs", "jl<C-h>kll<CR>");
         assert_eq!(open_file(&session).as_deref(), Some("guide.md"));
         session.handle_mouse(MouseKind::Press, MouseTarget::Tab(1, 0), Instant::now(), 10);
         assert_eq!(open_file(&session).as_deref(), Some("notes.txt"));
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     fn files_popup(session: &Session) -> &crate::search::FileSearch {
@@ -5057,39 +4699,36 @@ mod tests {
 
     #[test]
     fn leader_space_finds_and_opens_a_file() {
-        let (session, root) = on_folder("search", "<Esc>  guide<CR>");
+        let (session, _root) = on_folder("search", "<Esc>  guide<CR>");
         assert!(session.popup().is_none());
         assert_eq!(open_file(&session).as_deref(), Some("guide.md"));
         assert_eq!(session.focus(), Focus::Editor);
 
-        let (session, _) = on_folder("search", " ff");
+        let (session, _root) = on_folder("search", " ff");
         assert_eq!(session.focus(), Focus::Popup);
         assert_eq!(session.input_mode(), Mode::Popup);
         assert_eq!(files_popup(&session).results().len(), 2);
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
     fn typing_in_the_popup_edits_the_query_not_the_text() {
-        let (session, root) = on_folder("query", "jl  notes<BS><BS>tq<C-n><C-p>");
+        let (session, _root) = on_folder("query", "jl  notes<BS><BS>tq<C-n><C-p>");
         assert_eq!(files_popup(&session).query(), "nottq");
         assert_eq!(session.editor().buffer().line(0).to_string(), "note");
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
     fn closing_the_popup_returns_focus_where_it_was() {
-        let (session, root) = on_folder("close", "  x<Esc>");
+        let (session, _root) = on_folder("close", "  x<Esc>");
         assert!(session.popup().is_none());
         assert_eq!(session.focus(), Focus::Project);
-        let (session, _) = on_folder("close", "<Esc>  x<C-c>");
+        let (session, _root) = on_folder("close", "<Esc>  x<C-c>");
         assert_eq!(session.focus(), Focus::Editor);
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
     fn the_mouse_picks_results_and_a_click_outside_closes_the_popup() {
-        let (mut session, root) = on_folder("search-mouse", "  ");
+        let (mut session, _root) = on_folder("search-mouse", "  ");
         let start = Instant::now();
         session.handle_mouse(MouseKind::Press, MouseTarget::PopupRow(1), start, 10);
         assert_eq!(files_popup(&session).selected(), 1);
@@ -5104,7 +4743,6 @@ mod tests {
         let (mut session, _) = on_folder("search-mouse", "  ");
         session.handle_mouse(MouseKind::Press, MouseTarget::Nothing, start, 10);
         assert!(session.popup().is_none());
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     fn text_popup(session: &Session) -> &FindInFiles {
@@ -5116,18 +4754,14 @@ mod tests {
 
     /// Types `before`, lets the search finish, then types `after`.
     fn find_then(session: &mut Session, before: &str, after: &str) {
-        for key in keys(before) {
-            session.handle_key(key);
-        }
+        session.press(before);
         session.wait_for_background();
-        for key in keys(after) {
-            session.handle_key(key);
-        }
+        session.press(after);
     }
 
     #[test]
     fn find_in_files_jumps_to_the_match() {
-        let (mut session, root) = on_folder("find", "<Esc>");
+        let (mut session, _root) = on_folder("find", "<Esc>");
         find_then(&mut session, " /guide", "");
         let find = text_popup(&session);
         assert_eq!(find.matches().len(), 1);
@@ -5138,12 +4772,11 @@ mod tests {
         assert_eq!(open_file(&session).as_deref(), Some("guide.md"));
         assert_eq!(session.editor().cursor().pos, Position::new(0, 2));
         assert!(session.editor().view().center_cursor.get());
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
     fn find_in_files_options_and_closing() {
-        let (mut session, root) = on_folder("find-options", "<Esc>");
+        let (mut session, _root) = on_folder("find-options", "<Esc>");
         find_then(&mut session, " sgGUIDE", "");
         assert_eq!(text_popup(&session).matches().len(), 0);
         find_then(&mut session, "<C-u>guide<M-c>", "");
@@ -5164,16 +4797,14 @@ mod tests {
         find_then(&mut session, "", "<Esc>");
         assert!(session.popup().is_none());
         assert_eq!(session.focus(), Focus::Editor);
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
     fn find_in_files_typing_goes_to_the_query_not_the_text() {
-        let (mut session, root) = on_folder("find-typing", "jl");
+        let (mut session, _root) = on_folder("find-typing", "jl");
         find_then(&mut session, " /xyz<BS>", "");
         assert_eq!(text_popup(&session).query(), "xy");
         assert_eq!(session.editor().buffer().line(0).to_string(), "note");
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -5196,7 +4827,6 @@ mod tests {
         // the open tab's change is one undo step
         find_then(&mut session, "<Esc>u", "");
         assert_eq!(session.editor().buffer().line(0).to_string(), "note");
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -5210,12 +4840,11 @@ mod tests {
             "a b a\n"
         );
         assert_eq!(text_popup(&session).matches().len(), 2);
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
     fn search_everywheres_text_tab_finds_and_opens_lines() {
-        let (mut session, root) = on_folder("everywhere-text", "<Esc>");
+        let (mut session, _root) = on_folder("everywhere-text", "<Esc>");
         find_then(&mut session, "  guide<Tab>", "");
         let Some(Popup::Everywhere(everywhere)) = session.popup() else {
             panic!("Search Everywhere is not open");
@@ -5231,7 +4860,6 @@ mod tests {
         // and back to Files with the query kept
         find_then(&mut session, "  guide<Tab><Tab>", "");
         assert_eq!(files_popup(&session).query(), "guide");
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     fn help_popup(session: &Session) -> &Help {
@@ -5252,29 +4880,24 @@ mod tests {
             assert_eq!(session.editor().mode(), Mode::Normal, "{keys}");
             assert!(help_popup(&session).rows().len() > 100, "{keys}");
         }
-        let (session, root) = on_folder("help", "<F1>");
+        let (session, _root) = on_folder("help", "<F1>");
         assert!(matches!(session.popup(), Some(Popup::Help(_))));
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
     fn typing_in_the_help_filters_it_and_esc_goes_back() {
-        let (mut session, root) = on_folder("help-filter", "<F1>undo");
+        let (mut session, _root) = on_folder("help-filter", "<F1>undo");
         assert_eq!(help_popup(&session).query(), "undo");
         assert!(help_popup(&session).rows().len() < 20);
-        for key in keys("<Esc>") {
-            session.handle_key(key);
-        }
+        session.press("<Esc>");
         assert!(session.popup().is_none());
         assert_eq!(session.focus(), Focus::Project);
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
     fn quitting_works_from_the_tree() {
-        let (session, root) = on_folder("quit", ":q<CR>");
+        let (session, _root) = on_folder("quit", ":q<CR>");
         assert!(session.editor().should_quit());
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

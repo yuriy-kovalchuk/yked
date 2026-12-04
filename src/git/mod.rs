@@ -365,8 +365,7 @@ mod tests {
         );
         assert_eq!(status.of(&dir.join("new.txt")), Some(FileStatus::Untracked));
         assert_eq!(status.of(&dir.join("kept.txt")), None);
-        assert_eq!(repository_root(&dir), Some(dir.clone()));
-        std::fs::remove_dir_all(dir).unwrap();
+        assert_eq!(repository_root(&dir), Some(dir.to_path_buf()));
     }
 
     #[test]
@@ -388,7 +387,6 @@ mod tests {
             watch.status().unwrap().of(&dir.join("a.txt")),
             Some(FileStatus::Modified)
         );
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     fn commit_of(dir: &Path, names: &[&str], message: &str, amend: bool) {
@@ -422,7 +420,6 @@ mod tests {
         run(&dir, &["config", "core.fsmonitor", hook.to_str().unwrap()]).unwrap();
         status(&dir).unwrap();
         assert!(!marker.exists(), "core.fsmonitor ran");
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -444,7 +441,6 @@ mod tests {
         assert_eq!(std::fs::read_to_string(dir.join("m.txt")).unwrap(), "m\n");
         assert!(dir.join("d.txt").exists() && dir.join("old.txt").exists());
         assert!(!dir.join("new.txt").exists() && !dir.join("moved.txt").exists());
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -480,7 +476,6 @@ mod tests {
         );
         let staged = run(&dir, &["diff", "--cached", "--name-only"]).unwrap();
         assert_eq!(String::from_utf8_lossy(&staged), "s.txt\n", "still staged");
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -510,7 +505,6 @@ mod tests {
         assert_eq!(last_message(&dir).as_deref(), Some("Change a, add new"));
         let count = run(&dir, &["rev-list", "--count", "HEAD"]).unwrap();
         assert_eq!(String::from_utf8_lossy(&count).trim(), "2");
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -551,7 +545,6 @@ mod tests {
             "with the merge's own change"
         );
         assert_eq!(committed_text(&dir, "a.txt"), "ours and theirs\n");
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

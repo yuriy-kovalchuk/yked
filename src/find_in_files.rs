@@ -13,9 +13,11 @@ use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use ignore::WalkState;
 use regex::{Regex, RegexBuilder};
 
+use crate::popup::QueryInput;
 use crate::project::FileFilter;
 use crate::syntax::{Language, Syntax};
 use crate::text::Buffer;
+use crate::text::moved_within;
 
 /// Stop after this many matches; more aren't worth reading through.
 const MAX_MATCHES: usize = 1000;
@@ -277,47 +279,13 @@ impl FindInFiles {
         self.matches.get(self.selected)
     }
 
-    pub fn type_char(&mut self, c: char) {
-        self.edit_field(|text| text.push(c));
-    }
-
-    pub fn backspace(&mut self) {
-        self.edit_field(|text| {
-            text.pop();
-        });
-    }
-
-    pub fn delete_word(&mut self) {
-        self.edit_field(|text| {
-            let kept = text.trim_end().len();
-            let word_start = text[..kept].rfind(' ').map_or(0, |space| space + 1);
-            text.truncate(word_start);
-        });
-    }
-
-    pub fn clear(&mut self) {
-        self.edit_field(String::clear);
-    }
-
-    /// Changes the input that has focus; a changed query searches again.
-    fn edit_field(&mut self, change: impl FnOnce(&mut String)) {
-        match (self.field, &mut self.replacement) {
-            (Field::Replacement, Some(replacement)) => change(replacement),
-            _ => {
-                change(&mut self.query);
-                self.restart();
-            }
-        }
-    }
-
     pub fn toggle(&mut self, change: impl FnOnce(&mut Options)) {
         change(&mut self.options);
         self.restart();
     }
 
     pub fn move_by(&mut self, rows: isize) {
-        let last = self.matches.len().saturating_sub(1);
-        self.selected = self.selected.saturating_add_signed(rows).min(last);
+        self.selected = moved_within(self.selected, rows, self.matches.len());
     }
 
     pub fn select(&mut self, row: usize) {
@@ -437,6 +405,19 @@ fn pattern(query: &str, options: Options) -> Result<Regex, String> {
         .map_err(|_| format!("Bad pattern: {query}"))
 }
 
+/// Typing goes to the input that has focus; a changed query searches again.
+impl QueryInput for FindInFiles {
+    fn edit_query(&mut self, edit: impl FnOnce(&mut String)) {
+        match (self.field, &mut self.replacement) {
+            (Field::Replacement, Some(replacement)) => edit(replacement),
+            _ => {
+                edit(&mut self.query);
+                self.restart();
+            }
+        }
+    }
+}
+
 /// Searches every file `walk` goes through (as Search Everywhere lists them) on all cores,
 /// sending each file's matches until `cancel` is set, nobody listens, or enough have been found.
 fn search(
@@ -538,8 +519,8 @@ fn search_file(root: &Path, path: &Path, regex: &Regex, open_texts: &OpenTexts) 
 mod tests {
     use super::*;
 
-    fn project(name: &str) -> PathBuf {
-        let root = std::env::temp_dir().join(format!("yked-find-{name}-{}", std::process::id()));
+    fn project(name: &str) -> crate::testing::TempDir {
+        let root = crate::testing::TempDir::new(&format!("find-{name}"));
         std::fs::create_dir_all(root.join("src")).unwrap();
         std::fs::create_dir_all(root.join("target")).unwrap();
         std::fs::write(root.join(".gitignore"), "target/\n").unwrap();
@@ -582,7 +563,6 @@ mod tests {
                 ("src/sum.rs".to_string(), 1, 3, 6),
             ]
         );
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -603,7 +583,6 @@ mod tests {
             ..FileFilter::default()
         };
         assert_eq!(search(hidden), 1);
-        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
@@ -628,14 +607,13 @@ mod tests {
         assert_eq!(found(&root, r"fn \w+\(", regex).len(), 2);
         // a literal query keeps its brackets
         assert_eq!(found(&root, "sum(", Options::default()).len(), 2);
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
     fn unsaved_text_of_open_files_is_searched_instead_of_the_disk() {
         let root = project("unsaved");
         let mut find = FindInFiles::open(&root, None, FileFilter::default());
-        let main = root.join("src/main.rs").canonicalize().unwrap();
+        let main = root.join("src/main.rs");
         find.set_open_texts(HashMap::from([(main, "fn renamed() {}\n".to_string())]));
         for c in "renamed".chars() {
             find.type_char(c);
@@ -643,7 +621,6 @@ mod tests {
         find.wait();
         assert_eq!(find.matches().len(), 1);
         assert_eq!(find.matches()[0].relative, "src/main.rs");
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -668,7 +645,6 @@ mod tests {
         let mut no_folder = FindInFiles::open(&root, None, FileFilter::default());
         no_folder.toggle_directory();
         assert_eq!(no_folder.directory_scope(), None);
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     fn replacer(query: &str, replacement: &str, options: Options) -> FindInFiles {
@@ -768,8 +744,7 @@ mod tests {
 
     #[test]
     fn rewriting_lines_keeps_their_endings() {
-        let root = std::env::temp_dir().join(format!("yked-find-rewrite-{}", std::process::id()));
-        std::fs::create_dir_all(&root).unwrap();
+        let root = crate::testing::TempDir::new("find-rewrite");
         let path = root.join("crlf.txt");
         std::fs::write(&path, "one\r\ntwo\r\nthree").unwrap();
         rewrite_lines(&path, &[(1, "TWO".to_string()), (2, "THREE".to_string())]).unwrap();
@@ -777,7 +752,6 @@ mod tests {
             std::fs::read_to_string(&path).unwrap(),
             "one\r\nTWO\r\nTHREE"
         );
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -788,7 +762,6 @@ mod tests {
         find.type_char('(');
         assert!(!find.is_searching());
         assert_eq!(find.error(), Some("Bad pattern: ("));
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -805,6 +778,5 @@ mod tests {
         find.backspace();
         assert!(find.matches().is_empty());
         assert!(!find.is_searching());
-        std::fs::remove_dir_all(root).unwrap();
     }
 }

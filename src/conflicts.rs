@@ -4,6 +4,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::git::merge::Operation;
+use crate::text::moved_within;
 
 pub struct Conflicts {
     root: PathBuf,
@@ -44,8 +45,7 @@ impl Conflicts {
     }
 
     pub fn move_by(&mut self, rows: isize) {
-        let last = self.files.len().saturating_sub(1);
-        self.selected = self.selected.saturating_add_signed(rows).min(last);
+        self.selected = moved_within(self.selected, rows, self.files.len());
     }
 
     pub fn select(&mut self, row: usize) {

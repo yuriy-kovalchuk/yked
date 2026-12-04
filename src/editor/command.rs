@@ -1,7 +1,8 @@
 //! `:` commands on lines: working out a range, `:42` and `:s`.
 
-use super::{Editor, lines_label};
+use super::Editor;
 use crate::text::Position;
+use crate::text::counted;
 use crate::vim::ex::{Address, LineAddress, LineRange, Substitute};
 use crate::vim::first_non_blank;
 use crate::vim::search::Search;
@@ -15,7 +16,7 @@ impl Editor {
     pub(super) fn go_to_line(&mut self, address: LineAddress) {
         match self.line_of(address) {
             Ok(line) => {
-                let last = self.doc.buffer.line_count() - 1;
+                let last = self.doc.buffer.last_line();
                 let line = line.clamp(0, last as isize) as usize;
                 if line != self.view.cursor.pos.line {
                     self.record_jump();
@@ -75,7 +76,7 @@ impl Editor {
         if replaced > REPORT_ABOVE {
             self.status = Some(format!(
                 "{replaced} substitutions on {}",
-                lines_label(lines)
+                counted(lines, "line")
             ));
         }
     }

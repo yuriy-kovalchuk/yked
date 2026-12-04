@@ -12,6 +12,38 @@ use crate::project::FileFilter;
 use crate::search::FileSearch;
 use crate::text::Position;
 
+/// A popup's text input: what typing, `<BS>`, `Ctrl+W` and `Ctrl+U` change.
+pub trait QueryInput {
+    /// Changes the text keys type into now, if there is one.
+    fn edit_query(&mut self, edit: impl FnOnce(&mut String));
+
+    fn type_char(&mut self, c: char) {
+        self.edit_query(|text| text.push(c));
+    }
+
+    fn backspace(&mut self) {
+        self.edit_query(|text| {
+            text.pop();
+        });
+    }
+
+    fn delete_word(&mut self) {
+        self.edit_query(delete_last_word);
+    }
+
+    /// `Ctrl+U`: all of it.
+    fn clear(&mut self) {
+        self.edit_query(String::clear);
+    }
+}
+
+/// `Ctrl+W`: the last word, and the spaces after it.
+fn delete_last_word(text: &mut String) {
+    let kept = text.trim_end().len();
+    let word_start = text[..kept].rfind(' ').map_or(0, |space| space + 1);
+    text.truncate(word_start);
+}
+
 pub enum Popup {
     /// Boxed, as Find in Files' state is much larger than a pointer.
     Everywhere(Box<Everywhere>),
@@ -70,64 +102,32 @@ impl Everywhere {
     }
 }
 
-impl Popup {
-    pub fn type_char(&mut self, c: char) {
+impl QueryInput for Popup {
+    fn edit_query(&mut self, edit: impl FnOnce(&mut String)) {
         match self {
             Popup::Everywhere(everywhere) => match everywhere.tab {
-                EverywhereTab::Files => everywhere.files.type_char(c),
-                EverywhereTab::Text => everywhere.text.type_char(c),
+                EverywhereTab::Files => everywhere.files.edit_query(edit),
+                EverywhereTab::Text => everywhere.text.edit_query(edit),
             },
-            Popup::Text(find) => find.type_char(c),
-            Popup::Help(help) => help.type_char(c),
-            Popup::Branches(branches) => branches.type_char(c),
-            Popup::File(dialog) => dialog.type_char(c),
+            Popup::Text(find) => find.edit_query(edit),
+            Popup::Help(help) => help.edit_query(edit),
+            Popup::Branches(branches) => branches.edit_query(edit),
+            Popup::File(dialog) => dialog.edit_query(edit),
             // the session gives its letters their meaning
             Popup::Conflicts(_) => {}
         }
     }
 
-    pub fn backspace(&mut self) {
+    fn delete_word(&mut self) {
         match self {
-            Popup::Everywhere(everywhere) => match everywhere.tab {
-                EverywhereTab::Files => everywhere.files.backspace(),
-                EverywhereTab::Text => everywhere.text.backspace(),
-            },
-            Popup::Text(find) => find.backspace(),
-            Popup::Help(help) => help.backspace(),
-            Popup::Branches(branches) => branches.backspace(),
-            Popup::File(dialog) => dialog.backspace(),
-            Popup::Conflicts(_) => {}
-        }
-    }
-
-    pub fn delete_word(&mut self) {
-        match self {
-            Popup::Everywhere(everywhere) => match everywhere.tab {
-                EverywhereTab::Files => everywhere.files.delete_word(),
-                EverywhereTab::Text => everywhere.text.delete_word(),
-            },
-            Popup::Text(find) => find.delete_word(),
-            Popup::Help(help) => help.delete_word(),
-            Popup::Branches(branches) => branches.clear(),
+            Popup::Branches(branches) => branches.delete_word(),
             Popup::File(dialog) => dialog.delete_word(),
-            Popup::Conflicts(_) => {}
+            _ => self.edit_query(delete_last_word),
         }
     }
+}
 
-    pub fn clear(&mut self) {
-        match self {
-            Popup::Everywhere(everywhere) => match everywhere.tab {
-                EverywhereTab::Files => everywhere.files.clear(),
-                EverywhereTab::Text => everywhere.text.clear(),
-            },
-            Popup::Text(find) => find.clear(),
-            Popup::Help(help) => help.clear(),
-            Popup::Branches(branches) => branches.clear(),
-            Popup::File(dialog) => dialog.clear(),
-            Popup::Conflicts(_) => {}
-        }
-    }
-
+impl Popup {
     pub fn move_by(&mut self, rows: isize) {
         match self {
             Popup::Everywhere(everywhere) => match everywhere.tab {

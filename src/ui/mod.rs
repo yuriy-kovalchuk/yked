@@ -29,7 +29,7 @@ use ratatui::crossterm::event::KeyCode;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Clear, Paragraph};
+use ratatui::widgets::{Block, BorderType, Clear, Paragraph};
 use ropey::RopeSlice;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
@@ -171,9 +171,8 @@ impl ScreenLayout {
                     .then(|| files.get(usize::from(y - list.y)).copied().flatten())
                     .flatten();
                 if let Some(hit) = hit {
-                    let on_tick = hit
-                        .tick
-                        .is_some_and(|(start, end)| x >= list.x + start && x < list.x + end);
+                    let (start, end) = hit.tick;
+                    let on_tick = x >= list.x + start && x < list.x + end;
                     return MouseTarget::CommitFile {
                         row: hit.row,
                         on_tick,
@@ -269,7 +268,7 @@ impl ScreenLayout {
         }
         let viewport = content.view.viewport.get();
         let buffer = content.document.buffer();
-        let line = (viewport.top + usize::from(y - body.y)).min(buffer.line_count() - 1);
+        let line = (viewport.top + usize::from(y - body.y)).min(buffer.last_line());
         let screen_col = viewport.left + usize::from(x - body.x);
         let mut shown = 0;
         let col = buffer
@@ -603,7 +602,7 @@ fn render_window(
 
     // another window may have shortened the text under this one's cursor
     let cursor = content.view.cursor();
-    let line = cursor.line.min(buffer.line_count() - 1);
+    let line = cursor.line.min(buffer.last_line());
     let cursor = Position::new(line, cursor.col.min(buffer.line_len(line)));
     let cursor_col = screen_width(buffer.line(cursor.line), cursor.col);
     let mut viewport = content.view.viewport.get();
@@ -794,6 +793,45 @@ fn render_preview(
         .unwrap_or_default();
     let column = (UnicodeWidthStr::width(before.as_str()) as u16).min(body.width.saturating_sub(1));
     (body, (body.x + column, body.y + (cursor.line - top) as u16))
+}
+
+/// `prompt` in grey, then `text` with the cursor after it.
+fn input(frame: &mut Frame, area: Rect, prompt: &str, text: &str) {
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::styled(prompt.to_string(), theme::HINT_STYLE),
+            Span::raw(text.to_string()),
+        ])),
+        area,
+    );
+    let typed = prompt.chars().count() + text.chars().count();
+    let column = typed.min(usize::from(area.width).saturating_sub(1)) as u16;
+    frame.set_cursor_position((area.x + column, area.y));
+}
+
+/// A popup `width` × `height` cells (at most the screen's), centred across `screen`; `top`
+/// gets the rows left free and says how many go above it.
+fn popup_area(screen: Rect, width: u16, height: u16, top: impl Fn(u16) -> u16) -> Rect {
+    let (width, height) = (width.min(screen.width), height.min(screen.height));
+    let x = screen.x + (screen.width - width) / 2;
+    let y = screen.y + top(screen.height - height);
+    Rect::new(x, y, width, height)
+}
+
+/// Clears `area` and draws a popup's rounded frame on it, `title` in its top edge (none if
+/// empty); returns the area inside the frame.
+fn popup_frame(frame: &mut Frame, area: Rect, title: &str) -> Rect {
+    let mut block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(theme::BORDER_STYLE)
+        .style(theme::POPUP_STYLE);
+    if !title.is_empty() {
+        block = block.title(Span::styled(title.to_string(), theme::TITLE_STYLE));
+    }
+    let inner = block.inner(area);
+    frame.render_widget(Clear, area);
+    frame.render_widget(block, area);
+    inner
 }
 
 /// `line` with `style` patched onto its chars in `chars` (an empty line gets one cell).
@@ -1051,6 +1089,7 @@ fn char_width(c: char, col: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::popup::QueryInput;
     use crate::project::FileFilter;
     use crate::search::FileSearch;
     use crate::testing::editor_after;
@@ -1121,7 +1160,6 @@ mod tests {
             MouseTarget::PopupRow(1),
             "a pane's title row is not one of its list"
         );
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// The screen as text, one string per row.
@@ -1133,9 +1171,7 @@ mod tests {
             })
             .unwrap();
         let buffer = terminal.backend().buffer();
-        (0..height)
-            .map(|y| (0..width).map(|x| buffer[(x, y)].symbol()).collect())
-            .collect()
+        crate::testing::screen_rows(buffer)
     }
 
     #[test]
@@ -1200,7 +1236,7 @@ mod tests {
             (screen, cursor, layout)
         };
         let (screen, cursor, layout) = draw(&editor);
-        let row = |y: u16| -> String { (0..40).map(|x| screen[(x, y)].symbol()).collect() };
+        let row = |y: u16| crate::testing::screen_row(&screen, y);
         assert!(row(1).starts_with(" Title "), "{}", row(1));
         assert!(row(2).starts_with(" ═════"), "{}", row(2));
         assert!(row(4).starts_with(" • item"), "{}", row(4));
@@ -1308,9 +1344,7 @@ mod tests {
             })
             .unwrap();
         let buffer = terminal.backend().buffer();
-        let rows: Vec<String> = (0..20)
-            .map(|y| (0..60).map(|x| buffer[(x, y)].symbol()).collect())
-            .collect();
+        let rows: Vec<String> = crate::testing::screen_rows(buffer);
         let title = rows
             .iter()
             .position(|row| row.contains("<Space>g"))
@@ -1357,7 +1391,7 @@ mod tests {
             })
             .unwrap();
         let buffer = terminal.backend().buffer();
-        let status: String = (0..40).map(|x| buffer[(x, 2)].symbol()).collect();
+        let status: String = crate::testing::screen_row(buffer, 2);
         assert!(status.contains("␣g"), "{status:?}");
     }
 
@@ -1444,7 +1478,7 @@ cd",
         // below the tab bar; the gutter takes 3 cells, so `fn` starts at x = 3
         assert_eq!(screen[(3, 1)].fg, theme::style_for("keyword").fg.unwrap());
         assert_eq!(screen[(6, 1)].fg, theme::style_for("function").fg.unwrap());
-        let status: String = (0..30).map(|x| screen[(x, 2)].symbol()).collect();
+        let status: String = crate::testing::screen_row(screen, 2);
         assert!(status.contains("Rust"), "{status}");
     }
 
@@ -1468,11 +1502,10 @@ cd",
 
     #[test]
     fn git_colours_file_names_and_the_status_bar_shows_the_branch() {
-        let root = std::env::temp_dir().join(format!("yked-ui-git-{}", std::process::id()));
+        let root = crate::testing::TempDir::new("ui-git");
         std::fs::create_dir_all(root.join("src")).unwrap();
         std::fs::write(root.join("src/main.rs"), "").unwrap();
         std::fs::write(root.join("notes.txt"), "").unwrap();
-        let root = root.canonicalize().unwrap();
         let tree = crate::project::ProjectTree::open(&root).unwrap();
         let status = GitStatus::parse(
             &root,
@@ -1494,9 +1527,8 @@ cd",
                 render(frame, &screen);
             })
             .unwrap();
-        std::fs::remove_dir_all(&root).unwrap();
         let screen = terminal.backend().buffer();
-        let row = |y: u16| -> String { (0..70).map(|x| screen[(x, y)].symbol()).collect() };
+        let row = |y: u16| crate::testing::screen_row(screen, y);
         let colour_of = |y: u16, text: &str| {
             let x = row(y).find(text).expect(text);
             let x = row(y)[..x].chars().count() as u16;
@@ -1554,7 +1586,6 @@ cd",
 
     #[test]
     fn the_commit_message_shows_its_mode_and_selection() {
-        let dir = crate::testing::git_repository("ui-message", &[("a.txt", "a\n")]);
         let mut panel = crate::commit::CommitPanel::default();
         panel.message_box_mut().set_text("Fix the parser");
         panel.edit_message(true);
@@ -1576,11 +1607,8 @@ cd",
                 render(frame, &screen);
             })
             .unwrap();
-        std::fs::remove_dir_all(&dir).unwrap();
         let screen = terminal.backend().buffer();
-        let rows: Vec<String> = (0..16)
-            .map(|y| (0..100).map(|x| screen[(x, y)].symbol()).collect())
-            .collect();
+        let rows: Vec<String> = crate::testing::screen_rows(screen);
         let line = rows
             .iter()
             .position(|row| row.contains("Fix the parser"))
@@ -1621,9 +1649,8 @@ cd",
                 layout = render(frame, &screen);
             })
             .unwrap();
-        std::fs::remove_dir_all(&dir).unwrap();
         let screen = terminal.backend().buffer();
-        let row = |y: u16| -> String { (0..100).map(|x| screen[(x, y)].symbol()).collect() };
+        let row = |y: u16| crate::testing::screen_row(screen, y);
         let rows: Vec<String> = (0..16).map(row).collect();
         let at = |text: &str| rows.iter().position(|row| row.contains(text));
 
@@ -1698,7 +1725,7 @@ cd",
 
     #[test]
     fn the_project_tree_is_drawn_left_of_the_editor() {
-        let root = std::env::temp_dir().join(format!("yked-ui-tree-{}", std::process::id()));
+        let root = crate::testing::TempDir::new("ui-tree");
         std::fs::create_dir_all(root.join("src")).unwrap();
         std::fs::write(root.join("README.md"), "").unwrap();
         let tree = crate::project::ProjectTree::open(&root).unwrap();
@@ -1719,9 +1746,8 @@ cd",
             })
             .unwrap();
         let screen = terminal.backend().buffer();
-        let row = |y: u16| -> String { (0..60).map(|x| screen[(x, y)].symbol()).collect() };
+        let row = |y: u16| crate::testing::screen_row(screen, y);
         let folder = root.file_name().unwrap().to_string_lossy();
-        std::fs::remove_dir_all(&root).unwrap();
 
         assert!(
             row(0).starts_with(&format!(" Project: {folder}")),
@@ -1854,14 +1880,13 @@ cd",
 
     #[test]
     fn mouse_positions_map_to_tabs_and_tree_rows() {
-        let root = std::env::temp_dir().join(format!("yked-ui-mouse-{}", std::process::id()));
+        let root = crate::testing::TempDir::new("ui-mouse");
         std::fs::create_dir_all(root.join("src")).unwrap();
         std::fs::write(root.join("a.txt"), "").unwrap();
         std::fs::write(root.join("b.txt"), "").unwrap();
         let tree = crate::project::ProjectTree::open(&root).unwrap();
         let keys = format!(":e {}<CR>", root.join("b.txt").display());
         let editor = editor_after(Buffer::open(&root.join("a.txt")).unwrap(), &keys);
-        std::fs::remove_dir_all(&root).unwrap();
         let panel = ProjectPanel {
             tree: &tree,
             has_focus: false,
@@ -1890,12 +1915,11 @@ cd",
 
     #[test]
     fn search_everywhere_draws_over_everything() {
-        let root = std::env::temp_dir().join(format!("yked-ui-search-{}", std::process::id()));
+        let root = crate::testing::TempDir::new("ui-search");
         std::fs::create_dir_all(root.join("src")).unwrap();
         std::fs::write(root.join("src/main.rs"), "").unwrap();
         std::fs::write(root.join("notes.txt"), "").unwrap();
         let mut search = FileSearch::open(&root, FileFilter::default());
-        std::fs::remove_dir_all(&root).unwrap();
         for c in "main".chars() {
             search.type_char(c);
         }
@@ -1922,7 +1946,7 @@ cd",
             })
             .unwrap();
         let screen = terminal.backend().buffer();
-        let row = |y: u16| -> String { (0..80).map(|x| screen[(x, y)].symbol()).collect() };
+        let row = |y: u16| crate::testing::screen_row(screen, y);
         let text: Vec<String> = (0..24).map(row).collect();
         let at = |needle: &str| text.iter().position(|line| line.contains(needle));
 
@@ -2004,7 +2028,7 @@ cd",
 
     #[test]
     fn find_in_files_shows_results_and_a_preview() {
-        let root = std::env::temp_dir().join(format!("yked-ui-find-{}", std::process::id()));
+        let root = crate::testing::TempDir::new("ui-find");
         std::fs::create_dir_all(root.join("src")).unwrap();
         std::fs::write(
             root.join("src/lib.rs"),
@@ -2030,11 +2054,8 @@ cd",
                 layout = render(frame, &screen);
             })
             .unwrap();
-        std::fs::remove_dir_all(&root).unwrap();
         let screen = terminal.backend().buffer();
-        let text: Vec<String> = (0..30)
-            .map(|y| (0..100).map(|x| screen[(x, y)].symbol()).collect())
-            .collect();
+        let text: Vec<String> = crate::testing::screen_rows(screen);
         let at = |needle: &str| text.iter().position(|line| line.contains(needle));
 
         let title = at("Find in Files").expect("title");
@@ -2089,16 +2110,13 @@ cd",
             })
             .unwrap();
         let screen = terminal.backend().buffer();
-        (0..height)
-            .map(|y| (0..width).map(|x| screen[(x, y)].symbol()).collect())
-            .collect()
+        crate::testing::screen_rows(screen)
     }
 
     #[test]
     fn the_find_popups_show_tips_until_there_is_something_to_list() {
         use crate::find_in_files::FindInFiles;
-        let root = std::env::temp_dir().join(format!("yked-ui-tips-{}", std::process::id()));
-        std::fs::create_dir_all(&root).unwrap();
+        let root = crate::testing::TempDir::new("ui-tips");
         let has = |rows: &[String], text: &str| rows.iter().any(|row| row.contains(text));
 
         let mut popup = Popup::Text(Box::new(FindInFiles::open(
@@ -2142,19 +2160,17 @@ cd",
         everywhere.tab = crate::popup::EverywhereTab::Text;
         let rows = popup_screen(&Popup::Everywhere(Box::new(everywhere)), 120, 40);
         assert!(has(&rows, "Ctrl+T"), "{rows:#?}");
-        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
     fn replace_in_files_shows_the_replacement_and_scope() {
-        let root = std::env::temp_dir().join(format!("yked-ui-replace-{}", std::process::id()));
+        let root = crate::testing::TempDir::new("ui-replace");
         std::fs::create_dir_all(root.join("src")).unwrap();
         let mut find = crate::find_in_files::FindInFiles::open_replace(
             &root,
             Some(root.join("src")),
             FileFilter::default(),
         );
-        std::fs::remove_dir_all(&root).unwrap();
         find.type_char('x');
         find.next_field();
         find.type_char('y');
@@ -2173,9 +2189,7 @@ cd",
             })
             .unwrap();
         let screen = terminal.backend().buffer();
-        let text: Vec<String> = (0..30)
-            .map(|y| (0..100).map(|x| screen[(x, y)].symbol()).collect())
-            .collect();
+        let text: Vec<String> = crate::testing::screen_rows(screen);
         let title = text
             .iter()
             .position(|line| line.contains("Replace in Files"))
@@ -2214,9 +2228,7 @@ cd",
             })
             .unwrap();
         let screen = terminal.backend().buffer();
-        let text: Vec<String> = (0..40)
-            .map(|y| (0..110).map(|x| screen[(x, y)].symbol()).collect())
-            .collect();
+        let text: Vec<String> = crate::testing::screen_rows(screen);
         let at = |needle: &str| text.iter().position(|line| line.contains(needle));
         assert!(at("Help: keys and commands").is_some(), "{text:#?}");
         let start = at(" Start here").expect("first section");
@@ -2240,7 +2252,7 @@ cd",
 
     #[test]
     fn tabs_show_every_open_file_and_unsaved_changes() {
-        let dir = std::env::temp_dir().join(format!("yked-tabs-{}", std::process::id()));
+        let dir = crate::testing::TempDir::new("tabs");
         std::fs::create_dir_all(dir.join("sub")).unwrap();
         for name in ["one.txt", "two.txt", "sub/one.txt"] {
             std::fs::write(dir.join(name), "x\n").unwrap();
@@ -2251,7 +2263,6 @@ cd",
             dir.join("sub/one.txt").display()
         );
         let editor = editor_after(Buffer::open(&dir.join("one.txt")).unwrap(), &keys);
-        std::fs::remove_dir_all(&dir).unwrap();
 
         let tabs = &screen(&editor, 80, 4)[0];
         let icon = icons::for_file("one.txt").0;

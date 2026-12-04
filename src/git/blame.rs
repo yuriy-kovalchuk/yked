@@ -256,6 +256,5 @@ mod tests {
             Blame::read(&dir, &dir.join("new.txt")).is_err(),
             "not committed"
         );
-        std::fs::remove_dir_all(dir).unwrap();
     }
 }

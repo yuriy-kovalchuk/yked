@@ -2,19 +2,17 @@
 
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::Style;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Clear, Paragraph};
+use ratatui::widgets::Paragraph;
 
+use super::theme::{BORDER_STYLE, HINT_STYLE, TITLE_STYLE};
 use super::{SELECTION_STYLE, icons, theme};
 use crate::conflicts::Conflicts;
 use crate::git::FileStatus;
 use crate::git::merge::Operation;
+use crate::text::counted;
 
-const POPUP_STYLE: Style = Style::new().bg(Color::Rgb(0x2b, 0x2d, 0x30));
-const BORDER_STYLE: Style = Style::new().fg(Color::Rgb(0x51, 0x51, 0x51));
-const HINT_STYLE: Style = Style::new().fg(Color::Rgb(0x80, 0x80, 0x80));
-const TITLE_STYLE: Style = Style::new().add_modifier(Modifier::BOLD);
 const WIDTH: u16 = 72;
 
 /// Draws the dialog over `screen`; returns the area of its rows and the first one shown.
@@ -27,14 +25,7 @@ pub fn render(frame: &mut Frame, conflicts: &Conflicts, screen: Rect) -> (Rect, 
         width,
         height,
     );
-    frame.render_widget(Clear, area);
-    let block = Block::bordered()
-        .border_type(BorderType::Rounded)
-        .border_style(BORDER_STYLE)
-        .title(Span::styled(" Conflicts ", TITLE_STYLE))
-        .style(POPUP_STYLE);
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
+    let inner = super::popup_frame(frame, area, " Conflicts ");
     let [header, rows, rule, keys] = Layout::vertical([
         Constraint::Length(1),
         Constraint::Fill(1),
@@ -56,9 +47,8 @@ pub fn render(frame: &mut Frame, conflicts: &Conflicts, screen: Rect) -> (Rect, 
             _ => (" All conflicts are resolved".to_string(), " Esc close"),
         }
     } else {
-        let noun = if files.len() == 1 { "file" } else { "files" };
         (
-            format!(" {} {noun} with conflicts", files.len()),
+            format!(" {} with conflicts", counted(files.len(), "file")),
             " y Accept Yours   t Accept Theirs   Enter Merge…   a Abort   Esc close",
         )
     };

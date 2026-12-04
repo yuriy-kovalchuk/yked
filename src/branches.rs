@@ -8,6 +8,8 @@ use crate::git::branch::Branch;
 use crate::git::remote::Operation;
 use crate::git::remotes::Remote;
 use crate::git::tag::Tag;
+use crate::popup::QueryInput;
+use crate::text::moved_within;
 
 /// What the popup asks the session to do.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -416,54 +418,14 @@ impl Branches {
             .collect()
     }
 
-    pub fn type_char(&mut self, c: char) {
-        match &mut self.stage {
-            Stage::List => {
-                self.query.push(c);
-                self.selected = 0;
-            }
-            Stage::Name { text, .. } => text.push(c),
-            Stage::Commands { .. } | Stage::Confirm { .. } => {}
-        }
-    }
-
-    pub fn backspace(&mut self) {
-        match &mut self.stage {
-            Stage::List => {
-                self.query.pop();
-                self.selected = 0;
-            }
-            Stage::Name { text, .. } => {
-                text.pop();
-            }
-            Stage::Commands { .. } | Stage::Confirm { .. } => {}
-        }
-    }
-
-    pub fn clear(&mut self) {
-        match &mut self.stage {
-            Stage::List => {
-                self.query.clear();
-                self.selected = 0;
-            }
-            Stage::Name { text, .. } => text.clear(),
-            Stage::Commands { .. } | Stage::Confirm { .. } => {}
-        }
-    }
-
     pub fn move_by(&mut self, rows: isize) {
-        let move_in = |selected: usize, count: usize| {
-            selected
-                .saturating_add_signed(rows)
-                .min(count.saturating_sub(1))
-        };
         let commands = match &self.stage {
             Stage::Commands { target, .. } => self.commands(*target).len(),
             _ => 0,
         };
         match &mut self.stage {
-            Stage::List => self.selected = move_in(self.selected, self.pickable().len()),
-            Stage::Commands { selected, .. } => *selected = move_in(*selected, commands),
+            Stage::List => self.selected = moved_within(self.selected, rows, self.pickable().len()),
+            Stage::Commands { selected, .. } => *selected = moved_within(*selected, rows, commands),
             Stage::Name { .. } | Stage::Confirm { .. } => {}
         }
     }
@@ -753,6 +715,25 @@ fn split_remote(name: &str) -> (String, String) {
     match name.split_once('/') {
         Some((remote, branch)) => (remote.to_string(), branch.to_string()),
         None => (String::new(), name.to_string()),
+    }
+}
+
+/// Typing filters the list, or names a new branch or tag.
+impl QueryInput for Branches {
+    fn edit_query(&mut self, edit: impl FnOnce(&mut String)) {
+        match &mut self.stage {
+            Stage::List => {
+                edit(&mut self.query);
+                self.selected = 0;
+            }
+            Stage::Name { text, .. } => edit(text),
+            Stage::Commands { .. } | Stage::Confirm { .. } => {}
+        }
+    }
+
+    /// `Ctrl+W` takes the whole query: names have no words.
+    fn delete_word(&mut self) {
+        self.clear();
     }
 }
 

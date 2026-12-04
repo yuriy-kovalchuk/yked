@@ -5,19 +5,17 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Clear, Paragraph, Wrap};
+use ratatui::widgets::{Paragraph, Wrap};
 
 use unicode_width::UnicodeWidthStr;
 
+use super::theme::{BORDER_STYLE, HINT_STYLE, TITLE_STYLE};
 use super::{SELECTION_STYLE, branches, theme};
 use crate::git::graph::Cell as GraphCell;
 use crate::git::log::Commit;
 use crate::git_panel::{GitPanel, Pane};
+use crate::text::counted;
 
-const POPUP_STYLE: Style = Style::new().bg(Color::Rgb(0x2b, 0x2d, 0x30));
-const BORDER_STYLE: Style = Style::new().fg(Color::Rgb(0x51, 0x51, 0x51));
-const TITLE_STYLE: Style = Style::new().add_modifier(Modifier::BOLD);
-const HINT_STYLE: Style = Style::new().fg(Color::Rgb(0x80, 0x80, 0x80));
 /// The selection in a pane without focus.
 const UNFOCUSED_SELECTION_STYLE: Style = Style::new().bg(Color::Rgb(0x3c, 0x3f, 0x41));
 const REF_STYLE: Style = Style::new()
@@ -67,14 +65,7 @@ pub fn render(frame: &mut Frame, panel: &GitPanel, screen: Rect) -> Drawn {
         screen.width,
         screen.height.saturating_sub(2),
     );
-    frame.render_widget(Clear, area);
-    let block = Block::bordered()
-        .border_type(BorderType::Rounded)
-        .border_style(BORDER_STYLE)
-        .title(Span::styled(format!(" {} ", panel.title()), TITLE_STYLE))
-        .style(POPUP_STYLE);
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
+    let inner = super::popup_frame(frame, area, &format!(" {} ", panel.title()));
     let [body, hints] = Layout::vertical([Constraint::Fill(1), Constraint::Length(1)]).areas(inner);
     frame.render_widget(Paragraph::new(Span::styled(HINTS, HINT_STYLE)), hints);
     let (branches_width, details_width) = panel.widths();
@@ -287,8 +278,12 @@ fn render_details(frame: &mut Frame, panel: &GitPanel, area: Rect) -> (Rect, usi
         return (Rect::default(), 0);
     };
     let count = details.files.len();
-    let noun = if count == 1 { "file" } else { "files" };
-    let rest = header(frame, area, &format!("{count} {noun} changed"), has_focus);
+    let rest = header(
+        frame,
+        area,
+        &format!("{} changed", counted(count, "file")),
+        has_focus,
+    );
     // the files take what they need, up to half; the message gets the rest
     let files_height = (count as u16).min(rest.height / 2);
     let [files_area, rule, message_area] = Layout::vertical([
@@ -341,6 +336,7 @@ fn render_details(frame: &mut Frame, panel: &GitPanel, area: Rect) -> (Rect, usi
 mod tests {
     use super::*;
     use crate::git_panel::Divider;
+    use crate::popup::QueryInput;
     use crate::testing::{commit_all, git_repository, git_repository_with_remote};
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
@@ -356,9 +352,7 @@ mod tests {
             .draw(|frame| drawn = Some(render(frame, panel, frame.area())))
             .unwrap();
         let screen = terminal.backend().buffer();
-        let rows = (0..height)
-            .map(|y| (0..width).map(|x| screen[(x, y)].symbol()).collect())
-            .collect();
+        let rows = crate::testing::screen_rows(screen);
         (rows, drawn.unwrap())
     }
 
@@ -380,7 +374,6 @@ mod tests {
             "the name is cut here: {}",
             counted[0]
         );
-        crate::testing::clean_up_remote(&dir);
     }
 
     #[test]
@@ -398,7 +391,6 @@ mod tests {
         );
         let row = |x: u16| rows[2].chars().nth(usize::from(x)).unwrap();
         assert_eq!((row(31), row(94)), ('│', '│'));
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -426,7 +418,6 @@ mod tests {
         panel.drag_divider(Divider::Right, 128);
         let (rows, _) = drawn(&panel, 140, HEIGHT);
         assert!(rows[2].contains(&date), "they come back: {}", rows[2]);
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -440,7 +431,6 @@ mod tests {
             rows[4..].iter().any(|row| row.contains("tail")),
             "the message is not cut at the pane's edge: {rows:?}"
         );
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -465,7 +455,7 @@ mod tests {
             })
             .unwrap();
         let screen = terminal.backend().buffer();
-        let row = |y: u16| -> String { (0..width).map(|x| screen[(x, y)].symbol()).collect() };
+        let row = |y: u16| crate::testing::screen_row(screen, y);
         assert!(row(0).contains("Git Log"), "{}", row(0));
         assert!(row(1).contains("Branches") && row(1).contains("1 file changed"));
         assert!(row(2).contains("●─╮ main merge topic"), "{}", row(2));
@@ -484,7 +474,6 @@ mod tests {
             row(height - 4)
         );
         assert!(row(height - 4).contains("P Force"), "{}", row(height - 4));
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -514,6 +503,5 @@ mod tests {
         let screen = terminal.backend().buffer();
         // the typed x is just left of the cursor
         assert_eq!(screen[(cursor.x - 1, cursor.y)].symbol(), "x");
-        std::fs::remove_dir_all(dir).unwrap();
     }
 }

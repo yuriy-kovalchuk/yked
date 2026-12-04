@@ -293,7 +293,14 @@ Example: adding Lua. Replace `lua` / `Lua` with your language.
 - Drawing code only reads state. The exceptions: `View.viewport` and `center_cursor`
   are `Cell`s that drawing updates to keep the cursor visible, and `Editor.windows_area`
   records where the windows were drawn, so `Ctrl+W +` resizes by screen cells.
-- Colours are constants at the top of each `src/ui/*.rs` file; Darcula palette.
+- Colours: Darcula palette. Styles every popup shares (background, border, hints, titles)
+  are in `src/ui/theme.rs`; a file's own colours are constants at its top. Draw a popup's
+  box with `popup_frame` and place it with `popup_area` (`src/ui/mod.rs`); a typed field
+  with `input`.
+- A popup's typed query: implement `popup::QueryInput` (`edit_query`) and get typing,
+  `<BS>`, `Ctrl+W` and `Ctrl+U` from it.
+- Counts in text: `text::counted(3, "file")` gives `3 files`; moving in a list:
+  `text::moved_within`.
 - Mouse: `ScreenLayout` records where things were drawn; `target_at` turns a click into a
   `MouseTarget`. If you draw something clickable, record it there.
 - Test drawing with ratatui's `TestBackend`: see `screen()` and `layout_of()` in
@@ -318,11 +325,14 @@ assert_eq!(editor.layout().windows().len(), 2);
 ```
 
 - Session tests (tree, popups, focus, mouse) are in `src/session.rs`: `on_folder(name, keys)`
-  creates a temp project; `after_mouse(text, events)` replays mouse events.
-- Files on disk: create a folder under `std::env::temp_dir()` with the process id in its name,
-  and `remove_dir_all` it at the end. `canonicalize()` it before comparing paths with what yked
-  gives back: yked keeps canonical paths, and on macOS the temp folder is a symlink
-  (`/var/folders/…` where the real path is `/private/var/folders/…`).
+  creates a temp project, `on_repository(dir, buffer)` a session on a git repository;
+  `session.press("keys")` types keys; `after_mouse(text, events)` replays mouse events.
+- Files on disk: `testing::TempDir::new("name")` makes an empty folder under the temp folder
+  and deletes it when dropped, even when the test fails (keep it in a named variable, `_dir`
+  if unused: `_` drops it at once). Its path is already canonical, as yked keeps paths (on
+  macOS the temp folder is a symlink). `git_repository` and `git_repository_with_remote`
+  return one.
+- A drawn screen as text: `testing::screen_row(buffer, y)` and `screen_rows(buffer)`.
 - Name tests after the behaviour: `closing_a_tab_activates_its_neighbour`.
 
 ## 8. Before you say "done"

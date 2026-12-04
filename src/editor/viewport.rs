@@ -41,7 +41,7 @@ impl Editor {
     /// `Ctrl+D` / `Ctrl+U`: the view and the cursor move `lines` together; the view stops
     /// once the last line shows, the cursor at the first or last line.
     fn scroll_half_page(&mut self, down: bool, lines: usize, height: usize) {
-        let last = self.doc.buffer.line_count() - 1;
+        let last = self.doc.buffer.last_line();
         let line = self.view.cursor.pos.line;
         let mut viewport = self.view.viewport.get();
         if down {
@@ -59,7 +59,7 @@ impl Editor {
     /// down the window.
     fn put_cursor_line(&mut self, count: Option<usize>, rows: impl Fn(usize) -> usize) {
         if let Some(count) = count {
-            let line = (count.max(1) - 1).min(self.doc.buffer.line_count() - 1);
+            let line = (count.max(1) - 1).min(self.doc.buffer.last_line());
             self.keep_column_on(line);
         }
         let mut viewport = self.view.viewport.get();

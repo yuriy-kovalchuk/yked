@@ -6,7 +6,7 @@ mod paragraph;
 mod word;
 
 pub use find::{Find, FindKind};
-pub use word::WordKind;
+pub use word::{Class as WordClass, WordKind, class as word_class};
 
 use super::Mode;
 use super::search::Search;
@@ -91,7 +91,7 @@ impl Motion {
         let buffer = context.buffer;
         let steps = context.count.unwrap_or(1);
         let Position { line, col } = cursor.pos;
-        let last_line = buffer.line_count() - 1;
+        let last_line = buffer.last_line();
         let target = match self {
             Motion::Left => Position::new(line, col.saturating_sub(steps)),
             Motion::Right => Position::new(line, col.saturating_add(steps)),

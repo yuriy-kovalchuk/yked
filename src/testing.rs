@@ -1,5 +1,8 @@
 //! Test helpers: text with a `|` marking the cursor, and keys written in vim notation.
 
+use std::ops::Deref;
+use std::path::{Path, PathBuf};
+
 use ratatui::crossterm::event::{KeyCode, KeyModifiers};
 
 use crate::editor::Editor;
@@ -96,9 +99,7 @@ pub fn editor_after(buffer: Buffer, notation: &str) -> Editor {
 
 fn typed_into(editor: Editor, notation: &str) -> Editor {
     let mut session = Session::new(editor);
-    for key in keys(notation) {
-        session.handle_key(key);
-    }
+    session.press(notation);
     session.into_editor()
 }
 
@@ -113,13 +114,53 @@ pub fn assert_normal(cases: &[(&str, &str, &str)]) {
     }
 }
 
+/// A new, empty folder under the temp folder, deleted with all it holds when dropped (also
+/// when a test fails). Its path is canonical: on macOS the temp folder is a symlink. Not
+/// `AsRef<Path>` on purpose, so `remove_dir_all(dir)` on one doesn't compile.
+pub struct TempDir {
+    path: PathBuf,
+    /// Folders beside it that go with it (a test repository's remote).
+    siblings: Vec<PathBuf>,
+}
+
+impl TempDir {
+    /// `yked-{name}-{process id}`, emptied if an earlier run left it.
+    pub fn new(name: &str) -> Self {
+        let path = std::env::temp_dir().join(format!("yked-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(&path).unwrap();
+        Self {
+            path: path.canonicalize().unwrap(),
+            siblings: Vec::new(),
+        }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Deref for TempDir {
+    type Target = Path;
+
+    fn deref(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        for dir in std::iter::once(&self.path).chain(&self.siblings) {
+            // already gone is fine: some tests delete what they made
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+}
+
 /// A new git repository in a temp folder with `committed` committed. Git's settings are
 /// given here for the test only; the user's own (signing, hooks' identity) never apply.
-pub fn git_repository(name: &str, committed: &[(&str, &str)]) -> std::path::PathBuf {
-    let dir = std::env::temp_dir().join(format!("yked-git-{name}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    let dir = dir.canonicalize().unwrap();
+pub fn git_repository(name: &str, committed: &[(&str, &str)]) -> TempDir {
+    let dir = TempDir::new(&format!("git-{name}"));
     let git = |args: &[&str]| {
         let mut all = vec![
             "-c",
@@ -130,7 +171,7 @@ pub fn git_repository(name: &str, committed: &[(&str, &str)]) -> std::path::Path
             "commit.gpgsign=false",
         ];
         all.extend(args);
-        crate::git::run(&dir, &all).unwrap();
+        crate::git::run(dir.path(), &all).unwrap();
     };
     git(&["init", "-q", "-b", "main"]);
     with_identity(&dir);
@@ -146,7 +187,7 @@ pub fn git_repository(name: &str, committed: &[(&str, &str)]) -> std::path::Path
 }
 
 /// Commits every change to a tracked file in `dir`, with `message`.
-pub fn commit_all(dir: &std::path::Path, message: &str) {
+pub fn commit_all(dir: &Path, message: &str) {
     let identity = ["-c", "user.name=t", "-c", "user.email=t@example.com"];
     let mut args = identity.to_vec();
     args.extend(["-c", "commit.gpgsign=false", "commit", "-qam", message]);
@@ -154,8 +195,9 @@ pub fn commit_all(dir: &std::path::Path, message: &str) {
 }
 
 /// A repository pushed to a bare remote beside it, and a second clone of that remote
-/// ("someone else"), each with `a.txt` holding three lines.
-pub fn git_repository_with_remote(name: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+/// ("someone else"), each with `a.txt` holding three lines. The remote and the clone go
+/// when the repository's folder does.
+pub fn git_repository_with_remote(name: &str) -> (TempDir, PathBuf) {
     let identity = [
         "-c",
         "user.name=yked",
@@ -164,17 +206,18 @@ pub fn git_repository_with_remote(name: &str) -> (std::path::PathBuf, std::path:
         "-c",
         "commit.gpgsign=false",
     ];
-    let git = |dir: &std::path::Path, args: &[&str]| {
+    let git = |dir: &Path, args: &[&str]| {
         let mut all = identity.to_vec();
         all.extend(args);
         crate::git::run(dir, &all).unwrap();
     };
-    let mine = git_repository(name, &[("a.txt", "1\n2\n3\n")]);
+    let mut mine = git_repository(name, &[("a.txt", "1\n2\n3\n")]);
     let remote = mine.with_extension("remote.git");
     let theirs = mine.with_extension("theirs");
     for dir in [&remote, &theirs] {
         let _ = std::fs::remove_dir_all(dir);
     }
+    mine.siblings = vec![remote.clone(), theirs.clone()];
     let parent = mine.parent().unwrap();
     git(
         parent,
@@ -207,7 +250,7 @@ pub fn git_repository_with_remote(name: &str) -> (std::path::PathBuf, std::path:
 
 /// Gives the repository at `dir` its own author, so the commits yked makes in tests work on a
 /// machine with no git identity set up (a CI runner), and never sign.
-fn with_identity(dir: &std::path::Path) {
+fn with_identity(dir: &Path) {
     for (key, value) in [
         ("user.name", "yked"),
         ("user.email", "yked@example.com"),
@@ -217,13 +260,18 @@ fn with_identity(dir: &std::path::Path) {
     }
 }
 
-/// Removes what `git_repository_with_remote` made.
-pub fn clean_up_remote(mine: &std::path::Path) {
-    for dir in [
-        mine.to_path_buf(),
-        mine.with_extension("remote.git"),
-        mine.with_extension("theirs"),
-    ] {
-        let _ = std::fs::remove_dir_all(dir);
-    }
+/// Row `y` of a drawn test screen, as text.
+pub fn screen_row(screen: &ratatui::buffer::Buffer, y: u16) -> String {
+    let area = screen.area;
+    (area.x..area.right())
+        .map(|x| screen[(x, y)].symbol())
+        .collect()
+}
+
+/// Every row of a drawn test screen, as text.
+pub fn screen_rows(screen: &ratatui::buffer::Buffer) -> Vec<String> {
+    let area = screen.area;
+    (area.y..area.bottom())
+        .map(|y| screen_row(screen, y))
+        .collect()
 }

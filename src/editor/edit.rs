@@ -215,7 +215,7 @@ impl Editor {
         self.set_mode(Mode::Normal);
         let before = self.view.cursor.pos;
         let buffer = &mut self.doc.buffer;
-        let last = buffer.line_count() - 1;
+        let last = buffer.last_line();
         let joined = with.join("\n");
         let (start, end, text) = if lines.end <= last {
             // whole lines with their line breaks
@@ -253,8 +253,7 @@ impl Editor {
         }
         buffer.commit_change(before);
         self.doc.sync_syntax();
-        let line = lines.start.min(self.doc.buffer.line_count() - 1);
-        self.place_cursor(Position::new(line, 0));
+        self.place_cursor(Position::new(lines.start, 0));
     }
 }
 

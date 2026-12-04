@@ -8,6 +8,7 @@ use std::process::Stdio;
 use std::sync::mpsc::{self, Receiver, Sender};
 
 use super::{git, run};
+use crate::text::counted;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Operation {
@@ -156,7 +157,7 @@ fn update(root: &Path, progress: &Sender<Event>) -> Outcome {
     let count = commits_between(root, &before, "HEAD");
     Outcome::Done(match count {
         0 => "Update Project: already up to date".to_string(),
-        count => format!("Updated: {count} {} from {upstream}", commits(count)),
+        count => format!("Updated: {} from {upstream}", counted(count, "commit")),
     })
 }
 
@@ -190,7 +191,7 @@ fn push(root: &Path, progress: &Sender<Event>, force: bool) -> Outcome {
         Err(error) => Outcome::Failed(format!("{what}: {}", explain(&error))),
         Ok(_) if is_new => Outcome::Done(format!("Pushed '{branch}' to {target}")),
         Ok(_) if count == 0 => Outcome::Done(format!("{what}: everything is up to date")),
-        Ok(_) => Outcome::Done(format!("Pushed {count} {} to {target}", commits(count))),
+        Ok(_) => Outcome::Done(format!("Pushed {} to {target}", counted(count, "commit"))),
     }
 }
 
@@ -318,7 +319,7 @@ fn fetch(root: &Path, progress: &Sender<Event>) -> Outcome {
         Ok(_) => Outcome::Done(match upstream(root) {
             Some(upstream) => match commits_between(root, "HEAD", &upstream) {
                 0 => "Fetched: up to date".to_string(),
-                count => format!("Fetched: {count} new {} on {upstream}", commits(count)),
+                count => format!("Fetched: {} on {upstream}", counted(count, "new commit")),
             },
             None => "Fetched".to_string(),
         }),
@@ -423,16 +424,10 @@ fn commits_between(root: &Path, from: &str, to: &str) -> usize {
         .unwrap_or(0)
 }
 
-fn commits(count: usize) -> &'static str {
-    if count == 1 { "commit" } else { "commits" }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testing::{
-        clean_up_remote as clean_up, git_repository, git_repository_with_remote as with_remote,
-    };
+    use crate::testing::{git_repository, git_repository_with_remote as with_remote};
 
     const IDENTITY: [&str; 6] = [
         "-c",
@@ -476,7 +471,6 @@ mod tests {
             Outcome::Done("Tags sent to 'origin'".into())
         );
         assert_eq!(git_in(&bare, &["tag", "-l"]).trim(), "v1");
-        clean_up(&mine);
     }
 
     #[test]
@@ -515,7 +509,6 @@ mod tests {
             prune_remote(&mine, "origin").wait(),
             Outcome::Done("Pruned 'origin': gone branches forgotten".into())
         );
-        clean_up(&mine);
     }
 
     #[test]
@@ -543,7 +536,6 @@ mod tests {
             task(&mine, Operation::Update),
             Outcome::Done("Update Project: already up to date".into())
         );
-        clean_up(&mine);
     }
 
     #[test]
@@ -557,7 +549,6 @@ mod tests {
             task(&mine, Operation::Update),
             Outcome::Conflicts(_)
         ));
-        clean_up(&mine);
     }
 
     #[test]
@@ -596,7 +587,6 @@ mod tests {
             panic!("rejected");
         };
         assert!(reason.starts_with("Push rejected"), "{reason}");
-        clean_up(&mine);
     }
 
     #[test]
@@ -630,7 +620,6 @@ mod tests {
         let subjects = git_in(&bare, &["log", "--format=%s"]);
         assert!(subjects.contains("mine"), "{subjects}");
         assert!(!subjects.contains("theirs"), "{subjects}");
-        clean_up(&mine);
     }
 
     #[test]
@@ -646,6 +635,5 @@ mod tests {
             task(&dir, Operation::Push),
             Outcome::Failed("Push: the repository has no remote".into())
         );
-        std::fs::remove_dir_all(dir).unwrap();
     }
 }

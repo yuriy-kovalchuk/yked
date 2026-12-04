@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
 use std::time::Duration;
 
+use crate::text::moved_within;
 use notify_debouncer_mini::notify::{RecommendedWatcher, RecursiveMode};
 use notify_debouncer_mini::{DebounceEventResult, Debouncer, new_debouncer};
 
@@ -175,8 +176,7 @@ impl ProjectTree {
 
     /// Moves the selection by `rows`, stopping at either end.
     pub fn move_by(&mut self, rows: isize) {
-        let last = self.entries.len().saturating_sub(1);
-        self.selected = self.selected.saturating_add_signed(rows).min(last);
+        self.selected = moved_within(self.selected, rows, self.entries.len());
     }
 
     pub fn selected_entry(&self) -> Option<&Entry> {
@@ -407,8 +407,8 @@ mod tests {
     use super::*;
 
     /// A folder with `src/main.rs`, `src/lib/`, `README.md`, `.git/` and `b.txt`.
-    fn sample(name: &str) -> PathBuf {
-        let root = std::env::temp_dir().join(format!("yked-project-{name}-{}", std::process::id()));
+    fn sample(name: &str) -> crate::testing::TempDir {
+        let root = crate::testing::TempDir::new(&format!("project-{name}"));
         std::fs::create_dir_all(root.join("src/lib")).unwrap();
         std::fs::create_dir_all(root.join(".git")).unwrap();
         for file in ["src/main.rs", "README.md", "b.txt"] {
@@ -446,7 +446,6 @@ mod tests {
         assert!(!tree.reveal(Path::new("/elsewhere/x")));
         assert!(!tree.reveal(&root.join("src/gone.rs")));
         assert_eq!(tree.selected(), 3, "the selection stays");
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -454,7 +453,6 @@ mod tests {
         let root = sample("order");
         let tree = ProjectTree::open(&root).unwrap();
         assert_eq!(rows(&tree), ["src", "b.txt", "README.md"]);
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -484,7 +482,6 @@ mod tests {
             ],
             "open folders stay open; .git is never shown"
         );
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -505,7 +502,6 @@ mod tests {
         assert_eq!(tree.selected(), 0);
         tree.close_selected();
         assert_eq!(rows(&tree), ["src", "b.txt", "README.md"]);
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -514,8 +510,7 @@ mod tests {
         let mut tree = ProjectTree::open(&root).unwrap();
         tree.select_last();
         let opened = tree.open_selected().unwrap().unwrap();
-        assert_eq!(opened, root.canonicalize().unwrap().join("README.md"));
-        std::fs::remove_dir_all(root).unwrap();
+        assert_eq!(opened, root.join("README.md"));
     }
 
     #[test]
@@ -526,7 +521,6 @@ mod tests {
         assert_eq!(tree.entries().len(), 5);
         tree.toggle_selected().unwrap();
         assert_eq!(tree.entries().len(), 3);
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -556,7 +550,6 @@ mod tests {
         std::fs::remove_file(root.join("src/new.rs")).unwrap();
         tree.reload().unwrap();
         assert_eq!(tree.selected(), 4);
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -579,7 +572,6 @@ mod tests {
         assert!(wait_for(&mut tree, "docs"), "{:?}", rows(&tree));
         std::fs::write(root.join("src/added.rs"), "").unwrap();
         assert!(wait_for(&mut tree, "added.rs"), "{:?}", rows(&tree));
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -590,6 +582,5 @@ mod tests {
         assert_eq!(tree.selected(), 0);
         tree.move_by(50);
         assert_eq!(tree.selected(), 2);
-        std::fs::remove_dir_all(root).unwrap();
     }
 }

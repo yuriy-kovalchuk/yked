@@ -36,7 +36,7 @@ pub fn range(buffer: &Buffer, line: usize, around: bool, count: usize) -> Range 
     } else {
         2 * (count - 1)
     };
-    let last_line = buffer.line_count() - 1;
+    let last_line = buffer.last_line();
     for _ in 0..extra_runs {
         if last == last_line {
             break;

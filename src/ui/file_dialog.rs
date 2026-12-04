@@ -21,6 +21,7 @@ pub fn render(frame: &mut Frame, dialog: &FileDialog, screen: Rect) -> (Rect, us
     let title = match dialog {
         FileDialog::New { .. } => " New File or Folder ",
         FileDialog::Rename { .. } => " Rename ",
+        FileDialog::Paste { .. } => " New name ",
         FileDialog::Delete { .. } => " Delete ",
         FileDialog::RollBack { .. } => " Roll Back ",
     };
@@ -35,6 +36,10 @@ pub fn render(frame: &mut Frame, dialog: &FileDialog, screen: Rect) -> (Rect, us
         FileDialog::Rename { text, .. } => {
             super::input(frame, header, " New name: ", text);
             " Enter: rename   Esc: cancel"
+        }
+        FileDialog::Paste { text, .. } => {
+            super::input(frame, header, " New name: ", text);
+            " Enter: paste   Esc: cancel"
         }
         FileDialog::Delete { shown, .. } => {
             let question = format!(" Delete {shown}? It can't be undone.");
@@ -82,6 +87,10 @@ mod tests {
 
         let rows = drawn(&FileDialog::rename(&root.join("b.txt")));
         assert!(rows[2].contains("New name: b.txt"), "{rows:#?}");
+
+        let rows = drawn(&FileDialog::paste(&root.join("notes.txt"), false, root));
+        assert!(rows[2].contains("New name: notes-new.txt"), "{rows:#?}");
+        assert!(rows[3].contains("Enter: paste"), "{rows:#?}");
 
         let rows = drawn(&FileDialog::delete(&root.join("docs"), root));
         assert!(

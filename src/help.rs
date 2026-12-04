@@ -758,6 +758,15 @@ pub const SECTIONS: &[Section] = &[
                 "delete the selected file or folder (asks first; it can't be undone)",
             ),
             entry(
+                &["y"],
+                "copy the selected file or folder (until pasted or copied over)",
+            ),
+            entry(&["x"], "cut the selected file or folder, to move it with p"),
+            entry(
+                &["p"],
+                "paste the copied or cut item into the selected folder, or beside the selected file; a name already taken proposes one with -new",
+            ),
+            entry(
                 &["u"],
                 "read the folders again (files changed outside yked)",
             ),

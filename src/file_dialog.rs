@@ -22,6 +22,14 @@ pub enum FileDialog {
     },
     /// A new name for `path`, inside its folder; it starts as the name it has.
     Rename { path: PathBuf, text: String },
+    /// `p` where the name is taken: a new name for the item pasted into `folder`, starting
+    /// as the name with `-new` before its extension; a cut moves it, a copy keeps both.
+    Paste {
+        path: PathBuf,
+        is_cut: bool,
+        folder: PathBuf,
+        text: String,
+    },
     /// Delete `path`? Enter says yes.
     Delete { path: PathBuf, shown: String },
     /// Roll `change` back to the last commit, in the repository at `root`? Enter says yes.
@@ -35,10 +43,24 @@ pub enum FileDialog {
 /// What the dialog asks the session to do.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Request {
-    Create { path: PathBuf, is_folder: bool },
-    Rename { from: PathBuf, to: PathBuf },
+    Create {
+        path: PathBuf,
+        is_folder: bool,
+    },
+    Rename {
+        from: PathBuf,
+        to: PathBuf,
+    },
+    /// Copies `from` to `to`: a file, or a folder with everything inside it.
+    Copy {
+        from: PathBuf,
+        to: PathBuf,
+    },
     Delete(PathBuf),
-    RollBack { root: PathBuf, change: Change },
+    RollBack {
+        root: PathBuf,
+        change: Change,
+    },
 }
 
 impl FileDialog {
@@ -57,6 +79,17 @@ impl FileDialog {
         FileDialog::Rename {
             path: path.to_path_buf(),
             text: name.into_owned(),
+        }
+    }
+
+    /// `p` onto a name already taken: a new name for `path` pasted into `folder`, proposed
+    /// as the name with `-new` before its extension.
+    pub fn paste(path: &Path, is_cut: bool, folder: &Path) -> Self {
+        FileDialog::Paste {
+            path: path.to_path_buf(),
+            is_cut,
+            folder: folder.to_path_buf(),
+            text: proposed_paste_name(path),
         }
     }
 
@@ -82,14 +115,18 @@ impl FileDialog {
     #[cfg(test)]
     pub fn text(&self) -> Option<&str> {
         match self {
-            FileDialog::New { text, .. } | FileDialog::Rename { text, .. } => Some(text),
+            FileDialog::New { text, .. }
+            | FileDialog::Rename { text, .. }
+            | FileDialog::Paste { text, .. } => Some(text),
             FileDialog::Delete { .. } | FileDialog::RollBack { .. } => None,
         }
     }
 
     fn text_mut(&mut self) -> Option<&mut String> {
         match self {
-            FileDialog::New { text, .. } | FileDialog::Rename { text, .. } => Some(text),
+            FileDialog::New { text, .. }
+            | FileDialog::Rename { text, .. }
+            | FileDialog::Paste { text, .. } => Some(text),
             FileDialog::Delete { .. } | FileDialog::RollBack { .. } => None,
         }
     }
@@ -110,6 +147,28 @@ impl FileDialog {
                 (!name.is_empty()).then(|| Request::Rename {
                     from: path.clone(),
                     to: folder.join(name),
+                })
+            }
+            FileDialog::Paste {
+                path,
+                is_cut,
+                folder,
+                text,
+            } => {
+                let name = text.trim();
+                (!name.is_empty()).then(|| {
+                    let to = folder.join(name);
+                    if *is_cut {
+                        Request::Rename {
+                            from: path.clone(),
+                            to,
+                        }
+                    } else {
+                        Request::Copy {
+                            from: path.clone(),
+                            to,
+                        }
+                    }
                 })
             }
             FileDialog::Delete { path, .. } => Some(Request::Delete(path.clone())),
@@ -143,6 +202,7 @@ impl Request {
                 }
                 fs::rename(from, to)
             }
+            Request::Copy { from, to } => copy_path(from, to),
             Request::Delete(path) => {
                 // a link goes, not what it points to
                 if fs::symlink_metadata(path)?.is_dir() {
@@ -158,6 +218,22 @@ impl Request {
     }
 }
 
+/// Copies `from` to `to`, a folder with everything inside it; `to` must not exist, so a
+/// copy half-made only happens when something fails midway.
+fn copy_path(from: &Path, to: &Path) -> io::Result<()> {
+    taken(to)?;
+    if fs::symlink_metadata(from)?.is_dir() {
+        fs::create_dir(to)?;
+        for entry in fs::read_dir(from)? {
+            let entry = entry?;
+            copy_path(&entry.path(), &to.join(entry.file_name()))?;
+        }
+    } else {
+        fs::copy(from, to)?;
+    }
+    Ok(())
+}
+
 /// An error when something is at `path` already.
 fn taken(path: &Path) -> io::Result<()> {
     if fs::symlink_metadata(path).is_ok() {
@@ -168,6 +244,16 @@ fn taken(path: &Path) -> io::Result<()> {
         ));
     }
     Ok(())
+}
+
+/// The name proposed when pasting onto a taken one: `notes.txt` becomes `notes-new.txt`,
+/// a folder `docs` becomes `docs-new`.
+fn proposed_paste_name(path: &Path) -> String {
+    let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+    match path.extension() {
+        Some(ext) => format!("{stem}-new.{}", ext.to_string_lossy()),
+        None => format!("{stem}-new"),
+    }
 }
 
 /// `path` from the project's `root`, as the dialog shows it; the root itself is `.`.
@@ -254,6 +340,73 @@ mod tests {
         typed(dialog, "notes/c.md").open().unwrap().run().unwrap();
         assert_eq!(fs::read_to_string(dir.join("notes/c.md")).unwrap(), "a");
         assert!(!dir.join("a.txt").exists());
+    }
+
+    #[test]
+    fn copying_takes_a_folder_with_everything_in_it_and_never_replaces() {
+        let dir = temp("copy");
+        fs::create_dir_all(dir.join("old/deep")).unwrap();
+        fs::write(dir.join("old/deep/x.txt"), "x").unwrap();
+        fs::write(dir.join("a.txt"), "a").unwrap();
+
+        Request::Copy {
+            from: dir.join("old"),
+            to: dir.join("new"),
+        }
+        .run()
+        .unwrap();
+        assert_eq!(fs::read_to_string(dir.join("new/deep/x.txt")).unwrap(), "x");
+        assert!(dir.join("old/deep/x.txt").is_file(), "the copy is kept");
+
+        Request::Copy {
+            from: dir.join("a.txt"),
+            to: dir.join("b.txt"),
+        }
+        .run()
+        .unwrap();
+        assert_eq!(fs::read_to_string(dir.join("b.txt")).unwrap(), "a");
+        let error = Request::Copy {
+            from: dir.join("a.txt"),
+            to: dir.join("b.txt"),
+        }
+        .run()
+        .unwrap_err();
+        assert_eq!(error.to_string(), "'b.txt' already exists");
+    }
+
+    #[test]
+    fn pasting_onto_a_taken_name_proposes_one_with_new() {
+        let dir = temp("paste");
+        fs::write(dir.join("notes.txt"), "a").unwrap();
+
+        let dialog = FileDialog::paste(&dir.join("notes.txt"), false, &dir);
+        assert_eq!(dialog.text(), Some("notes-new.txt"));
+        assert_eq!(
+            dialog.open(),
+            Some(Request::Copy {
+                from: dir.join("notes.txt"),
+                to: dir.join("notes-new.txt"),
+            })
+        );
+        dialog.open().unwrap().run().unwrap();
+        assert_eq!(fs::read_to_string(dir.join("notes-new.txt")).unwrap(), "a");
+        assert!(dir.join("notes.txt").is_file(), "a copy keeps the original");
+
+        // a cut moves it; a typed name wins over the proposal
+        let dialog = FileDialog::paste(&dir.join("notes.txt"), true, &dir);
+        typed(dialog, "kept.txt").open().unwrap().run().unwrap();
+        assert!(!dir.join("notes.txt").exists());
+        assert_eq!(fs::read_to_string(dir.join("kept.txt")).unwrap(), "a");
+
+        // folders and dotfiles: the -new goes before the extension
+        assert_eq!(
+            FileDialog::paste(&dir.join("docs"), false, &dir).text(),
+            Some("docs-new")
+        );
+        assert_eq!(
+            FileDialog::paste(&dir.join(".env"), false, &dir).text(),
+            Some(".env-new")
+        );
     }
 
     #[test]

@@ -23,6 +23,10 @@ pub struct Entry {
     /// How many folders deep below the root.
     pub depth: usize,
     pub kind: EntryKind,
+    /// Only in the tree because `H` shows hidden files.
+    pub is_hidden: bool,
+    /// Only in the tree because `I` shows git-ignored files.
+    pub is_ignored: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -70,6 +74,9 @@ pub struct ProjectTree {
     /// when the system can't watch files (the tree then stays as read).
     watch: Option<Watch>,
     filter: FileFilter,
+    /// What `y` copied or `x` cut, to paste with `p`: its path, and whether it was cut
+    /// (moved) rather than copied.
+    clipboard: Option<(PathBuf, bool)>,
 }
 
 /// The folders the tree shows (the root and every open folder), each watched on its own, so
@@ -120,7 +127,7 @@ impl ProjectTree {
     pub fn open(root: &Path) -> io::Result<Self> {
         let root = root.canonicalize()?;
         let filter = FileFilter::default();
-        let entries = read_folder(&root, 0, filter)?;
+        let entries = read_folder(&root, &root, 0, filter)?;
         let mut tree = Self {
             root,
             entries,
@@ -129,6 +136,7 @@ impl ProjectTree {
             width: DEFAULT_WIDTH,
             watch: Watch::start(),
             filter,
+            clipboard: None,
         };
         tree.follow_shown_folders();
         Ok(tree)
@@ -181,6 +189,20 @@ impl ProjectTree {
 
     pub fn selected_entry(&self) -> Option<&Entry> {
         self.entries.get(self.selected)
+    }
+
+    /// The item `y` copied or `x` cut, to paste with `p`: its path, and whether it was cut
+    /// (moved) rather than copied.
+    pub fn clipboard(&self) -> Option<(&Path, bool)> {
+        self.clipboard
+            .as_ref()
+            .map(|(path, is_cut)| (path.as_path(), *is_cut))
+    }
+
+    /// `y` / `x` remember what `p` pastes; None once it has been pasted (or the paste
+    /// cancelled), so the highlight goes away.
+    pub fn set_clipboard(&mut self, item: Option<(PathBuf, bool)>) {
+        self.clipboard = item;
     }
 
     /// Where `a` makes a new file: the selected folder, or the folder holding the selected
@@ -305,12 +327,13 @@ impl ProjectTree {
             .entries
             .get(self.selected)
             .map(|entry| entry.path.clone());
-        let mut entries = read_folder(&self.root, 0, self.filter)?;
+        let mut entries = read_folder(&self.root, &self.root, 0, self.filter)?;
         let mut row = 0;
         while row < entries.len() {
             let entry = &entries[row];
             if open.contains(&entry.path)
-                && let Ok(children) = read_folder(&entry.path, entry.depth + 1, self.filter)
+                && let Ok(children) =
+                    read_folder(&self.root, &entry.path, entry.depth + 1, self.filter)
             {
                 entries[row].kind = EntryKind::Folder { is_expanded: true };
                 entries.splice(row + 1..row + 1, children);
@@ -346,7 +369,7 @@ impl ProjectTree {
 
     fn expand(&mut self, row: usize) -> io::Result<()> {
         let entry = &self.entries[row];
-        let children = read_folder(&entry.path, entry.depth + 1, self.filter)?;
+        let children = read_folder(&self.root, &entry.path, entry.depth + 1, self.filter)?;
         self.entries[row].kind = EntryKind::Folder { is_expanded: true };
         self.entries.splice(row + 1..row + 1, children);
         self.follow_shown_folders();
@@ -371,10 +394,31 @@ impl ProjectTree {
 }
 
 /// A folder's contents that `filter` lets through: folders first, then files, each by name
-/// ignoring case.
-fn read_folder(folder: &Path, depth: usize, filter: FileFilter) -> io::Result<Vec<Entry>> {
+/// ignoring case. Entries the filter only lets through because `H` / `I` are on are marked.
+fn read_folder(
+    root: &Path,
+    folder: &Path,
+    depth: usize,
+    filter: FileFilter,
+) -> io::Result<Vec<Entry>> {
     // a folder that can't be read is an error, not an empty folder
     std::fs::read_dir(folder)?;
+    // what the filter shows with `I` off: what is missing from that walk is git-ignored
+    let plain: HashSet<PathBuf> = if filter.shows_ignored {
+        FileFilter {
+            shows_ignored: false,
+            ..filter
+        }
+        .walk(folder)
+        .max_depth(Some(1))
+        .build()
+        .flatten()
+        .filter(|item| item.depth() == 1)
+        .map(|item| item.into_path())
+        .collect()
+    } else {
+        HashSet::new()
+    };
     let mut entries: Vec<Entry> = filter
         .walk(folder)
         .max_depth(Some(1))
@@ -390,16 +434,29 @@ fn read_folder(folder: &Path, depth: usize, filter: FileFilter) -> io::Result<Ve
             } else {
                 EntryKind::File
             };
+            let is_hidden = is_hidden(root, &path);
+            let is_ignored = filter.shows_ignored && !is_hidden && !plain.contains(&path);
             Entry {
                 path,
                 name,
                 depth,
                 kind,
+                is_hidden,
+                is_ignored,
             }
         })
         .collect();
     entries.sort_by_key(|entry| (entry.kind == EntryKind::File, entry.name.to_lowercase()));
     Ok(entries)
+}
+
+/// Whether `path` sits under the root behind a folder or file whose name starts with a dot.
+fn is_hidden(root: &Path, path: &Path) -> bool {
+    path.strip_prefix(root).is_ok_and(|relative| {
+        relative
+            .components()
+            .any(|part| part.as_os_str().to_string_lossy().starts_with('.'))
+    })
 }
 
 #[cfg(test)]
@@ -422,6 +479,44 @@ mod tests {
             .iter()
             .map(|entry| format!("{}{}", "  ".repeat(entry.depth), entry.name))
             .collect()
+    }
+
+    #[test]
+    fn hidden_and_ignored_entries_are_marked_when_shown() {
+        let root = sample("marks");
+        std::fs::write(root.join(".env"), "").unwrap();
+        std::fs::create_dir_all(root.join(".config")).unwrap();
+        std::fs::write(root.join(".config/app.conf"), "").unwrap();
+        std::fs::write(root.join(".gitignore"), "build/\n").unwrap();
+        std::fs::create_dir_all(root.join("build")).unwrap();
+
+        let mut tree = ProjectTree::open(&root).unwrap();
+        fn entry<'a>(tree: &'a ProjectTree, name: &str) -> &'a Entry {
+            tree.entries()
+                .iter()
+                .find(|entry| entry.name == name)
+                .unwrap_or_else(|| panic!("{name} is in the tree: {}", rows(tree).join(", ")))
+        }
+        // left out at first
+        assert!(!rows(&tree).iter().any(|row| row.contains(".env")));
+
+        tree.set_filter(FileFilter {
+            shows_hidden: true,
+            shows_ignored: true,
+        })
+        .unwrap();
+        assert!(entry(&tree, ".env").is_hidden);
+        assert!(entry(&tree, ".config").is_hidden);
+        // inside a hidden folder too, once it is opened
+        assert!(tree.reveal(&root.join(".config/app.conf")));
+        assert!(entry(&tree, "app.conf").is_hidden);
+        assert!(entry(&tree, "build").is_ignored);
+        assert!(!entry(&tree, "build").is_hidden);
+        let plain = entry(&tree, "README.md");
+        assert!(!plain.is_hidden && !plain.is_ignored);
+        // hidden wins where a file is both
+        assert!(entry(&tree, ".gitignore").is_hidden);
+        assert!(!entry(&tree, ".gitignore").is_ignored);
     }
 
     #[test]

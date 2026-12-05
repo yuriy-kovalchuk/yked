@@ -7,6 +7,8 @@ refuses a tag with no section or an empty one rather than publishing notes nobod
 
 ## [Unreleased]
 
+## [0.1.0-alpha.3] - 2026-12-05
+
 ### Added
 
 - **Scrolling**: `Ctrl+D` / `Ctrl+U`, `Ctrl+F` / `Ctrl+B`, `Ctrl+E` / `Ctrl+Y`, `zz` / `zt` / `zb`.
@@ -16,6 +18,13 @@ refuses a tag with no section or an empty one rather than publishing notes nobod
 - **Case operators**: `gu` / `gU` / `g~` (`gUiw`, `guu`), `u` / `U` in Visual mode.
 - **Jump list**: `Ctrl+O` goes back to where `G`, a search, `%`, `:42` or opening a file came
   from, `Ctrl+I` (or `<Tab>` outside Markdown) forward again.
+- **Copy, cut and paste in the Project tree**: `y` copies the selected file or folder, `x` cuts
+  it, `p` pastes into the selected folder or beside the selected file; the waiting item stays
+  highlighted, and a taken name proposes one with `-new`.
+- **A cursor in every popup's input**: `<Left>` / `<Right>` / `<Home>` / `<End>` move through
+  the typed text and typing inserts there, in the file dialogs, Git Branches, the help filter,
+  Search Everywhere, Find / Replace in Files and the Git panel; long inputs scroll to keep it
+  in sight.
 
 ### Changed
 
@@ -27,6 +36,8 @@ refuses a tag with no section or an empty one rather than publishing notes nobod
   folder after each file's name is gone, the tree shows it.
 - **Hidden and git-ignored files are left out** of the Project tree, Search Everywhere and
   Find in Files, as in LazyVim; `H` / `I` in the Project tree take them in (`.env`, `target/`).
+- **The empty window's tips show in two columns**: the Project tree's keys beside the ones that
+  work everywhere, stacked in a narrow window; they left the Project panel's foot.
 
 ### Fixed
 
@@ -173,6 +184,7 @@ executable and put it on your `PATH`. Check it against `SHA256SUMS`, or its `.si
 bundle with `cosign verify-blob`. On macOS the binary is not notarized yet: after downloading
 it with a browser, run `xattr -d com.apple.quarantine yked-aarch64-apple-darwin-*` once.
 
-[Unreleased]: https://github.com/yuriy-kovalchuk/yked/compare/v0.1.0-alpha.2...HEAD
+[Unreleased]: https://github.com/yuriy-kovalchuk/yked/compare/v0.1.0-alpha.3...HEAD
+[0.1.0-alpha.3]: https://github.com/yuriy-kovalchuk/yked/releases/tag/v0.1.0-alpha.3
 [0.1.0-alpha.2]: https://github.com/yuriy-kovalchuk/yked/releases/tag/v0.1.0-alpha.2
 [0.1.0-alpha.1]: https://github.com/yuriy-kovalchuk/yked/releases/tag/v0.1.0-alpha.1

@@ -6,8 +6,10 @@
 mod bindings;
 pub mod comment;
 pub mod ex;
+pub mod format;
 pub mod indent;
 mod motion;
+pub mod number;
 mod operator;
 pub mod register;
 mod scan;
@@ -15,7 +17,7 @@ pub mod search;
 mod text_object;
 
 pub use bindings::{LEADER, default_keymap};
-pub use motion::{Find, FindKind, Motion, MotionContext, WordKind, first_non_blank};
+pub use motion::{Find, FindKind, Motion, MotionContext, WordKind, first_non_blank, word_class};
 pub use operator::{Operator, Range};
 pub use text_object::{BracketKind, QuoteKind, TextObject};
 
@@ -26,12 +28,17 @@ pub enum Mode {
     #[default]
     Normal,
     Insert,
+    /// Typing over the text (`R`): each char typed takes the place of the one under the
+    /// cursor.
+    Replace,
     /// Typing a `:` command on the bottom line.
     Command,
     /// Selecting chars (`v`).
     Visual,
     /// Selecting whole lines (`V`).
     VisualLine,
+    /// Selecting a rectangle (`Ctrl+V`).
+    VisualBlock,
     /// Only a keymap layer: the keys typed after an operator (`iw` in `diw`). The editor
     /// itself is never in this mode.
     OperatorPending,
@@ -61,9 +68,11 @@ impl Mode {
         match self {
             Mode::Normal => "NORMAL",
             Mode::Insert => "INSERT",
+            Mode::Replace => "REPLACE",
             Mode::Command => "COMMAND",
             Mode::Visual => "VISUAL",
             Mode::VisualLine => "V-LINE",
+            Mode::VisualBlock => "V-BLOCK",
             Mode::OperatorPending => "O-PENDING",
             Mode::ProjectTree => "PROJECT",
             Mode::Popup => "SEARCH",
@@ -78,7 +87,7 @@ impl Mode {
     }
 
     pub fn is_visual(self) -> bool {
-        matches!(self, Mode::Visual | Mode::VisualLine)
+        matches!(self, Mode::Visual | Mode::VisualLine | Mode::VisualBlock)
     }
 
     /// Whether digits typed before a command are a count (in Insert mode they are text).
@@ -88,6 +97,7 @@ impl Mode {
             Mode::Normal
                 | Mode::Visual
                 | Mode::VisualLine
+                | Mode::VisualBlock
                 | Mode::ProjectTree
                 | Mode::CommitFiles
                 | Mode::DiffView
@@ -101,13 +111,24 @@ impl Mode {
     pub fn types_text(self) -> bool {
         matches!(
             self,
-            Mode::Insert | Mode::Command | Mode::Popup | Mode::CommitMessage | Mode::GitFilter
+            Mode::Insert
+                | Mode::Replace
+                | Mode::Command
+                | Mode::Popup
+                | Mode::CommitMessage
+                | Mode::GitFilter
         )
     }
 
-    /// Insert mode can sit after the last char of a line; other modes stay on a char.
+    /// Whether keys type into the buffer: Insert and Replace mode, which end the same way.
+    pub fn is_typing(self) -> bool {
+        matches!(self, Mode::Insert | Mode::Replace)
+    }
+
+    /// Insert and Replace mode can sit after the last char of a line; other modes stay on
+    /// a char.
     fn allows_cursor_past_end(self) -> bool {
-        self == Mode::Insert
+        self.is_typing()
     }
 }
 

@@ -120,6 +120,102 @@ struct Found<'a> {
     name: &'a str,
 }
 
+/// Whether a node of `kind` folds, in any of yked's grammars: the parts of code with a body
+/// or items (`block`, `function_item`, `if_statement`, `array`, `object`, `section` ...).
+fn folds(kind: &str) -> bool {
+    const WORDS: [&str; 30] = [
+        "block",
+        "body",
+        "function",
+        "method",
+        "closure",
+        "lambda",
+        "class",
+        "struct",
+        "enum",
+        "trait",
+        "impl",
+        "interface",
+        "mod",
+        "namespace",
+        "object",
+        "array",
+        "list",
+        "table",
+        "if",
+        "for",
+        "while",
+        "loop",
+        "match",
+        "switch",
+        "case",
+        "try",
+        "call",
+        "declaration",
+        "element",
+        "section",
+    ];
+    WORDS.iter().any(|word| kind.contains(word))
+}
+
+/// What `if` / `af` and `ic` / `ac` take, found by the syntax tree's node kinds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SyntaxObject {
+    Function,
+    Class,
+}
+
+impl SyntaxObject {
+    /// Whether a node of `kind` is one, in any of yked's grammars (`function_item`,
+    /// `method_definition`, `arrow_function`, `class_declaration`, `impl_item` ...).
+    fn is(self, kind: &str) -> bool {
+        let (names, not): (&[&str], &[&str]) = match self {
+            SyntaxObject::Function => (
+                &["function", "method", "closure", "lambda", "func_literal"],
+                &[
+                    "call",
+                    "signature",
+                    "type",
+                    "parameter",
+                    "modifier",
+                    "name",
+                    "body",
+                    "declarator",
+                    "argument",
+                    "invocation",
+                    "reference",
+                    "spec",
+                    "elem",
+                ],
+            ),
+            SyntaxObject::Class if kind == "type_declaration" => return true,
+            SyntaxObject::Class => (
+                &[
+                    "class",
+                    "struct",
+                    "enum",
+                    "trait",
+                    "impl_item",
+                    "interface",
+                    "union",
+                ],
+                &[
+                    "body",
+                    "heritage",
+                    "name",
+                    "field",
+                    "variant",
+                    "expression",
+                    "pattern",
+                    "_type",
+                    "identifier",
+                ],
+            ),
+        };
+        names.iter().any(|name| kind.contains(name)) && !not.iter().any(|word| kind.contains(word))
+    }
+}
+
 pub struct Syntax {
     root: Arc<Grammar>,
     parser: Parser,
@@ -151,6 +247,107 @@ impl Syntax {
         };
         syntax.tree = syntax.parse(buffer);
         Ok(syntax)
+    }
+
+    /// The named nodes around `pos`, the smallest first, each span once: what `S` labels.
+    pub fn nodes_around(&self, buffer: &Buffer, pos: Position) -> Vec<(Position, Position)> {
+        let Some(tree) = &self.tree else {
+            return Vec::new();
+        };
+        let byte = buffer.position_to_byte(pos);
+        let mut node = tree.root_node().named_descendant_for_byte_range(byte, byte);
+        let mut spans: Vec<Range<usize>> = Vec::new();
+        while let Some(found) = node {
+            let bytes = found.byte_range();
+            if !bytes.is_empty() && spans.last() != Some(&bytes) {
+                spans.push(bytes);
+            }
+            node = found.parent();
+        }
+        spans
+            .into_iter()
+            .map(|bytes| {
+                let start = buffer.byte_to_position(bytes.start);
+                (start, buffer.byte_to_position(bytes.end))
+            })
+            .collect()
+    }
+
+    /// `object` around `pos` (the `count`th out), or else the next one after it, as mini.ai
+    /// searches: the whole node (`around`), or its body without the braces.
+    pub fn object(
+        &self,
+        buffer: &Buffer,
+        object: SyntaxObject,
+        pos: Position,
+        around: bool,
+        count: usize,
+    ) -> Option<(Position, Position)> {
+        let tree = self.tree.as_ref()?;
+        let byte = buffer.position_to_byte(pos);
+        let root = tree.root_node();
+        // the char under the cursor: a zero-width range at a node's start can give its parent
+        let end = (byte + 1).min(root.end_byte());
+        let mut node = root.descendant_for_byte_range(byte, end);
+        let mut covering = Vec::new();
+        while let Some(found) = node {
+            if found.is_named() && object.is(found.kind()) {
+                covering.push(found);
+            }
+            node = found.parent();
+        }
+        let found = match covering.get(count.max(1) - 1) {
+            Some(&found) => found,
+            None => next_node(root, byte, object)?,
+        };
+        let bytes = if around {
+            found.byte_range()
+        } else {
+            body_inside(found)?
+        };
+        let start = buffer.byte_to_position(bytes.start);
+        Some((start, buffer.byte_to_position(bytes.end)))
+    }
+
+    /// The lines a fold can cover, first and last, outer ones first: every node of a kind that
+    /// folds (a block, a function, a list ...) spanning two lines or more, its closing line
+    /// included, as Neovim's tree-sitter folds. Nodes on the same lines give one fold.
+    pub fn fold_ranges(&self) -> Vec<(usize, usize)> {
+        let Some(tree) = &self.tree else {
+            return Vec::new();
+        };
+        let mut ranges = Vec::new();
+        let mut cursor = tree.walk();
+        // depth first, without the root (the whole file)
+        let mut entered = cursor.goto_first_child();
+        while entered {
+            let node = cursor.node();
+            let (start, end) = (node.start_position(), node.end_position());
+            // a node that ends at a line's start ends on the line before
+            let last = if end.column == 0 {
+                end.row.saturating_sub(1)
+            } else {
+                end.row
+            };
+            if node.is_named() && last > start.row && folds(node.kind()) {
+                ranges.push((start.row, last));
+            }
+            if cursor.goto_first_child() {
+                continue;
+            }
+            entered = loop {
+                if cursor.goto_next_sibling() {
+                    break true;
+                }
+                if !cursor.goto_parent() || cursor.depth() == 0 {
+                    break false;
+                }
+            };
+        }
+        // outer first: by first line, then the longest
+        ranges.sort_by_key(|&(start, end)| (start, std::cmp::Reverse(end)));
+        ranges.dedup();
+        ranges
     }
 
     pub fn language_name(&self) -> &'static str {
@@ -341,6 +538,42 @@ fn input_edit(change: &TextChange) -> InputEdit {
         old_end_position: point(change.old_end_point),
         new_end_position: point(change.new_end_point),
     }
+}
+
+/// The first node of `object`'s kind starting after `byte`, in the order of the text.
+fn next_node(node: Node, byte: usize, object: SyntaxObject) -> Option<Node> {
+    if node.start_byte() > byte && node.is_named() && object.is(node.kind()) {
+        return Some(node);
+    }
+    let mut cursor = node.walk();
+    let children: Vec<Node> = node.children(&mut cursor).collect();
+    children
+        .into_iter()
+        .filter(|child| child.end_byte() > byte)
+        .find_map(|child| next_node(child, byte, object))
+}
+
+/// A function's or class's body without its braces: from what follows `{` to what comes
+/// before `}` (an expression body whole); None when it is empty.
+fn body_inside(node: Node) -> Option<Range<usize>> {
+    let body = node.child_by_field_name("body")?;
+    let mut cursor = body.walk();
+    let mut parts: Vec<Node> = body.children(&mut cursor).collect();
+    let braced = parts.first().is_some_and(|first| first.kind() == "{");
+    let is_block = braced
+        || ["block", "body", "list"]
+            .iter()
+            .any(|word| body.kind().contains(word));
+    if !is_block {
+        return Some(body.byte_range());
+    }
+    if braced {
+        parts.remove(0);
+        if parts.last().is_some_and(|last| last.kind() == "}") {
+            parts.pop();
+        }
+    }
+    Some(parts.first()?.start_byte()..parts.last()?.end_byte())
 }
 
 #[cfg(test)]

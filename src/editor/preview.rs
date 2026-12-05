@@ -3,7 +3,9 @@
 
 use std::cell::{Cell, RefCell};
 
+use super::viewport::{SCROLL_OFF, margin};
 use super::{Editor, Flash};
+use crate::action::Scroll;
 use crate::editor::Direction;
 use crate::text::{Buffer, Cursor, Position};
 use crate::vim::register::Register;
@@ -91,7 +93,11 @@ impl Preview {
                 text.push('\n');
             }
         }
-        Some(Register { text, linewise })
+        Some(Register {
+            text,
+            linewise,
+            block: false,
+        })
     }
 }
 
@@ -205,6 +211,8 @@ impl Editor {
             count,
             last_find: self.last_find,
             search: self.search.as_ref(),
+            window: None,
+            mark: None,
         };
         let before = preview.cursor.get();
         let moved = motion.apply(Cursor::at(before), &context);
@@ -300,6 +308,49 @@ impl Editor {
         preview.selection = anchor.map(|anchor| (preview.clamped(anchor), false));
     }
 
+    /// The scroll keys on the page: `Ctrl+D` / `Ctrl+U` move the page and the cursor half a
+    /// window, `Ctrl+F` / `Ctrl+B` a window less two lines and `Ctrl+E` / `Ctrl+Y` a line;
+    /// `zt` / `zz` / `zb` put the cursor's line at the top, middle or bottom.
+    pub(super) fn preview_scroll_by_keys(
+        &mut self,
+        scroll: Scroll,
+        count: Option<usize>,
+        height: usize,
+    ) {
+        let Some(preview) = &self.view.preview else {
+            return;
+        };
+        let signed = |lines: usize, down: bool| {
+            let lines = lines as isize;
+            if down { lines } else { -lines }
+        };
+        let cursor = preview.cursor.get();
+        match scroll {
+            Scroll::HalfPage { down } => {
+                let lines = signed(count.unwrap_or(height / 2).max(1), down);
+                let last = preview.lines.borrow().len().saturating_sub(1);
+                let line = cursor.line.saturating_add_signed(lines).min(last);
+                preview
+                    .cursor
+                    .set(preview.clamped(Position::new(line, cursor.col)));
+                self.preview_scroll(lines, height);
+            }
+            Scroll::Page { down } => {
+                let page = height.saturating_sub(2).max(1) * count.unwrap_or(1);
+                self.preview_scroll(signed(page, down), height);
+            }
+            Scroll::Line { down } => self.preview_scroll(signed(count.unwrap_or(1), down), height),
+            Scroll::CursorToTop | Scroll::CursorToMiddle | Scroll::CursorToBottom => {
+                let above = match scroll {
+                    Scroll::CursorToTop => margin(SCROLL_OFF, height),
+                    Scroll::CursorToMiddle => height / 2,
+                    _ => height.saturating_sub(1 + margin(SCROLL_OFF, height)),
+                };
+                preview.top.set(cursor.line.saturating_sub(above));
+            }
+        }
+    }
+
     /// The mouse wheel in the preview: the page moves and the cursor stays on screen.
     pub(super) fn preview_scroll(&mut self, lines: isize, height: usize) {
         let Some(preview) = &mut self.view.preview else {
@@ -360,6 +411,29 @@ mod tests {
         type_keys(&mut text, "G<C-o><Tab>");
         assert!(!text.is_previewing());
         assert_eq!(text.cursor().pos, Position::new(1, 0));
+    }
+
+    #[test]
+    fn scroll_keys_move_the_page() {
+        let page: Vec<String> = (0..100).map(|n| format!("line {n}")).collect();
+        let page: Vec<&str> = page.iter().map(String::as_str).collect();
+        let top = |editor: &Editor| editor.view.preview.as_ref().unwrap().top.get();
+        let mut editor = previewing(&page);
+        type_keys(&mut editor, "<C-d>");
+        assert_eq!((cursor(&editor).line, top(&editor)), (10, 10));
+        type_keys(&mut editor, "<C-u>");
+        assert_eq!((cursor(&editor).line, top(&editor)), (0, 0));
+        type_keys(&mut editor, "3<C-d>");
+        assert_eq!((cursor(&editor).line, top(&editor)), (3, 3));
+        type_keys(&mut editor, "<C-f>");
+        // a window less two lines: the test's windows show 21
+        assert_eq!((cursor(&editor).line, top(&editor)), (22, 22));
+        type_keys(&mut editor, "<C-y>");
+        assert_eq!(top(&editor), 21);
+        type_keys(&mut editor, "zz");
+        assert_eq!(top(&editor), 12);
+        // the text's own view stays where it was
+        assert_eq!(editor.view().viewport.get().top, 0);
     }
 
     #[test]

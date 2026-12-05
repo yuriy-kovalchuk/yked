@@ -24,6 +24,13 @@ pub(super) struct JumpList {
 }
 
 impl JumpList {
+    /// Moves the jumps in document `doc` with `edits` made to it.
+    pub(super) fn follow(&mut self, doc: DocumentId, edits: &[crate::text::TextChange]) {
+        for jump in self.jumps.iter_mut().filter(|jump| jump.doc == doc) {
+            jump.pos = edits.iter().fold(jump.pos, |pos, edit| edit.follow(pos));
+        }
+    }
+
     /// Remembers `jump` as the newest; an older one on the same line goes, as in vim.
     fn push(&mut self, jump: Jump) {
         self.jumps
@@ -64,6 +71,7 @@ impl Editor {
         }
         let here = self.here();
         self.jumps_mut().push(here);
+        self.doc.context = Some(here.pos);
     }
 
     /// `Ctrl+O`: back to where the last jump came from, skipping files closed since.
@@ -83,6 +91,31 @@ impl Editor {
                 return;
             }
         }
+    }
+
+    /// `g;` (`older`) / `g,`: to the change before / after the one last gone to.
+    pub(super) fn change_list_jump(&mut self, older: bool) {
+        let doc = &mut self.doc;
+        if doc.changes.is_empty() {
+            self.status = Some("E664: changelist is empty".to_string());
+            return;
+        }
+        let index = if older {
+            doc.change_index.checked_sub(1)
+        } else {
+            Some(doc.change_index + 1).filter(|&next| next < doc.changes.len())
+        };
+        let Some(index) = index else {
+            self.status = Some(if older {
+                "E662: At start of changelist".to_string()
+            } else {
+                "E663: At end of changelist".to_string()
+            });
+            return;
+        };
+        doc.change_index = index;
+        let pos = doc.changes[index];
+        self.place_cursor(pos);
     }
 
     fn here(&self) -> Jump {

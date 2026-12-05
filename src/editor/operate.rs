@@ -2,6 +2,7 @@
 
 use super::edit::swap_case;
 use super::{Editor, Flash};
+use crate::action::PutStyle;
 use crate::text::{Cursor, Position};
 use crate::vim::register::Register;
 use crate::vim::{
@@ -16,7 +17,14 @@ impl Editor {
         count: Option<usize>,
         register: Option<char>,
     ) {
+        if let Motion::JumpLabels { nodes } = motion {
+            self.start_jump_labels(nodes, Some((operator, register)));
+            return;
+        }
         let motion = self.change_word_motion(operator, motion);
+        let Some(count) = self.rows_as_lines(motion, count) else {
+            return;
+        };
         let context = MotionContext {
             buffer: &self.doc.buffer,
             mode: self.mode,
@@ -24,10 +32,14 @@ impl Editor {
             count,
             last_find: self.last_find,
             search: self.search.as_ref(),
+            window: Some(self.window_lines()),
+            mark: self.mark_for(motion),
         };
         let Some(target) = motion.apply(self.view.cursor, &context) else {
-            if let Motion::SearchNext { .. } = motion {
-                self.report_search_failure();
+            match motion {
+                Motion::SearchNext { .. } => self.report_search_failure(),
+                Motion::ToMark { .. } => self.report_mark_not_set(),
+                _ => {}
             }
             return;
         };
@@ -43,8 +55,17 @@ impl Editor {
             kind,
             is_word_start,
         );
+        // lines in a closed fold are taken with all of it
+        let range = range.map(|range| match range {
+            Range::Lines { first, last } => {
+                let (first, last) = self.whole_folds(first, last);
+                Range::Lines { first, last }
+            }
+            range => range,
+        });
         if let Some(range) = range {
-            self.operate(operator, range, register);
+            let start = self.view.cursor.pos.min(target.pos);
+            self.operate(operator, range, register, start);
         }
     }
 
@@ -54,9 +75,14 @@ impl Editor {
         count: Option<usize>,
         register: Option<char>,
     ) {
-        let first = self.view.cursor.pos.line;
-        let last = (first + count.unwrap_or(1) - 1).min(self.doc.buffer.last_line());
-        self.operate(operator, Range::Lines { first, last }, register);
+        let line = self.view.cursor.pos.line;
+        // a closed fold counts as one line, and is taken whole
+        let last = self.line_rows_away(line, count.unwrap_or(1) as isize - 1);
+        let (first, last) = self.whole_folds(line, last);
+        // as vim's `_` motion: to the last line's first non-blank
+        let target = Position::new(last, first_non_blank(&self.doc.buffer, last));
+        let start = self.view.cursor.pos.min(target);
+        self.operate(operator, Range::Lines { first, last }, register, start);
     }
 
     pub(super) fn operate_selection(
@@ -66,10 +92,18 @@ impl Editor {
         linewise: bool,
     ) {
         let (mode, anchor, cursor) = (self.mode, self.view.anchor, self.view.cursor.pos);
-        let linewise = linewise || mode == Mode::VisualLine;
-        let range = Range::selection(&self.doc.buffer, anchor, cursor, linewise);
+        let range = if mode == Mode::VisualBlock && linewise {
+            // D, C, Y ... in a block: to the end of each of its lines
+            Range::block(&self.doc.buffer, anchor, cursor, true)
+        } else if mode == Mode::VisualBlock {
+            self.block_selection()
+        } else {
+            let linewise = linewise || mode == Mode::VisualLine;
+            Range::selection(&self.doc.buffer, anchor, cursor, linewise)
+        };
         self.mode = Mode::Normal;
-        self.operate(operator, range, register);
+        let start = range_start(range, anchor.min(cursor));
+        self.operate(operator, range, register, start);
         if let Operator::Indent | Operator::Outdent = operator {
             // LazyVim maps Visual `>`/`<` to `>gv`/`<gv`, so the selection stays for another shift
             self.mode = mode;
@@ -86,9 +120,7 @@ impl Editor {
         count: Option<usize>,
         register: Option<char>,
     ) {
-        let count = count.unwrap_or(1);
-        let Some(range) = object.range(&self.doc.buffer, self.view.cursor.pos, around, count)
-        else {
+        let Some(range) = self.object_range(object, around, count) else {
             return;
         };
         if let Range::Chars { start, .. } = range
@@ -101,7 +133,8 @@ impl Editor {
             }
             return;
         }
-        self.operate(operator, range, register);
+        let start = range_start(range, self.view.cursor.pos);
+        self.operate(operator, range, register, start);
     }
 
     /// Visual `iw`, `ip`...: the selection becomes the object; `ip` turns it into V-Line.
@@ -111,9 +144,7 @@ impl Editor {
         around: bool,
         count: Option<usize>,
     ) {
-        let count = count.unwrap_or(1);
-        let Some(range) = object.range(&self.doc.buffer, self.view.cursor.pos, around, count)
-        else {
+        let Some(range) = self.object_range(object, around, count) else {
             return;
         };
         match range {
@@ -127,7 +158,7 @@ impl Editor {
                     .position_of(self.doc.buffer.char_index(end) - 1);
                 self.view.cursor = Cursor::at(last);
             }
-            Range::Chars { .. } => {}
+            Range::Chars { .. } | Range::Block { .. } => {}
             Range::Lines { first, last } => {
                 self.mode = Mode::VisualLine;
                 self.view.anchor = Position::new(first, 0);
@@ -136,13 +167,70 @@ impl Editor {
         }
     }
 
+    /// `gv`: the last selection again, kept on the text if it has since shrunk.
+    pub(super) fn select_last_selection(&mut self) {
+        let Some((anchor, cursor, mode)) = self.view.last_visual else {
+            self.status = Some("E20: Mark not set".to_string());
+            return;
+        };
+        self.mode = mode;
+        self.place_cursor(anchor);
+        self.view.anchor = self.view.cursor.pos;
+        self.place_cursor(cursor);
+    }
+
+    /// The text `object` covers at the cursor.
+    fn object_range(
+        &self,
+        object: TextObject,
+        around: bool,
+        count: Option<usize>,
+    ) -> Option<Range> {
+        let cursor = self.view.cursor.pos;
+        if let TextObject::Syntax(kind) = object {
+            let (start, end) = self
+                .doc
+                .syntax_object(kind, cursor, around, count.unwrap_or(1))?;
+            return Some(Range::Chars { start, end });
+        }
+        let TextObject::SearchMatch { forward } = object else {
+            return object.range(&self.doc.buffer, cursor, around, count.unwrap_or(1));
+        };
+        let (search, buffer) = (self.search.as_ref()?, &self.doc.buffer);
+        let on_line = |line: usize| search.matches_on(buffer, line);
+        let under = on_line(cursor.line)
+            .into_iter()
+            .find(|&(start, end)| start <= cursor.col && cursor.col < end);
+        let (line, (start, end)) = match under {
+            Some(found) => (cursor.line, found),
+            None => {
+                let next = search.find(buffer, cursor, forward, 1)?.start;
+                let found = on_line(next.line)
+                    .into_iter()
+                    .find(|&(start, _)| start == next.col)?;
+                (next.line, found)
+            }
+        };
+        let range = Range::Chars {
+            start: Position::new(line, start),
+            end: Position::new(line, end),
+        };
+        (!range.is_empty()).then_some(range)
+    }
+
     pub(super) fn swap_selection_ends(&mut self) {
         let cursor = self.view.cursor.pos;
         self.place_cursor(self.view.anchor);
         self.view.anchor = cursor;
     }
 
-    pub(super) fn put(&mut self, before: bool, count: Option<usize>, register: Option<char>) {
+    pub(super) fn put(
+        &mut self,
+        before: bool,
+        count: Option<usize>,
+        register: Option<char>,
+        style: PutStyle,
+    ) {
         let content = match self.registers.get(register) {
             Ok(content) => content,
             Err(message) => {
@@ -154,14 +242,39 @@ impl Editor {
         if content.text.is_empty() {
             return;
         }
-        let text = content.text.repeat(count.unwrap_or(1));
+        let mut text = content.text.repeat(count.unwrap_or(1));
         if self.mode.is_visual() {
             self.replace_selection(&text, content.linewise, before);
+        } else if content.block {
+            self.put_block(&content.text, before);
         } else if content.linewise {
-            let line = self.view.cursor.pos.line + usize::from(!before);
+            let cursor_line = self.view.cursor.pos.line;
+            if style == PutStyle::MatchIndent {
+                let indent: String = self
+                    .doc
+                    .buffer
+                    .line(cursor_line)
+                    .chars()
+                    .take_while(|c| c.is_whitespace())
+                    .collect();
+                text = indent::reindented(&text, &indent);
+            }
+            let line = cursor_line + usize::from(!before);
             self.insert_lines(line, &text);
+            if style == PutStyle::CursorAfter {
+                let after = line + text.matches('\n').count();
+                if after <= self.doc.buffer.last_line() {
+                    self.place_cursor(Position::new(after, 0));
+                }
+            }
         } else {
-            self.put_chars(&text, before);
+            let at = self.put_chars(&text, before);
+            if style == PutStyle::CursorAfter {
+                let end = self.doc.buffer.char_index(at) + text.chars().count();
+                let end = self.doc.buffer.position_of(end);
+                // the cursor may stand just past the line's end, as in vim
+                self.view.cursor = Cursor::at(end);
+            }
         }
     }
 
@@ -173,7 +286,7 @@ impl Editor {
         }
         match self.mode {
             // its own undo step, apart from the typing before and after it, as in Neovim
-            Mode::Insert => {
+            Mode::Insert | Mode::Replace => {
                 self.doc.buffer.commit_change(self.view.change_start);
                 self.view.change_start = self.view.cursor.pos;
                 self.insert(text);
@@ -185,14 +298,19 @@ impl Editor {
                 .extend(text.chars().filter(|&c| c != '\n')),
             // `P`'s way, so the clipboard keeps the pasted text rather than the replaced one
             mode if mode.is_visual() => self.replace_selection(text, false, true),
-            _ => self.put_chars(text, false),
+            _ => {
+                self.put_chars(text, false);
+            }
         }
     }
 
-    fn put_chars(&mut self, text: &str, before: bool) {
+    /// Puts `text` at the cursor (`before`) or after it; where it went.
+    fn put_chars(&mut self, text: &str, before: bool) -> Position {
         let Position { line, col } = self.view.cursor.pos;
         let after_cursor = !before && self.doc.buffer.line_len(line) > 0;
-        self.insert_chars(Position::new(line, col + usize::from(after_cursor)), text);
+        let at = Position::new(line, col + usize::from(after_cursor));
+        self.insert_chars(at, text);
+        at
     }
 
     /// `cw` on a word changes to its end and keeps the space after it, as in vim.
@@ -214,7 +332,15 @@ impl Editor {
         }
     }
 
-    fn operate(&mut self, operator: Operator, range: Range, register: Option<char>) {
+    /// `start` is where the operated text begins as vim's `'[` mark has it: where `gc` leaves
+    /// the cursor.
+    pub(super) fn operate(
+        &mut self,
+        operator: Operator,
+        range: Range,
+        register: Option<char>,
+        start: Position,
+    ) {
         let takes_text = matches!(
             operator,
             Operator::Delete | Operator::Change | Operator::Yank
@@ -234,8 +360,12 @@ impl Editor {
         // undo brings the cursor back to where the operated text began, as in vim
         if !self.doc.buffer.has_uncommitted_edits() {
             self.view.change_start = match range {
+                // Neovim's gc moves the cursor to `'[` before it changes anything
+                _ if operator == Operator::Comment => start,
                 Range::Chars { start, .. } => start,
-                Range::Lines { first, .. } => Position::new(first, self.view.cursor.pos.col),
+                Range::Lines { first, .. } | Range::Block { first, .. } => {
+                    Position::new(first, self.view.cursor.pos.col)
+                }
             };
         }
         match (operator, range) {
@@ -244,8 +374,23 @@ impl Editor {
             (Operator::Lowercase, _) => self.map_chars(range, |c| c.to_lowercase().collect()),
             (Operator::Uppercase, _) => self.map_chars(range, |c| c.to_uppercase().collect()),
             (Operator::SwapCase, _) => self.map_chars(range, swap_case),
-            (Operator::Comment, _) => self.toggle_comment(range),
+            (Operator::Comment, _) => self.toggle_comment(range, start),
+            (Operator::Reindent, _) => self.reindent(range),
+            (Operator::Format { keep_cursor }, _) => self.wrap_lines(range, keep_cursor),
             (Operator::Yank, Range::Chars { start, .. }) => self.place_cursor(start),
+            (Operator::Yank, Range::Block { first, .. }) => self.go_to_block_start(range, first),
+            (Operator::Delete, Range::Block { first, last, .. }) => {
+                self.delete_block(range, first, last);
+            }
+            (
+                Operator::Change,
+                Range::Block {
+                    first, last, left, ..
+                },
+            ) => {
+                self.delete_block(range, first, last);
+                self.start_block_insert(first, last, left, false);
+            }
             (Operator::Yank, Range::Lines { first, .. }) => {
                 self.place_cursor(Position::new(first, self.view.cursor.pos.col));
             }
@@ -283,9 +428,9 @@ impl Editor {
     }
 
     /// `>`/`<` always act on whole lines; empty lines stay empty, as in vim.
-    fn shift_lines(&mut self, range: Range, outward: bool) {
+    pub(super) fn shift_lines(&mut self, range: Range, outward: bool) {
         let (first, last) = match range {
-            Range::Lines { first, last } => (first, last),
+            Range::Lines { first, last } | Range::Block { first, last, .. } => (first, last),
             // a range ending at the start of a line doesn't reach into that line
             Range::Chars { start, end } if end.col == 0 && end.line > start.line => {
                 (start.line, end.line - 1)
@@ -318,11 +463,12 @@ impl Editor {
         self.place_cursor(Position::new(cursor_line, col));
     }
 
-    fn content_of(&self, range: Range) -> Register {
+    pub(super) fn content_of(&self, range: Range) -> Register {
         match range {
             Range::Chars { start, end } => Register {
                 text: self.doc.buffer.text_between(start, end),
                 linewise: false,
+                block: false,
             },
             Range::Lines { first, last } => {
                 let end = Position::new(last, self.doc.buffer.line_len(last));
@@ -330,13 +476,27 @@ impl Editor {
                 Register {
                     text,
                     linewise: true,
+                    block: false,
+                }
+            }
+            Range::Block { first, last, .. } => {
+                let lines: Vec<String> = (first..=last)
+                    .map(|line| match range.on_line(&self.doc.buffer, line) {
+                        Range::Chars { start, end } => self.doc.buffer.text_between(start, end),
+                        _ => String::new(),
+                    })
+                    .collect();
+                Register {
+                    text: lines.join("\n"),
+                    linewise: false,
+                    block: true,
                 }
             }
         }
     }
 
     /// Removes whole lines; removing every line leaves one empty line.
-    fn remove_lines(&mut self, first: usize, last: usize) {
+    pub(super) fn remove_lines(&mut self, first: usize, last: usize) {
         let line_count = self.doc.buffer.line_count();
         let (start, end) = if last + 1 < line_count {
             (Position::new(first, 0), Position::new(last + 1, 0))
@@ -354,7 +514,7 @@ impl Editor {
     }
 
     /// Puts `text` (whole lines, each ending in `\n`) so its first line becomes `line`.
-    fn insert_lines(&mut self, line: usize, text: &str) {
+    pub(super) fn insert_lines(&mut self, line: usize, text: &str) {
         if line < self.doc.buffer.line_count() {
             self.doc.buffer.insert(Position::new(line, 0), text);
         } else {
@@ -406,12 +566,30 @@ impl Editor {
                 self.remove_lines(first, last);
                 self.insert_lines(first, &lines);
             }
+            Range::Block { first, last, .. } => {
+                self.delete_block(range, first, last);
+                if linewise {
+                    self.insert_lines(last + 1, text);
+                } else {
+                    self.put_block(text, true);
+                }
+            }
         }
         if !before {
             self.registers
                 .store(None, replaced, false)
                 .expect("the unnamed register always takes text");
         }
+    }
+}
+
+/// Where `range` begins, as vim's `'[` mark: a line range at its first line's start, a block
+/// (and a selection of chars) at `chars_start`.
+fn range_start(range: Range, chars_start: Position) -> Position {
+    match range {
+        Range::Chars { start, .. } => start,
+        Range::Lines { first, .. } => Position::new(first, 0),
+        Range::Block { .. } => chars_start,
     }
 }
 
@@ -441,7 +619,7 @@ mod tests {
 
     #[test]
     fn keys_yked_lacks_take_their_char_and_change_nothing() {
-        for keys in ["qa", "@a", "ma", "'a", "`a", "d'a", "v'a<Esc>"] {
+        for keys in ["qa", "@a"] {
             assert_eq!(
                 type_keys("|abc", keys),
                 ("|abc".to_string(), Mode::Normal),
@@ -534,6 +712,27 @@ mod tests {
     }
 
     #[test]
+    fn gp_puts_and_leaves_the_cursor_after_the_text() {
+        assert_normal(&[
+            ("|ab cd", "yegp", "aab|b cd"),
+            ("|ab cd", "yegP", "ab|ab cd"),
+            ("|a\nb", "yygp", "a\na\n|b"),
+            ("|a\nb", "yygP", "a\n|a\nb"),
+            ("a\n|b", "yygp", "a\nb\n|b"),
+        ]);
+    }
+
+    #[test]
+    fn bracket_p_puts_lines_with_the_cursor_lines_indent() {
+        assert_normal(&[
+            ("|a\n  b\n    c", "yjjj]p", "a\n  b\n    c\n    |a\n      b"),
+            ("|a\n  b\n    c", "yjjj[p", "a\n  b\n    |a\n      b\n    c"),
+            ("    |a\nb", "yyj]p", "    a\nb\n|a"),
+            ("|ab cd", "ye]p", "aa|bb cd"),
+        ]);
+    }
+
+    #[test]
     fn named_registers() {
         assert_normal(&[
             ("|a\nb", "\"ayyj\"byy\"ap", "a\nb\n|a"),
@@ -597,6 +796,36 @@ mod tests {
             ("|ab", "vD", "|"),
             ("|ab cd", "yewvep", "ab a|b"),
         ]);
+    }
+
+    #[test]
+    fn gn_takes_the_next_match_of_the_search() {
+        assert_normal(&[
+            ("|a foo b foo", "/foo<CR>0dgn", "a | b foo"),
+            ("|a foo b foo", "/foo<CR>0cgnX<Esc>w.", "a X b |X"),
+            ("a f|oo b", "/foo<CR>ggdgn", "a | b"),
+            ("a foo b fo|o", "/foo<CR>$dgN", "a foo b| "),
+            ("|a foo", "/foo<CR>0gnd", "a| "),
+            ("|abc", "dgn", "|abc"),
+        ]);
+        assert_eq!(
+            type_keys("|a foo", "/foo<CR>0gn"),
+            ("a fo|o".to_string(), Mode::Visual)
+        );
+    }
+
+    #[test]
+    fn gv_selects_the_last_selection_again() {
+        assert_normal(&[
+            ("|abc", "vl<Esc>0gvd", "|c"),
+            ("|a\nb\nc", "Vj<Esc>Ggvd", "|c"),
+            ("|abc", "vly$gvd", "|c"),
+            ("|abc", "gv", "|abc"),
+        ]);
+        assert_eq!(
+            type_keys("|ab", "vl<Esc>gv"),
+            ("a|b".to_string(), Mode::Visual)
+        );
     }
 
     #[test]

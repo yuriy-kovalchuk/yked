@@ -78,25 +78,36 @@ same change:**
 
 1. Open `src/help.rs`. Find the section a user would look in (titles: "Start here", "Moving
    the cursor (motions)", "Changing text", "Files and tabs", "Split windows", "Project tool
-   window", "Commands (type : first)", ...). If none fits, add a new `Section`.
+   window", "Commands (type : first)", ...). If none fits, add a new `Section`; its `modes`
+   lists the modes its keys work in (they show as badges after its title).
 2. Add or edit an `entry(&["keys", "other keys"], "what it does")`:
    - Write Ctrl keys spelled out: `Ctrl+R`; a key after one gets a space: `Ctrl+W v`
      (`Key::sequence_notation` writes them so). Alt likewise: `Alt+X`. Other keys in vim
      notation: `<Space>`, `<CR>` (Enter), `<Esc>`, `<Tab>`, `<BS>`, `<F1>`. Leader keys start
      with `<Space>`. (Tests still type keys as `<C-r>`: section 7.)
-   - For a typed argument use `{char}`, `{reg}` or `{path}`: `f{char}`, `:e {path}<CR>`.
+   - For a typed argument use `{char}`, `{reg}`, `{path}` or `{command}`: `f{char}`,
+     `:e {path}<CR>`, `Ctrl+O {command}`.
    - In "Commands (type : first)" write commands without `<CR>`: `:close`. Elsewhere add it:
      `:close<CR>`.
-   - Describe the effect in plain words for someone who never used vim. Keep it short: the
-     help popup must fit in 110 columns (the test `the_help_lists_sections_keys_and_descriptions`
-     draws it).
+   - Describe the effect in plain words for someone who never used vim. Keep it short: a
+     description longer than its column wraps onto more lines.
+   - **Every entry needs an example** (`Ctrl+X` in the help shows them;
+     `help::tests::every_entry_has_an_example` fails without one). `why` is one short line:
+     when you would reach for the key.
+     - Keys that change text or move the cursor: `.text(why, before, keys, after)`.
+       `before` and `after` mark the cursor with `|`; `keys` are in test notation (section 7:
+       `<Esc>`, `<C-r>`, `<lt>` for `<`). `every_example_does_what_it_shows` types them and
+       prints what they really give; check that against Neovim before changing the example.
+     - Everything else (popups, git, windows, the tree, the mouse): `.steps(why, steps)`,
+       one or two short sentences.
 3. **New `:` command:** also add its usual short name to `ex::NAMES` in `src/vim/ex.rs`, and
    increase the array length in its type (`[&str; N]`).
 4. If you changed what a key does, update its old description too. Search for the key:
    `grep -n '"Ctrl+W v"' src/help.rs`.
 5. Run `cargo test help`. These tests must pass:
    - `help::tests::every_key_binding_is_in_the_help`: prints every bound key that is missing,
-     as `Mode: keys`. Add each one to the help.
+     as `Mode: keys`: missing from every section whose `modes` has that mode. Add it there, or
+     add the mode to the section it is in when the key does the same in that mode.
    - `help::tests::every_command_is_in_the_help_and_every_listed_one_exists`: a name in
      `ex::NAMES` is missing from the help, or the help names a command that does not exist.
    - `ex::tests::every_listed_name_is_a_command`.
@@ -131,7 +142,7 @@ a new session-only action goes in that arm.
 | `src/input/` | `Key`, `Keymap`, `Binding`, `Dispatcher`. |
 | `src/vim/bindings.rs` | **All default key bindings.** One `bind_*` function per area. |
 | `src/vim/ex.rs` | `:` commands: `ExCommand`, `parse`, `NAMES`. |
-| `src/vim/motion/`, `text_object/`, `operator.rs`, `search.rs`, `register.rs`, `indent.rs`, `comment.rs` | Vim logic (`comment.rs`: `gc`'s toggle). |
+| `src/vim/motion/`, `text_object/` (`argument.rs`: `ia` / `aa`; `if` / `ic` come from `SyntaxObject` in `src/syntax/mod.rs`), `operator.rs`, `search.rs`, `register.rs`, `indent.rs`, `comment.rs`, `number.rs`, `format.rs` | Vim logic (`comment.rs`: `gc`'s toggle; `number.rs`: `Ctrl+A`; `format.rs`: `=` and `gq`). |
 | `src/editor.rs` | `Editor`: mode, registers, search, `apply`, `:` command arms (`fn run`). |
 | `src/editor/document.rs` | `Document` (buffer + syntax) and `View` (cursor, scroll) of one tab. |
 | `src/editor/windows.rs` | Tabs, split windows, opening/closing files, quitting. |
@@ -139,6 +150,10 @@ a new session-only action goes in that arm.
 | `src/editor/layout.rs` | The split tree and window rectangles. |
 | `src/editor/edit.rs`, `operate.rs`, `viewport.rs` | Editing, operators, scrolling (`Ctrl+D`, `zz`). |
 | `src/editor/command.rs`, `jumps.rs` | `:` ranges, `:42` and `:s`; the jump list (`Ctrl+O` / `Ctrl+I`, one per window). |
+| `src/editor/marks.rs`, `block.rs` | Marks (`m`, `'`, following edits); Visual block mode (`Ctrl+V`). |
+| `src/editor/folds.rs` | Folds (`za`, `zc`, `zM` ...): `Folds` (a view's closed folds) maps lines to screen rows; scrolling, `j` / `k`, drawing and clicks go through `row_of` / `line_at_row`. |
+| `src/editor/pairs.rs`, `jump_labels.rs` | Auto-pairs (mini.pairs); `s` / `S` jump labels (flash): while they show, the session sends every key to them. |
+| `src/recent.rs` | Recent files (`<Space>fr`) and `yked_home()` (`$YKED_HOME` or `~/.yked`), where yked keeps things between runs. |
 | `src/text/` | `Buffer` (rope, undo history, save), `Position`. |
 | `src/syntax/` | Tree-sitter highlighting; `language.rs` is the language list. |
 | `src/project.rs` | Project tree model; `FileFilter`, what the tree and searches leave out (`H` / `I`). |
@@ -163,7 +178,7 @@ a new session-only action goes in that arm.
   Code in `editor.rs`, `edit.rs` and `operate.rs` only uses `self.doc` / `self.view`.
   To switch tabs or windows, only use the functions in `windows.rs` (`activate`,
   `switch_tab`, `focus_window_id`, ...); they keep this consistent. Never swap `doc` by hand.
-- **Modes:** `Mode::Normal, Insert, Command, Visual, VisualLine`. Ten more are keymap layers
+- **Modes:** `Mode::Normal, Insert, Replace, Command, Visual, VisualLine, VisualBlock`. Ten more are keymap layers
   only: `OperatorPending` (keys after `d`, `c`, `y`), `ProjectTree`, `Popup`, `CommitFiles`, `CommitMessage`, `DiffView`, `MergeView`, `GitPanel`, `GitFilter`, `MarkdownPreview` (Normal mode on a tab showing its Markdown preview).
 - **Clipboard:** the unnamed register is the system clipboard (LazyVim's `unnamedplus`).
 

@@ -3,6 +3,7 @@
 mod find;
 mod pair;
 mod paragraph;
+pub(super) mod sentence;
 mod word;
 
 pub use find::{Find, FindKind};
@@ -27,6 +28,8 @@ pub enum Motion {
     NextWordStart(WordKind),
     NextWordEnd(WordKind),
     PrevWordStart(WordKind),
+    /// `ge` / `gE`: back to the end of the word before.
+    PrevWordEnd(WordKind),
     /// What `cw` changes: like `e`, but a cursor already on a word's last char stays put.
     CurrentWordEnd(WordKind),
     Find(Find),
@@ -36,10 +39,37 @@ pub enum Motion {
     MatchingPair,
     NextParagraph,
     PrevParagraph,
-    /// `n` (and `N`, reversed): the next match of the last search, in its direction.
+    /// `)`: the start of the next sentence.
+    NextSentence,
+    /// `(`: the start of this sentence, or of the one before when already there.
+    PrevSentence,
+    /// `+` / `<CR>`: `count` lines down, on the first non-blank char.
+    NextLineFirstNonBlank,
+    /// `-`: `count` lines up, on the first non-blank char.
+    PrevLineFirstNonBlank,
+    /// `_`: `count - 1` lines down, on the first non-blank char (`d_` takes the line).
+    CurrentLineFirstNonBlank,
+    /// `|`: column `count` of the line (the first without one).
+    Column,
+    /// `M`: the middle line of the window, on its first non-blank char.
+    WindowMiddle,
+    /// `'{mark}` (`linewise`: its line, on the first non-blank char) / `` `{mark} ``.
+    ToMark {
+        mark: char,
+        linewise: bool,
+    },
+    /// `n` (and `N`, reversed): the next match of the last search further down (up), even
+    /// after `?` or `#`, as LazyVim maps them.
     SearchNext {
         reversed: bool,
     },
+    /// `s` / `S` (`nodes`), LazyVim's flash: labels show on the screen's matches of what is
+    /// typed next (on the syntax nodes around the cursor); the editor waits for one.
+    JumpLabels {
+        nodes: bool,
+    },
+    /// Where a jump label took the cursor.
+    JumpTo(Position),
 }
 
 /// How much text an operator takes when it is given this motion.
@@ -65,12 +95,16 @@ pub struct MotionContext<'a> {
     pub last_find: Option<Find>,
     /// The last `/` or `?`, for `n` and `N`.
     pub search: Option<&'a Search>,
+    /// The lines the window shows, first and last, for `M`; `None` where there is no window.
+    pub window: Option<(usize, usize)>,
+    /// Where the mark of a `ToMark` motion is, if it is set in this file.
+    pub mark: Option<Position>,
 }
 
 impl MotionContext<'_> {
     fn clamp_col(&self, line: usize, col: usize) -> usize {
         let len = self.buffer.line_len(line);
-        let limit = if self.operator_pending || self.mode == Mode::Insert {
+        let limit = if self.operator_pending || self.mode.is_typing() {
             len
         } else {
             len.saturating_sub(1)
@@ -108,7 +142,7 @@ impl Motion {
                 // `3$` ends two lines down; in Visual mode `$` also takes the line break
                 let line = (line + steps - 1).min(last_line);
                 let len = buffer.line_len(line);
-                let col = if context.mode.is_visual() || context.mode == Mode::Insert {
+                let col = if context.mode.is_visual() || context.mode.is_typing() {
                     len
                 } else {
                     len.saturating_sub(1)
@@ -130,19 +164,56 @@ impl Motion {
             Motion::NextWordEnd(kind) => word::next_end(buffer, cursor.pos, kind, steps),
             Motion::PrevWordStart(kind) => word::prev_start(buffer, cursor.pos, kind, steps),
             Motion::CurrentWordEnd(kind) => word::current_end(buffer, cursor.pos, kind, steps),
+            Motion::PrevWordEnd(kind) => word::prev_end(buffer, cursor.pos, kind, steps),
             Motion::Find(find) => find::target(buffer, cursor.pos, find, steps, false)?,
             Motion::RepeatFind { reversed } => {
                 let find = context.repeated_find(reversed)?;
                 find::target(buffer, cursor.pos, find, steps, true)?
             }
             Motion::MatchingPair => pair::matching(buffer, cursor.pos)?,
+            // the editor shows labels instead; it never moves the cursor itself
+            Motion::JumpLabels { .. } => return None,
+            Motion::JumpTo(pos) => return Some(Cursor::at(pos)),
             Motion::SearchNext { reversed } => {
                 let search = context.search?;
-                let forward = search.forward != reversed;
-                search.find(buffer, cursor.pos, forward, steps)?.start
+                search.find(buffer, cursor.pos, !reversed, steps)?.start
             }
             Motion::NextParagraph => paragraph::next(buffer, cursor.pos, steps),
             Motion::PrevParagraph => paragraph::prev(buffer, cursor.pos, steps),
+            Motion::NextSentence => sentence::next(buffer, cursor.pos, steps)?,
+            Motion::PrevSentence => sentence::prev(buffer, cursor.pos, steps)?,
+            Motion::NextLineFirstNonBlank if line == last_line => return None,
+            Motion::NextLineFirstNonBlank => {
+                let line = line.saturating_add(steps).min(last_line);
+                Position::new(line, first_non_blank(buffer, line))
+            }
+            Motion::PrevLineFirstNonBlank if line == 0 => return None,
+            Motion::PrevLineFirstNonBlank => {
+                let line = line.saturating_sub(steps);
+                Position::new(line, first_non_blank(buffer, line))
+            }
+            Motion::CurrentLineFirstNonBlank => {
+                let line = line.saturating_add(steps - 1).min(last_line);
+                Position::new(line, first_non_blank(buffer, line))
+            }
+            Motion::Column => {
+                let col = context.clamp_col(line, steps - 1);
+                return Some(Cursor {
+                    pos: Position::new(line, col),
+                    preferred_col: steps - 1,
+                });
+            }
+            Motion::ToMark { linewise: true, .. } => {
+                let line = context.mark?.line;
+                Position::new(line, first_non_blank(buffer, line))
+            }
+            Motion::ToMark { .. } => context.mark?,
+            Motion::WindowMiddle => {
+                let (top, bottom) = context.window?;
+                let bottom = bottom.min(last_line);
+                let line = top.min(bottom) + (bottom.saturating_sub(top)) / 2;
+                Position::new(line, first_non_blank(buffer, line))
+            }
         };
         let col = context.clamp_col(target.line, target.col);
         Some(Cursor::at(Position::new(target.line, col)))
@@ -158,16 +229,28 @@ impl Motion {
                 | Motion::MatchingPair
                 | Motion::NextParagraph
                 | Motion::PrevParagraph
+                | Motion::NextSentence
+                | Motion::PrevSentence
+                | Motion::WindowMiddle
+                | Motion::ToMark { .. }
+                | Motion::JumpTo(_)
         )
     }
 
     pub fn kind(self, context: &MotionContext) -> MotionKind {
         match self {
-            Motion::Up | Motion::Down | Motion::FirstLine | Motion::LastLine => {
-                MotionKind::Linewise
-            }
+            Motion::Up
+            | Motion::Down
+            | Motion::FirstLine
+            | Motion::LastLine
+            | Motion::NextLineFirstNonBlank
+            | Motion::PrevLineFirstNonBlank
+            | Motion::CurrentLineFirstNonBlank
+            | Motion::WindowMiddle
+            | Motion::ToMark { linewise: true, .. } => MotionKind::Linewise,
             Motion::LineEnd
             | Motion::NextWordEnd(_)
+            | Motion::PrevWordEnd(_)
             | Motion::CurrentWordEnd(_)
             | Motion::MatchingPair => MotionKind::Inclusive,
             Motion::Find(find) => find.kind.motion_kind(),
@@ -182,7 +265,15 @@ impl Motion {
             | Motion::PrevWordStart(_)
             | Motion::NextParagraph
             | Motion::PrevParagraph
-            | Motion::SearchNext { .. } => MotionKind::Exclusive,
+            | Motion::NextSentence
+            | Motion::PrevSentence
+            | Motion::Column
+            | Motion::ToMark {
+                linewise: false, ..
+            }
+            | Motion::SearchNext { .. }
+            | Motion::JumpLabels { .. }
+            | Motion::JumpTo(_) => MotionKind::Exclusive,
         }
     }
 }
@@ -206,6 +297,7 @@ pub fn first_non_blank(buffer: &Buffer, line: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use crate::testing::assert_normal;
+    use crate::text::Position;
 
     #[test]
     fn horizontal_motions() {
@@ -218,6 +310,9 @@ mod tests {
             ("|abcdef", "9l", "abcde|f"),
             ("ab|c", "0", "|abc"),
             ("|abc", "$", "ab|c"),
+            ("ab|cd", "|", "|abcd"),
+            ("|abcd", "3|", "ab|cd"),
+            ("|abcd", "9|", "abc|d"),
             ("|", "$", "|"),
             ("  a|b", "^", "  |ab"),
             ("|   ", "^", "  | "),
@@ -244,6 +339,37 @@ mod tests {
             ("a\nb\n|c", "1gg", "|a\nb\nc"),
             ("|a\nb", "9G", "a\n|b"),
         ]);
+    }
+
+    #[test]
+    fn line_motions_land_on_the_first_non_blank_char() {
+        assert_normal(&[
+            ("a|b\n  cd\nef", "+", "ab\n  |cd\nef"),
+            ("a|b\n  cd\nef", "<CR>", "ab\n  |cd\nef"),
+            ("|ab\ncd\n  ef", "2+", "ab\ncd\n  |ef"),
+            ("|ab\ncd", "9+", "ab\n|cd"),
+            ("ab\n|cd", "+", "ab\n|cd"),
+            ("  ab\nc|d", "-", "  |ab\ncd"),
+            ("a|b", "-", "a|b"),
+            ("  a|b\ncd", "_", "  |ab\ncd"),
+            ("|ab\n  cd", "2_", "ab\n  |cd"),
+            ("a\n|b\nc", "d_", "a\n|c"),
+            ("a\n|b\nc", "d+", "|a"),
+            ("a\n|b\nc", "d-", "|c"),
+            ("ab\nc|d\nef", "c|X<Esc>", "ab\n|Xd\nef"),
+        ]);
+    }
+
+    #[test]
+    fn m_goes_to_the_middle_of_the_window() {
+        // the test window shows 21 lines
+        let text = vec!["  x"; 50].join("\n");
+        let editor = crate::testing::editor_after(crate::text::Buffer::from_text(&text), "M");
+        assert_eq!(editor.cursor().pos, Position::new(10, 2));
+        let editor = crate::testing::editor_after(crate::text::Buffer::from_text("a\nb\nc"), "M");
+        assert_eq!(editor.cursor().pos, Position::new(1, 0));
+        let editor = crate::testing::editor_after(crate::text::Buffer::from_text(&text), "dM");
+        assert_eq!(editor.buffer().line_count(), 39);
     }
 
     #[test]

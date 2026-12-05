@@ -26,6 +26,10 @@ pub struct Window {
     pub active: usize,
     /// Where `Ctrl+O` goes back to.
     pub(super) jumps: JumpList,
+    /// The file shown before the current one, for `Ctrl+^`.
+    pub(super) alternate: Option<DocumentId>,
+    /// The file shown when the window was last checked in.
+    pub(super) left: Option<DocumentId>,
 }
 
 /// What a window shows, for drawing it.
@@ -106,6 +110,13 @@ impl Editor {
     fn documents(&self) -> impl Iterator<Item = (DocumentId, &Document)> {
         std::iter::once((self.doc_id, &self.doc))
             .chain(self.docs.iter().map(|(id, doc)| (*id, doc)))
+    }
+
+    /// The path of every open file.
+    pub fn open_files(&self) -> Vec<PathBuf> {
+        self.documents()
+            .filter_map(|(_, doc)| doc.buffer().path().map(Path::to_path_buf))
+            .collect()
     }
 
     /// The text of every open file with unsaved changes, by full path, for searching.
@@ -203,11 +214,15 @@ impl Editor {
     /// those with unsaved edits are left alone. Returns how many came back.
     pub fn reload_changed_files(&mut self) -> usize {
         let mut reloaded = 0;
+        let folder = self.undo_folder.clone();
         let documents = std::iter::once(&mut self.doc).chain(self.docs.values_mut());
         for doc in documents.filter(|doc| !doc.buffer.is_dirty()) {
-            let Some(fresh) = doc.buffer.path().and_then(|path| Buffer::open(path).ok()) else {
+            let Some(mut fresh) = doc.buffer.path().and_then(|path| Buffer::open(path).ok()) else {
                 continue;
             };
+            if let Some(folder) = &folder {
+                fresh.keep_undo_in(folder);
+            }
             if fresh.text() != doc.buffer.text() {
                 *doc = Document::new(fresh).0;
                 reloaded += 1;
@@ -220,7 +235,8 @@ impl Editor {
     }
 
     /// Opens `buffer` in a new tab after the active one (or in place of a blank first buffer).
-    pub fn open(&mut self, buffer: Buffer) {
+    pub fn open(&mut self, mut buffer: Buffer) {
+        self.keep_undo(&mut buffer);
         let (doc, error) = Document::new(buffer);
         self.status = error;
         self.set_mode(Mode::Normal);
@@ -313,6 +329,32 @@ impl Editor {
         self.switch_tab(index);
     }
 
+    /// `<leader>bo`: closes every other tab of the window; those whose file has unsaved
+    /// changes (and shows nowhere else) stay open.
+    pub(super) fn close_other_tabs(&mut self) {
+        let keep = self.doc_id;
+        let (mut index, mut kept) = (0, 0);
+        while let Some(tab) = self.windows[&self.active_window].tabs.get(index) {
+            if tab.doc == keep {
+                index += 1;
+                continue;
+            }
+            self.switch_tab(index);
+            let before = self.windows[&self.active_window].tabs.len();
+            self.close_tab(false);
+            if self.windows[&self.active_window].tabs.len() == before {
+                kept += 1;
+                index += 1;
+            }
+        }
+        let tabs = &self.windows[&self.active_window].tabs;
+        if let Some(at) = tabs.iter().position(|tab| tab.doc == keep) {
+            self.switch_tab(at);
+        }
+        self.status =
+            (kept > 0).then(|| format!("{} with unsaved changes kept open", counted(kept, "tab")));
+    }
+
     /// `:bd`: closes the active tab; the tab to its right (or left) becomes active. A window
     /// left with no tabs closes, and the last tab of the last window leaves an empty buffer.
     pub(super) fn close_tab(&mut self, force: bool) {
@@ -368,6 +410,8 @@ impl Editor {
                 tabs: vec![copy],
                 active: 0,
                 jumps,
+                alternate: None,
+                left: None,
             },
         );
         self.layout.split(self.active_window, id, vertical);
@@ -434,6 +478,20 @@ impl Editor {
         };
         self.focus_window_id(id);
         true
+    }
+
+    /// `<C-w>x`: this window trades places with the next one; the focus stays where it was
+    /// on screen, as in vim, so on the other window.
+    pub(super) fn exchange_window(&mut self) {
+        if self.windows.len() == 1 {
+            return;
+        }
+        match self.layout.exchange(self.active_window) {
+            Some(other) => self.focus_window_id(other),
+            None => {
+                self.status = Some("E443: Cannot exchange with a window that is split".to_string())
+            }
+        }
     }
 
     /// `<C-w>w`: the next window in layout order, wrapping around.
@@ -518,9 +576,22 @@ impl Editor {
         }
     }
 
+    /// `Ctrl+^`: the file this window showed before, in its tab (or a new one).
+    pub(super) fn alternate_file(&mut self) {
+        let alternate = self.windows[&self.active_window].alternate;
+        match alternate.filter(|id| self.docs.contains_key(id)) {
+            Some(id) => {
+                self.record_jump();
+                self.show_document(id);
+            }
+            None => self.status = Some("E23: No alternate file".to_string()),
+        }
+    }
+
     /// Puts the active document and view back with their window.
     fn check_in(&mut self) {
         let window = self.windows.get_mut(&self.active_window).expect("active");
+        window.left = Some(self.doc_id);
         window.tabs[window.active].view = self.view.clone();
         let doc = std::mem::replace(&mut self.doc, Document::empty());
         self.docs.insert(self.doc_id, doc);
@@ -528,6 +599,13 @@ impl Editor {
 
     /// Takes out the active window's active tab's document and view.
     fn check_out(&mut self) {
+        let window = self.windows.get_mut(&self.active_window).expect("active");
+        let shown = window.tabs[window.active].doc;
+        if let Some(left) = window.left.take()
+            && left != shown
+        {
+            window.alternate = Some(left);
+        }
         let window = &self.windows[&self.active_window];
         let tab = &window.tabs[window.active];
         self.doc_id = tab.doc;
@@ -731,6 +809,92 @@ mod tests {
         // one window: nothing to resize
         let editor = editor_after(Buffer::from_text("a"), "<C-w>+<C-Left>");
         assert_eq!(sizes(&editor, false), [22]);
+    }
+
+    #[test]
+    fn window_keys_exchange_rotate_move_and_maximize_windows() {
+        // two windows side by side, the focus on the right one
+        let editor = editor_after(Buffer::from_text("a"), "<C-w>v<C-w>x");
+        let (order, active) = windows(&editor);
+        assert_eq!(order.len(), 2);
+        assert_eq!(active, 1, "the focus stays on the right");
+        let before = windows(&editor_after(Buffer::from_text("a"), "<C-w>v")).0;
+        assert_eq!(order, [before[1], before[0]]);
+        let rotated = windows(&editor_after(Buffer::from_text("a"), "<C-w>v<C-w>r")).0;
+        assert_eq!(rotated, [before[1], before[0]]);
+        let back = windows(&editor_after(Buffer::from_text("a"), "<C-w>v<C-w>r<C-w>R")).0;
+        assert_eq!(back, before);
+        // the window on the right goes to the top, as wide as all
+        let editor = editor_after(Buffer::from_text("a"), "<C-w>v<C-w>v<C-w>K");
+        let arranged = editor.layout().arrange(FIRST_AREA);
+        assert_eq!(arranged[0].0, editor.active_window());
+        assert_eq!(arranged[0].1.width, FIRST_AREA.width);
+        // as tall as it can be: the others keep their least height
+        let editor = editor_after(Buffer::from_text("a"), "<C-w>s<C-w>_");
+        let arranged = editor.layout().arrange(FIRST_AREA);
+        let active = arranged
+            .iter()
+            .find(|(id, _)| *id == editor.active_window());
+        assert_eq!(active.unwrap().1.height, FIRST_AREA.height - 2);
+        let editor = editor_after(Buffer::from_text("a"), "<C-w>v<C-w>s<C-w>h<C-w>x");
+        assert!(editor.status().unwrap().starts_with("E443"));
+    }
+
+    #[test]
+    fn ctrl_caret_goes_back_to_the_file_shown_before() {
+        let dir = crate::testing::TempDir::new("alternate");
+        for name in ["a", "b", "c"] {
+            std::fs::write(dir.join(name), format!("{name}\n")).unwrap();
+        }
+        let open = |keys: &str| {
+            let keys = keys.replace("DIR", &dir.display().to_string());
+            editor_after(Buffer::open(&dir.join("a")).unwrap(), &keys)
+        };
+        let name = |editor: &Editor| editor.document().name();
+        assert_eq!(name(&open(":e DIR/b<CR><C-^>")), "a");
+        assert_eq!(name(&open(":e DIR/b<CR><C-^><C-^>")), "b");
+        assert_eq!(name(&open(":e DIR/b<CR>:e DIR/c<CR>H<C-6>")), "c");
+        let editor = open("<C-^>");
+        assert_eq!(editor.status(), Some("E23: No alternate file"));
+        let editor = open(":e DIR/b<CR>H:bd<CR><C-^>");
+        assert_eq!(editor.status(), Some("E23: No alternate file"));
+    }
+
+    #[test]
+    fn leader_bo_closes_the_other_tabs_but_not_unsaved_ones() {
+        let dir = crate::testing::TempDir::new("close-others");
+        for name in ["a", "b", "c"] {
+            std::fs::write(dir.join(name), format!("{name}\n")).unwrap();
+        }
+        let keys = |keys: &str| keys.replace("DIR", &dir.display().to_string());
+        let open = || Buffer::open(&dir.join("a")).unwrap();
+        let editor = editor_after(open(), &keys(":e DIR/b<CR>:e DIR/c<CR>H bo"));
+        let (order, _) = windows(&editor);
+        assert_eq!(names(&editor.window(order[0])), ["b"]);
+        assert_eq!(editor.status(), None);
+
+        let editor = editor_after(open(), &keys("x:e! DIR/b<CR>:e DIR/c<CR> bo"));
+        let (order, _) = windows(&editor);
+        assert_eq!(names(&editor.window(order[0])), ["a", "c"]);
+        assert_eq!(editor.document().name(), "c");
+        assert_eq!(
+            editor.status(),
+            Some("1 tab with unsaved changes kept open")
+        );
+    }
+
+    #[test]
+    fn leader_bd_closes_the_tab_leader_fn_opens_a_new_file_and_leader_qq_quits() {
+        let editor = editor_after(Buffer::from_text("a"), " fn");
+        let (order, _) = windows(&editor);
+        assert_eq!(editor.window(order[0]).tabs.len(), 2);
+        assert_eq!(editor.buffer().text(), "");
+        let editor = editor_after(Buffer::from_text("a"), " fn bd");
+        let (order, _) = windows(&editor);
+        assert_eq!(editor.window(order[0]).tabs.len(), 1);
+        assert_eq!(editor.buffer().text(), "a");
+        assert!(editor_after(Buffer::from_text("a"), " qq").should_quit());
+        assert!(!editor_after(Buffer::from_text("a"), "x qq").should_quit());
     }
 
     #[test]

@@ -4,9 +4,11 @@
 //!
 //! Adding one: a `TextObject` variant, its arm in `TextObject::range`, a binding, test rows.
 
+mod argument;
 mod bracket;
 mod paragraph;
 mod quote;
+mod sentence;
 mod tag;
 mod word;
 
@@ -20,6 +22,8 @@ use crate::text::{Buffer, Position};
 pub enum TextObject {
     Word(WordKind),
     Paragraph,
+    /// `is` / `as`.
+    Sentence,
     /// `trim_inner`: the opening-bracket keys (`i(`) leave the whitespace just inside the
     /// brackets alone, as mini.ai does; the closing ones (`i)`) take it too.
     Bracket {
@@ -28,6 +32,16 @@ pub enum TextObject {
     },
     Quote(QuoteKind),
     Tag,
+    /// `ia` / `aa`: a comma-separated part of what the brackets around the cursor hold.
+    Argument,
+    /// `if` / `af`, `ic` / `ac`: a function or class from the syntax tree. The editor finds
+    /// it, as the document holds the tree; `range` gives `None`.
+    Syntax(crate::syntax::SyntaxObject),
+    /// `gn` / `gN`: the match of the last search under the cursor, or the next / previous
+    /// one. The editor finds it, as it holds the search; `range` gives `None`.
+    SearchMatch {
+        forward: bool,
+    },
 }
 
 impl TextObject {
@@ -43,11 +57,14 @@ impl TextObject {
         match self {
             TextObject::Word(kind) => Some(word::range(buffer, cursor, kind, around, count)),
             TextObject::Paragraph => Some(paragraph::range(buffer, cursor.line, around, count)),
+            TextObject::Sentence => sentence::range(buffer, cursor, around, count),
             TextObject::Bracket { kind, trim_inner } => {
                 bracket::range(buffer, cursor, kind, around, trim_inner, count)
             }
             TextObject::Quote(kind) => quote::range(buffer, cursor, kind, around),
             TextObject::Tag => tag::range(buffer, cursor, around, count),
+            TextObject::Argument => argument::range(buffer, cursor, around, count),
+            TextObject::SearchMatch { .. } | TextObject::Syntax(_) => None,
         }
     }
 }
@@ -82,6 +99,21 @@ mod tests {
             ("a\n|\n\nc", "dip", "a\n|c"),
             ("a\n|b\n\nc\n\nd", "d2ap", "|d"),
             ("a\n|b\n\nc", "vipd", "|\nc"),
+        ]);
+    }
+
+    #[test]
+    fn sentences() {
+        assert_normal(&[
+            ("One. T|wo. Three.", "dis", "One. | Three."),
+            ("One. T|wo. Three.", "das", "One. |Three."),
+            ("One. Two. Th|ree.", "das", "One. Two|."),
+            ("O|ne. Two.", "d2as", "|"),
+            ("One.  |  Two.", "dis", "One.|Two."),
+            ("One. T|wo.\nThree.", "dis", "One.| \nThree."),
+            ("One. T|wo.\nThree.", "das", "One|.\nThree."),
+            ("One. T|wo.", "vasd", "One|."),
+            ("a\n|\nb", "dis", "a\n|\nb"),
         ]);
     }
 

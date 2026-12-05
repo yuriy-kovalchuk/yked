@@ -48,6 +48,12 @@ impl FileSearch {
             })
             .collect();
         files.sort();
+        Self::listed(root, files)
+    }
+
+    /// Searches `files` (relative to `root`, or full paths), shown in the order given until
+    /// something is typed.
+    pub fn listed(root: &Path, files: Vec<String>) -> Self {
         let mut search = Self {
             root: root.to_path_buf(),
             files,

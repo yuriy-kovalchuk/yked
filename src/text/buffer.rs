@@ -32,7 +32,13 @@ pub struct Buffer {
     /// buffers, so caches keyed by it see a reloaded file as new.
     revision: usize,
     changes: Vec<TextChange>,
+    /// Where the undo history is kept between runs (LazyVim's 'undofile'); `None` keeps it in
+    /// memory only, as in tests.
+    undo_folder: Option<PathBuf>,
 }
+
+/// The first line of an undo file; another version is not read.
+const UNDO_HEADER: &str = "yked-undo 1";
 
 /// One change in the terms a syntax tree needs: byte offsets, and (line, byte column) points.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -43,6 +49,27 @@ pub struct TextChange {
     pub start_point: (usize, usize),
     pub old_end_point: (usize, usize),
     pub new_end_point: (usize, usize),
+}
+
+impl TextChange {
+    /// Where `pos`, a place in the text before this change, is after it: text after the
+    /// change moves with it, text inside it goes to its start. Columns are counted as bytes
+    /// here, exact for ASCII lines; callers keep the result on the text.
+    pub fn follow(&self, pos: Position) -> Position {
+        let at = (pos.line, pos.col);
+        let (start_line, start_col) = self.start_point;
+        let (old_line, old_col) = self.old_end_point;
+        let (new_line, new_col) = self.new_end_point;
+        if at < self.start_point {
+            pos
+        } else if at < self.old_end_point {
+            Position::new(start_line, start_col)
+        } else if pos.line == old_line {
+            Position::new(new_line, new_col + pos.col - old_col)
+        } else {
+            Position::new(pos.line + new_line - old_line, pos.col)
+        }
+    }
 }
 
 impl Buffer {
@@ -60,6 +87,7 @@ impl Buffer {
             history: History::default(),
             revision: next_revision(),
             changes: Vec::new(),
+            undo_folder: None,
         })
     }
 
@@ -167,6 +195,10 @@ impl Buffer {
         self.text.line_to_byte(line)
     }
 
+    pub fn position_to_byte(&self, pos: Position) -> usize {
+        self.text.char_to_byte(self.char_index(pos))
+    }
+
     pub fn byte_to_position(&self, byte: usize) -> Position {
         self.position_of(self.text.byte_to_char(byte))
     }
@@ -246,7 +278,74 @@ impl Buffer {
         writer.write_all(self.final_newline.as_bytes())?;
         writer.flush()?;
         self.history.mark_saved();
+        self.write_undo();
         Ok(())
+    }
+
+    /// Keeps the undo history in `folder` from now on: it is written on every save, and read
+    /// now if this buffer has none yet and the file is as it was at that save.
+    pub fn keep_undo_in(&mut self, folder: &Path) {
+        self.undo_folder = Some(folder.to_path_buf());
+        if !self.history.is_empty() {
+            return;
+        }
+        let Some(file) = self.undo_file() else {
+            return;
+        };
+        // any problem (no file, another version, a file changed since) means no history
+        let history = std::fs::read_to_string(file).ok().and_then(|text| {
+            let rest = text.strip_prefix(UNDO_HEADER)?.strip_prefix('\n')?;
+            let (hash, rest) = rest.split_once('\n')?;
+            (hash == self.text_hash()).then(|| History::from_text(rest))?
+        });
+        if let Some(history) = history {
+            self.history = history;
+        }
+    }
+
+    /// The undo file for this buffer's file: its full path with `/` as `%`, as Neovim names
+    /// them.
+    fn undo_file(&self) -> Option<PathBuf> {
+        let folder = self.undo_folder.as_ref()?;
+        let name = self.path.as_ref()?.to_string_lossy().replace('/', "%");
+        Some(folder.join(name))
+    }
+
+    /// Tells the text apart from any other: an undo file is only read for the text it was
+    /// written with.
+    fn text_hash(&self) -> String {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut hasher = DefaultHasher::new();
+        self.text().hash(&mut hasher);
+        format!("{:016x}", hasher.finish())
+    }
+
+    /// Best effort, after a save: the file is saved either way. Only its owner can read it,
+    /// as it holds text the file once had.
+    fn write_undo(&self) {
+        use std::os::unix::fs::OpenOptionsExt;
+        let Some(file) = self.undo_file() else {
+            return;
+        };
+        if let Some(folder) = file.parent() {
+            let _ = std::fs::create_dir_all(folder);
+        }
+        let text = format!(
+            "{UNDO_HEADER}\n{}\n{}",
+            self.text_hash(),
+            self.history.to_text()
+        );
+        let written = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&file)
+            .and_then(|mut out| out.write_all(text.as_bytes()));
+        if written.is_err() {
+            // a half-written file would only be ignored, but take it away anyway
+            let _ = std::fs::remove_file(&file);
+        }
     }
 
     /// The text from `start` up to, not including, `end`.
@@ -359,6 +458,78 @@ mod tests {
         assert!(!buffer.is_dirty());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "hello\nworld\n");
         assert_eq!(Buffer::open(&path).unwrap().line_count(), 2);
+    }
+
+    #[test]
+    fn undo_history_is_kept_between_runs() {
+        let dir = crate::testing::TempDir::new("undofile");
+        let (path, undo) = (dir.join("a b.txt"), dir.join("undo"));
+        std::fs::write(&path, "one\n").unwrap();
+        let open = || {
+            let mut buffer = Buffer::open(&path).unwrap();
+            buffer.keep_undo_in(&undo);
+            buffer
+        };
+        let mut buffer = open();
+        buffer.insert(Position::new(0, 3), " two\nthree");
+        buffer.commit_change(Position::new(0, 1));
+        buffer.remove(Position::new(0, 0), Position::new(0, 4));
+        buffer.commit_change(Position::new(0, 2));
+        // one change taken back before saving: it can still be made again after the restart
+        buffer.undo();
+        buffer.save().unwrap();
+
+        let mut again = open();
+        assert!(!again.is_dirty());
+        assert_eq!(again.redo(), Some(Position::new(0, 0)));
+        assert_eq!(again.text(), "two\nthree");
+        assert_eq!(again.undo(), Some(Position::new(0, 2)));
+        assert_eq!(again.undo(), Some(Position::new(0, 1)));
+        assert_eq!(again.text(), "one");
+        assert!(again.is_dirty());
+        assert_eq!(again.undo(), None);
+
+        // a file changed by something else drops its history
+        std::fs::write(&path, "changed\n").unwrap();
+        assert_eq!(open().undo(), None);
+        // and a buffer that keeps no history writes none
+        let undo_files = || std::fs::read_dir(&undo).unwrap().count();
+        assert_eq!(undo_files(), 1);
+        let mut elsewhere = Buffer::open(&dir.join("b.txt")).unwrap();
+        elsewhere.insert(Position::default(), "x");
+        elsewhere.commit_change(Position::default());
+        elsewhere.save().unwrap();
+        assert_eq!(undo_files(), 1);
+    }
+
+    #[test]
+    fn an_unreadable_undo_file_is_ignored() {
+        let dir = crate::testing::TempDir::new("undofile-bad");
+        let (path, undo) = (dir.join("a.txt"), dir.join("undo"));
+        std::fs::write(&path, "one\n").unwrap();
+        let mut buffer = Buffer::open(&path).unwrap();
+        buffer.keep_undo_in(&undo);
+        buffer.insert(Position::default(), "x");
+        buffer.commit_change(Position::default());
+        buffer.save().unwrap();
+        let file = std::fs::read_dir(&undo)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let written = std::fs::read_to_string(&file).unwrap();
+        for broken in [
+            written.replace("yked-undo 1", "yked-undo 9"),
+            written[..written.len() - 3].to_string(),
+            String::new(),
+        ] {
+            std::fs::write(&file, broken).unwrap();
+            let mut buffer = Buffer::open(&path).unwrap();
+            buffer.keep_undo_in(&undo);
+            assert_eq!(buffer.undo(), None);
+            assert_eq!(buffer.text(), "xone");
+        }
     }
 
     #[test]

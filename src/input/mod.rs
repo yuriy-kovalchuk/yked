@@ -76,6 +76,16 @@ impl Dispatcher {
             return Vec::new();
         }
 
+        // LazyVim's gco / gcO: not motions, so caught before the operator waits for one
+        if self.operator == Some(Operator::Comment)
+            && self.sequence.is_empty()
+            && let Some(above) = [('o', false), ('O', true)]
+                .into_iter()
+                .find_map(|(c, above)| (key == Key::char(c)).then_some(above))
+        {
+            self.reset();
+            return vec![Action::AddCommentLine { above }];
+        }
         if let Some(operator) = self.operator
             && self.sequence.is_empty()
             && operator
@@ -174,10 +184,11 @@ impl Dispatcher {
                 register,
             }],
             (None, Binding::Motion(motion)) => vec![Action::Move { motion, count }],
-            (None, Binding::Put { before }) => vec![Action::Put {
+            (None, Binding::Put { before, style }) => vec![Action::Put {
                 before,
                 count,
                 register,
+                style,
             }],
             (None, Binding::TextObject { object, around }) => {
                 vec![Action::SelectTextObject {
@@ -186,7 +197,22 @@ impl Dispatcher {
                     count,
                 }]
             }
-            (None, Binding::Counted(CountedCommand::Join)) => vec![Action::JoinLines { count }],
+            (None, Binding::Counted(CountedCommand::Join { spaces })) => {
+                vec![Action::JoinLines { count, spaces }]
+            }
+            (
+                None,
+                Binding::Counted(CountedCommand::AddToNumber {
+                    subtract,
+                    progressive,
+                }),
+            ) => {
+                let amount = i64::try_from(count.unwrap_or(1)).unwrap_or(i64::MAX);
+                vec![Action::AddToNumber {
+                    delta: if subtract { -amount } else { amount },
+                    progressive,
+                }]
+            }
             (None, Binding::Counted(CountedCommand::RepeatChange)) => {
                 vec![Action::RepeatChange { count }]
             }
@@ -217,9 +243,29 @@ impl Dispatcher {
                 self.register = Some(ch);
                 Vec::new()
             }
-            CharArgument::Unsupported(message) => {
+            CharArgument::SetMark => {
                 self.reset();
-                vec![Action::Notify(message)]
+                vec![Action::SetMark(ch)]
+            }
+            CharArgument::InsertRegister => {
+                self.reset();
+                vec![Action::InsertRegister(ch)]
+            }
+            CharArgument::GoToMark { linewise } => {
+                let motion = Motion::ToMark { mark: ch, linewise };
+                self.resolve(mode, Binding::Motion(motion))
+            }
+            CharArgument::RecordMacro => {
+                self.reset();
+                vec![Action::RecordMacro(ch)]
+            }
+            CharArgument::PlayMacro => {
+                let count = self.total_count();
+                self.reset();
+                vec![Action::PlayMacro {
+                    register: ch,
+                    count,
+                }]
             }
             CharArgument::Replace => {
                 let actions = match self.operator {
@@ -243,16 +289,14 @@ impl Dispatcher {
         };
         match key.code {
             KeyCode::Enter => {
+                let reversed = !*forward;
                 let set = Action::SetSearch {
                     pattern: std::mem::take(pattern),
-                    forward: *forward,
                 };
                 self.search_input = None;
                 let mut actions = vec![set];
-                actions.extend(self.resolve(
-                    mode,
-                    Binding::Motion(Motion::SearchNext { reversed: false }),
-                ));
+                actions
+                    .extend(self.resolve(mode, Binding::Motion(Motion::SearchNext { reversed })));
                 return actions;
             }
             KeyCode::Esc => self.reset(),
@@ -504,6 +548,7 @@ mod tests {
                 before: true,
                 count: Some(3),
                 register: Some('b'),
+                style: crate::action::PutStyle::Plain,
             }]
         );
     }

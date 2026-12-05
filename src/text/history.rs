@@ -82,6 +82,103 @@ impl History {
     fn current(&self) -> Option<usize> {
         self.done.last().map(|change| change.id)
     }
+
+    /// Whether nothing was ever changed (or the history was never kept).
+    pub fn is_empty(&self) -> bool {
+        self.done.is_empty() && self.undone.is_empty() && self.pending.is_empty()
+    }
+
+    /// The changes as text for an undo file: the last id, how many changes can be undone
+    /// and redone, then each change (its id, the cursor before it, its edits) and each edit
+    /// (where, then the removed and inserted text, each as its length in bytes, `:`, the
+    /// bytes). Only the last `MAX_KEPT` undoable changes are written.
+    pub fn to_text(&self) -> String {
+        let done = &self.done[self.done.len().saturating_sub(MAX_KEPT)..];
+        let mut text = format!("{}\n{} {}\n", self.next_id, done.len(), self.undone.len());
+        for change in done.iter().chain(&self.undone) {
+            let Position { line, col } = change.cursor_before;
+            text += &format!("{} {line} {col} {}\n", change.id, change.edits.len());
+            for edit in &change.edits {
+                text += &format!(
+                    "{} {}:{}{}:{}\n",
+                    edit.at,
+                    edit.removed.len(),
+                    edit.removed,
+                    edit.inserted.len(),
+                    edit.inserted
+                );
+            }
+        }
+        text
+    }
+
+    /// The history `to_text` wrote, as it stood after the save; `None` if `text` isn't one.
+    pub fn from_text(text: &str) -> Option<Self> {
+        let mut reader = Reader(text);
+        let next_id = reader.number('\n')?;
+        let done_count = reader.number(' ')?;
+        let undone_count = reader.number('\n')?;
+        let mut changes = Vec::new();
+        for _ in 0..done_count + undone_count {
+            let id = reader.number(' ')?;
+            let cursor_before = Position::new(reader.number(' ')?, reader.number(' ')?);
+            let edit_count = reader.number('\n')?;
+            let edits = (0..edit_count)
+                .map(|_| {
+                    let at = reader.number(' ')?;
+                    let removed = reader.string()?;
+                    let inserted = reader.string()?;
+                    reader.0 = reader.0.strip_prefix('\n')?;
+                    Some(Edit {
+                        at,
+                        removed,
+                        inserted,
+                    })
+                })
+                .collect::<Option<_>>()?;
+            changes.push(Change {
+                id,
+                edits,
+                cursor_before,
+            });
+        }
+        if !reader.0.is_empty() {
+            return None;
+        }
+        let undone = changes.split_off(done_count);
+        let mut history = Self {
+            done: changes,
+            undone,
+            pending: Vec::new(),
+            next_id,
+            saved: None,
+        };
+        history.mark_saved();
+        Some(history)
+    }
+}
+
+/// More undoable changes than this aren't written to an undo file (LazyVim's 'undolevels').
+const MAX_KEPT: usize = 10_000;
+
+/// Reads an undo file's text from the front.
+struct Reader<'a>(&'a str);
+
+impl Reader<'_> {
+    /// A number up to `end`, which is skipped.
+    fn number(&mut self, end: char) -> Option<usize> {
+        let (number, rest) = self.0.split_once(end)?;
+        self.0 = rest;
+        number.parse().ok()
+    }
+
+    /// A string written as its length in bytes, `:`, then its bytes.
+    fn string(&mut self) -> Option<String> {
+        let len = self.number(':')?;
+        let text = self.0.get(..len)?;
+        self.0 = &self.0[len..];
+        Some(text.to_string())
+    }
 }
 
 fn reversed(edit: &Edit) -> Edit {
@@ -116,6 +213,31 @@ mod tests {
         assert_eq!(edits[1].removed, "a");
         assert_eq!(cursor, Position::new(0, 0));
         assert!(history.undo().is_none());
+    }
+
+    #[test]
+    fn the_history_reads_back_from_its_text() {
+        let mut history = History::default();
+        history.record(insert(0, "a\nb:7 "));
+        history.record(Edit {
+            at: 1,
+            removed: "\n".to_string(),
+            inserted: "é".to_string(),
+        });
+        history.commit(Position::new(2, 3));
+        history.record(insert(0, "x"));
+        history.commit(Position::default());
+        history.undo();
+        let text = history.to_text();
+        let mut again = History::from_text(&text).unwrap();
+        assert_eq!(again.to_text(), text);
+        assert!(!again.is_modified());
+        assert_eq!(again.redo().unwrap(), [insert(0, "x")]);
+        again.undo();
+        let (edits, cursor) = again.undo().unwrap();
+        assert_eq!((edits.len(), cursor), (2, Position::new(2, 3)));
+        assert!(History::from_text(&text[..text.len() - 1]).is_none());
+        assert!(History::from_text(&format!("{text}x")).is_none());
     }
 
     #[test]

@@ -16,6 +16,7 @@ mod merge_view;
 mod message_box;
 mod popup;
 mod project;
+mod recent;
 mod search;
 mod session;
 mod syntax;

@@ -108,6 +108,37 @@ pub fn prev_start(buffer: &Buffer, from: Position, kind: WordKind, count: usize)
     })
 }
 
+/// `ge`: back to the last char of the word before; an empty line counts as a word.
+pub fn prev_end(buffer: &Buffer, from: Position, kind: WordKind, count: usize) -> Position {
+    scan::repeat(count, from, |from| {
+        let start = class_at(buffer, from, kind);
+        let mut pos = from;
+        // off the word under the cursor
+        loop {
+            let Some(prev) = scan::prev(buffer, pos) else {
+                return pos;
+            };
+            pos = prev;
+            if is_empty_line_start(buffer, pos) {
+                return pos;
+            }
+            match class_at(buffer, pos, kind) {
+                Class::Blank => break,
+                class if class != start || start == Class::Blank => return pos,
+                _ => {}
+            }
+        }
+        // over the blanks to the word before
+        while !is_empty_line_start(buffer, pos) && class_at(buffer, pos, kind) == Class::Blank {
+            match scan::prev(buffer, pos) {
+                Some(prev) => pos = prev,
+                None => return pos,
+            }
+        }
+        pos
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use crate::testing::assert_normal;
@@ -133,6 +164,24 @@ mod tests {
         assert_normal(&[
             ("|foo.bar baz", "W", "foo.bar |baz"),
             ("|a.b c.d e", "2W", "a.b c.d |e"),
+        ]);
+    }
+
+    #[test]
+    fn ge_moves_back_to_the_previous_word_end() {
+        assert_normal(&[
+            ("foo b|ar", "ge", "fo|o bar"),
+            ("foo |bar", "ge", "fo|o bar"),
+            ("foo.b|ar", "ge", "foo|.bar"),
+            ("foo   |bar", "ge", "fo|o   bar"),
+            ("foo\n  |bar", "ge", "fo|o\n  bar"),
+            ("foo\n\n|bar", "ge", "foo\n|\nbar"),
+            ("a b c |d", "3ge", "|a b c d"),
+            ("f|oo", "ge", "|foo"),
+            ("foo.b|ar", "gE", "|foo.bar"),
+            ("a.b c.|d", "gE", "a.|b c.d"),
+            ("foo b|ar", "dge", "fo|r"),
+            ("foo b|ar", "vgey", "fo|o bar"),
         ]);
     }
 

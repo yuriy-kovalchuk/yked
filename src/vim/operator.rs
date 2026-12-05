@@ -2,6 +2,7 @@
 //!
 //! Adding an operator: an `Operator` variant, its binding, and its arm in `Editor::operate`.
 
+use super::indent::{advance, display_col};
 use super::motion::{MotionKind, first_non_blank};
 use crate::text::{Buffer, Position};
 
@@ -22,6 +23,12 @@ pub enum Operator {
     SwapCase,
     /// `gc`: comments the lines out, or back in when they all are, as Neovim's `gc`.
     Comment,
+    /// `=`: indents the lines again, following brackets.
+    Reindent,
+    /// `gq` / `gw` (`keep_cursor`): wraps the lines to the text width.
+    Format {
+        keep_cursor: bool,
+    },
 }
 
 impl Operator {
@@ -32,11 +39,14 @@ impl Operator {
             Operator::Uppercase => Some('U'),
             Operator::SwapCase => Some('~'),
             Operator::Comment => Some('c'),
+            Operator::Format { keep_cursor: false } => Some('q'),
+            Operator::Format { keep_cursor: true } => Some('w'),
             Operator::Delete
             | Operator::Change
             | Operator::Yank
             | Operator::Indent
-            | Operator::Outdent => None,
+            | Operator::Outdent
+            | Operator::Reindent => None,
         }
     }
 }
@@ -48,6 +58,14 @@ pub enum Range {
     Chars { start: Position, end: Position },
     /// Whole lines, `first` to `last` inclusive.
     Lines { first: usize, last: usize },
+    /// A rectangle (Visual block): on lines `first` to `last`, the chars between screen
+    /// columns `left` and `right`, both included; `right` is `usize::MAX` to each line's end.
+    Block {
+        first: usize,
+        last: usize,
+        left: usize,
+        right: usize,
+    },
 }
 
 impl Range {
@@ -98,8 +116,80 @@ impl Range {
         Range::Chars { start, end }
     }
 
+    /// A Visual block between `anchor` and `cursor`, their chars included; `to_end` (after
+    /// `$`) reaches each line's end.
+    pub fn block(buffer: &Buffer, anchor: Position, cursor: Position, to_end: bool) -> Self {
+        let span = |pos: Position| {
+            let line = buffer.line(pos.line);
+            let start = display_col(line.chars(), pos.col);
+            let end = line
+                .get_char(pos.col)
+                .map_or(start + 1, |c| advance(start, c));
+            (start, end.max(start + 1) - 1)
+        };
+        let ((a_start, a_end), (c_start, c_end)) = (span(anchor), span(cursor));
+        Range::Block {
+            first: anchor.line.min(cursor.line),
+            last: anchor.line.max(cursor.line),
+            left: a_start.min(c_start),
+            right: if to_end { usize::MAX } else { a_end.max(c_end) },
+        }
+    }
+
+    /// The part of `line` a range covers, as chars of that line; a block becomes the chars
+    /// in its columns. Other ranges are returned as they are.
+    pub fn on_line(self, buffer: &Buffer, line: usize) -> Self {
+        match self {
+            Range::Block {
+                first,
+                last,
+                left,
+                right,
+            } => {
+                let cols = if (first..=last).contains(&line) {
+                    block_cols(buffer, line, left, right)
+                } else {
+                    0..0
+                };
+                Range::Chars {
+                    start: Position::new(line, cols.start),
+                    end: Position::new(line, cols.end),
+                }
+            }
+            range => range,
+        }
+    }
+
     pub fn is_empty(self) -> bool {
         matches!(self, Range::Chars { start, end } if start == end)
+    }
+}
+
+/// The chars of `line` that show between screen columns `left` and `right` (both included);
+/// an empty range at the line's end when it is shorter.
+pub fn block_cols(
+    buffer: &Buffer,
+    line: usize,
+    left: usize,
+    right: usize,
+) -> std::ops::Range<usize> {
+    let mut start = None;
+    let mut end = 0;
+    let mut col = 0;
+    for (index, c) in buffer.line(line).chars().enumerate() {
+        let next = advance(col, c).max(col + 1);
+        if next > left && col <= right {
+            start.get_or_insert(index);
+            end = index + 1;
+        }
+        col = next;
+    }
+    match start {
+        Some(start) => start..end,
+        None => {
+            let len = buffer.line_len(line);
+            len..len
+        }
     }
 }
 

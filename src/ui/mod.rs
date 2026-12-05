@@ -30,11 +30,11 @@ use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Clear, Paragraph};
-use ropey::RopeSlice;
+use ropey::{Rope, RopeSlice};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::diff_view::DiffView;
-use crate::editor::{Area, Editor, Flash, Preview, WindowId};
+use crate::editor::{Area, Editor, Flash, JumpLabels, Preview, WindowId};
 use crate::git::blame::Blame;
 use crate::git::{FileStatus, Hunk, HunkKind, LineChanges, Status as GitStatus};
 use crate::git_panel::{Divider, GitPanel};
@@ -64,11 +64,28 @@ const ANNOTATION_AGES: [Color; 5] = [
     Color::Rgb(0x6a, 0x6a, 0x6a),
 ];
 const UNPRINTABLE: char = '\u{fffd}';
+/// `<Space>uW`: how a space and a tab look, faint over the text's own colours.
+const WHITESPACE_SPACE: &str = "·";
+const WHITESPACE_TAB: &str = "→";
+const WHITESPACE_STYLE: Style = Style::new().fg(Color::Rgb(0x55, 0x58, 0x5c));
+/// After a closed fold's first line: how many lines it hides.
+const FOLD_STYLE: Style = Style::new()
+    .fg(Color::Rgb(0x80, 0x80, 0x80))
+    .bg(Color::Rgb(0x3b, 0x3f, 0x41));
 const GUTTER_STYLE: Style = Style::new().fg(Color::DarkGray);
 const CURRENT_LINE_NUMBER_STYLE: Style = Style::new().fg(Color::Gray);
 /// Text a yank just copied, for a moment.
 const FLASH_STYLE: Style = Style::new().bg(Color::Rgb(0x6a, 0x5d, 0x2e));
 const SELECTION_STYLE: Style = Style::new().bg(Color::Rgb(0x21, 0x42, 0x83));
+/// While `s` / `S` labels show: the text dims, matches light up, labels stand out (flash's look).
+const JUMP_BACKDROP_STYLE: Style = Style::new().fg(Color::Rgb(0x60, 0x63, 0x66));
+const JUMP_MATCH_STYLE: Style = Style::new()
+    .fg(Color::Rgb(0xdf, 0xe1, 0xe5))
+    .bg(Color::Rgb(0x3b, 0x51, 0x6b));
+const JUMP_LABEL_STYLE: Style = Style::new()
+    .fg(Color::Rgb(0x1e, 0x1f, 0x22))
+    .bg(Color::Rgb(0xff, 0x6b, 0xa8))
+    .add_modifier(Modifier::BOLD);
 /// Search matches, as Darcula's search results; the current one stands out.
 const SEARCH_MATCH_STYLE: Style = Style::new().bg(Color::Rgb(0x32, 0x59, 0x3d));
 const CURRENT_MATCH_STYLE: Style = Style::new()
@@ -268,7 +285,10 @@ impl ScreenLayout {
         }
         let viewport = content.view.viewport.get();
         let buffer = content.document.buffer();
-        let line = (viewport.top + usize::from(y - body.y)).min(buffer.last_line());
+        // a row a closed fold takes shows its first line
+        let folds = &content.view.folds;
+        let row = folds.row_of(viewport.top) + usize::from(y - body.y);
+        let line = folds.line_at_row(row).min(buffer.last_line());
         let screen_col = viewport.left + usize::from(x - body.x);
         let mut shown = 0;
         let col = buffer
@@ -604,40 +624,66 @@ fn render_window(
     let cursor = content.view.cursor();
     let line = cursor.line.min(buffer.last_line());
     let cursor = Position::new(line, cursor.col.min(buffer.line_len(line)));
-    let cursor_col = screen_width(buffer.line(cursor.line), cursor.col);
+    let folds = &content.view.folds;
+    // in a closed fold, the cursor shows at the start of the fold's line
+    let cursor_col = if folds.around(cursor.line).is_some() {
+        0
+    } else {
+        screen_width(buffer.line(cursor.line), cursor.col)
+    };
+    let cursor_row = folds.row_of(cursor.line);
     let mut viewport = content.view.viewport.get();
     if content.view.center_cursor.take() {
-        viewport.top = cursor
-            .line
-            .saturating_sub(usize::from(body_area.height) / 2);
+        let top = cursor_row.saturating_sub(usize::from(body_area.height) / 2);
+        viewport.top = folds.line_at_row(top);
     }
     viewport.follow(
         cursor.line,
         cursor_col,
-        body_area.width.into(),
-        body_area.height.into(),
+        (body_area.width.into(), body_area.height.into()),
+        buffer.last_line(),
+        folds,
     );
     content.view.viewport.set(viewport);
 
-    let visible = viewport.top
-        ..buffer
-            .line_count()
-            .min(viewport.top + body_area.height as usize);
+    // the line each row shows, and the last line of a closed fold drawn there
+    let mut rows: Vec<(usize, Option<usize>)> = Vec::new();
+    let mut next = viewport.top;
+    while rows.len() < usize::from(body_area.height) && next < buffer.line_count() {
+        match folds.around(next) {
+            Some((start, end)) => {
+                rows.push((start, Some(end)));
+                next = end + 1;
+            }
+            None => {
+                rows.push((next, None));
+                next += 1;
+            }
+        }
+    }
+    let visible = viewport.top..next;
     let hunks = buffer
         .path()
         .and_then(|path| Some(line_changes?.of(path)))
         .unwrap_or_default();
-    let numbers: Vec<Line> = visible
-        .clone()
-        .map(|line| {
-            let style = if line == cursor.line {
+    let numbers: Vec<Line> = rows
+        .iter()
+        .map(|&(line, _)| {
+            let row = folds.row_of(line);
+            let style = if row == cursor_row {
                 CURRENT_LINE_NUMBER_STYLE
             } else {
                 GUTTER_STYLE
             };
+            // relative: how many rows away from the cursor's, which keeps its own number
+            let shown = if editor.relative_numbers() && row != cursor_row {
+                row.abs_diff(cursor_row)
+            } else {
+                line + 1
+            };
             let number = format!(
                 "{:>width$}",
-                line + 1,
+                shown,
                 width = gutter_width - GUTTER_PADDING - annotation_width
             );
             Line::from(vec![
@@ -650,6 +696,7 @@ fn render_window(
         .collect();
     let selection = editor.selection().filter(|_| is_active);
     let flash = editor.flash().filter(|_| is_active);
+    let jump_labels = editor.jump_labels().filter(|_| is_active);
     let highlights = content.document.highlights(visible.clone());
     // while a pattern is typed, its matches show as it grows; afterwards, the last search's
     let (matches, current_match) = match search_prompt.filter(|_| is_active) {
@@ -663,23 +710,46 @@ fn render_window(
         matches: &matches,
         current: current_match,
     };
-    let text: Vec<Line> = visible
-        .map(|line| {
-            let mut styles =
-                line_styles(line, buffer.line_len(line), &highlights, &found, selection);
-            if let Some(Flash::Text(range)) = flash
-                && let Some(cols) = selected_cols(range, line, buffer.line_len(line))
-            {
-                for cell in styles.iter_mut().take(cols.end).skip(cols.start) {
-                    *cell = cell.patch(FLASH_STYLE);
-                }
+    let drawn_text_line = |line: usize| {
+        let selection = selection.map(|range| range.on_line(buffer, line));
+        let mut styles = line_styles(line, buffer.line_len(line), &highlights, &found, selection);
+        if let Some(Flash::Text(range)) = flash
+            && let Some(cols) =
+                selected_cols(range.on_line(buffer, line), line, buffer.line_len(line))
+        {
+            for cell in styles.iter_mut().take(cols.end).skip(cols.start) {
+                *cell = cell.patch(FLASH_STYLE);
             }
-            visible_line(
-                buffer.line(line),
+        }
+        if let Some(labels) = jump_labels {
+            let text = labelled_line(buffer.line(line), line, labels, &mut styles);
+            return drawn_line(
+                text.slice(..),
                 viewport.left,
                 body_area.width.into(),
                 &styles,
-            )
+                editor.shows_whitespace(),
+            );
+        }
+        drawn_line(
+            buffer.line(line),
+            viewport.left,
+            body_area.width.into(),
+            &styles,
+            editor.shows_whitespace(),
+        )
+    };
+    let text: Vec<Line> = rows
+        .iter()
+        .map(|&(line, fold_end)| {
+            let mut drawn = drawn_text_line(line);
+            if let Some(end) = fold_end {
+                let hidden = crate::text::counted(end - line + 1, "line");
+                drawn
+                    .spans
+                    .push(Span::styled(format!(" ··· {hidden} "), FOLD_STYLE));
+            }
+            drawn
         })
         .collect();
     frame.render_widget(Paragraph::new(numbers), gutter_area);
@@ -697,7 +767,7 @@ fn render_window(
     };
     let cursor_at = (
         body_area.x + (cursor_col - viewport.left) as u16,
-        body_area.y + (cursor.line - viewport.top) as u16,
+        body_area.y + (cursor_row - folds.row_of(viewport.top)) as u16,
     );
     (window, Some(cursor_at))
 }
@@ -959,8 +1029,11 @@ fn render_status(
     ]);
     let cursor = editor.cursor().pos;
     let language = editor.language_name().unwrap_or("Plain text");
+    let recording = editor
+        .recording_macro()
+        .map_or_else(String::new, |register| format!("recording @{register}  "));
     let right = format!(
-        "{}  {language}  {}:{} ",
+        "{recording}{}  {language}  {}:{} ",
         pending_keys(pending),
         cursor.line + 1,
         cursor.col + 1
@@ -975,6 +1048,49 @@ fn render_status(
     frame.render_widget(Paragraph::new(left).style(STATUS_STYLE), left_area);
     frame.render_widget(Paragraph::new(right).style(STATUS_STYLE), right_area);
     branch_area
+}
+
+/// `line` while `s` / `S` labels show: dimmed, its matches lit, each label over the char
+/// after its match (`S`: also over its node's first char), past the end if need be.
+fn labelled_line(
+    text: RopeSlice,
+    line: usize,
+    labels: &JumpLabels,
+    styles: &mut Vec<Style>,
+) -> Rope {
+    for style in styles.iter_mut() {
+        *style = style.patch(JUMP_BACKDROP_STYLE);
+    }
+    let mut chars: Vec<char> = text.chars().collect();
+    let mut placed = Vec::new();
+    for target in &labels.targets {
+        if labels.nodes && target.start.line == line {
+            placed.push((target.start.col, target.label));
+        }
+        if !labels.nodes && target.start.line == line {
+            for style in styles
+                .iter_mut()
+                .take(target.end.col)
+                .skip(target.start.col)
+            {
+                *style = style.patch(JUMP_MATCH_STYLE);
+            }
+        }
+        if target.end.line == line {
+            placed.push((target.end.col, target.label));
+        }
+    }
+    for (col, label) in placed {
+        if chars.len() <= col {
+            chars.resize(col + 1, ' ');
+        }
+        chars[col] = label;
+        if styles.len() <= col + 1 {
+            styles.resize(col + 2, Style::new());
+        }
+        styles[col] = JUMP_LABEL_STYLE;
+    }
+    Rope::from(chars.into_iter().collect::<String>())
 }
 
 /// Pending keys as typed, like vim's `showcmd`.
@@ -998,6 +1114,7 @@ fn screen_width(line: RopeSlice, chars: usize) -> usize {
 }
 
 /// Char columns of `line` inside the selection; past the text when its line break is selected.
+/// A block is first cut to the line with `Range::on_line`.
 pub(super) fn selected_cols(
     range: Range,
     line: usize,
@@ -1013,6 +1130,7 @@ pub(super) fn selected_cols(
             let to = if line == end.line { end.col } else { len + 1 };
             (from < to).then_some(from..to)
         }
+        Range::Block { .. } => None,
     }
 }
 
@@ -1020,6 +1138,17 @@ pub(super) fn selected_cols(
 /// char drawn in its style from `styles`. `styles` has one more entry than the line has chars:
 /// the line break, drawn as one cell when it has a background (it is selected).
 fn visible_line(line: RopeSlice, left: usize, width: usize, styles: &[Style]) -> Line<'static> {
+    drawn_line(line, left, width, styles, false)
+}
+
+/// `visible_line`, with spaces and tabs drawn as faint `·` and `→` when `whitespace` is set.
+fn drawn_line(
+    line: RopeSlice,
+    left: usize,
+    width: usize,
+    styles: &[Style],
+    whitespace: bool,
+) -> Line<'static> {
     let mut segments: Vec<(String, Style)> = Vec::new();
     let mut push = |text: &str, style: Style| match segments.last_mut() {
         Some((last, last_style)) if *last_style == style => last.push_str(text),
@@ -1032,12 +1161,17 @@ fn visible_line(line: RopeSlice, left: usize, width: usize, styles: &[Style]) ->
             break;
         }
         if col >= left && col + char_width <= left + width {
-            let shown = match c {
-                '\t' => " ".repeat(char_width),
-                c if c.is_control() => UNPRINTABLE.to_string(),
-                c => c.to_string(),
-            };
-            push(&shown, styles[index]);
+            let style = styles[index];
+            match c {
+                ' ' if whitespace => push(WHITESPACE_SPACE, style.patch(WHITESPACE_STYLE)),
+                '\t' if whitespace => {
+                    push(WHITESPACE_TAB, style.patch(WHITESPACE_STYLE));
+                    push(&" ".repeat(char_width - 1), style);
+                }
+                '\t' => push(&" ".repeat(char_width), style),
+                c if c.is_control() => push(&UNPRINTABLE.to_string(), style),
+                c => push(&c.to_string(), style),
+            }
         }
         col += char_width;
     }
@@ -1056,7 +1190,7 @@ fn visible_line(line: RopeSlice, left: usize, width: usize, styles: &[Style]) ->
 /// The style of each char of `line` (and its line break): syntax colours, then the selection.
 /// The first row to show so that `selected` is in a window of `height` rows, moving as
 /// little as possible from `top`.
-fn scrolled_to(top: usize, selected: usize, height: usize) -> usize {
+pub(super) fn scrolled_to(top: usize, selected: usize, height: usize) -> usize {
     if height == 0 || selected < top {
         selected
     } else if selected >= top + height {
@@ -1501,6 +1635,106 @@ cd",
         assert_eq!(
             highlighted(&editor, 7, 3),
             ["...###.", "...#...", "......."]
+        );
+    }
+
+    #[test]
+    fn line_numbers_count_from_the_cursor_line_until_toggled() {
+        let text = "a\nb\nc\nd";
+        let rows = screen(&editor_after(Buffer::from_text(text), "jj"), 20, 7);
+        let numbers: Vec<&str> = rows[1..5].iter().map(|row| row[..3].trim()).collect();
+        assert_eq!(numbers, ["2", "1", "3", "1"]);
+        let editor = editor_after(Buffer::from_text(text), "jj uL");
+        let rows = screen(&editor, 20, 7);
+        let numbers: Vec<&str> = rows[1..5].iter().map(|row| row[..3].trim()).collect();
+        assert_eq!(numbers, ["1", "2", "3", "4"]);
+        assert_eq!(editor.status(), Some("Line numbers"));
+    }
+
+    #[test]
+    fn jump_labels_cover_the_char_after_each_match_over_dimmed_text() {
+        let editor = editor_after(Buffer::from_text("foo fox\nfoo"), "sfo");
+        let rows = screen(&editor, 20, 6);
+        // labels a and s over the chars after "fo"; the cursor's own match gets none
+        assert!(rows[1].ends_with("foo foa          "), "{rows:#?}");
+        assert!(rows[2].ends_with("fos              "), "{rows:#?}");
+        let (label, matched) = (JUMP_LABEL_STYLE.bg, JUMP_MATCH_STYLE.bg);
+        assert_eq!(
+            backgrounds(&Screen::of(&editor), 12, 0),
+            [None, None, None, None, matched, matched, label, None, None]
+        );
+    }
+
+    #[test]
+    fn a_closed_fold_is_one_row_saying_how_many_lines_it_hides() {
+        // without a grammar, the indented lines fold under the line before them
+        let editor = editor_after(Buffer::from_text("a\n  b\n  c\nd\ne"), "zcj");
+        let rows = screen(&editor, 30, 6);
+        assert!(rows[1].starts_with("1  a ··· 3 lines"), "{rows:#?}");
+        // relative numbers count the fold as one row
+        assert!(rows[2].starts_with("4  d"), "{rows:#?}");
+        assert!(rows[3].starts_with("1  e"), "{rows:#?}");
+        let layout = layout_of(&editor, None, 30, 6);
+        assert_eq!(
+            layout.target_at(&editor, 3, 3),
+            MouseTarget::Text(1, Position::new(4, 0))
+        );
+        // the cursor is drawn on the fold's row when it is inside
+        let editor = editor_after(Buffer::from_text("a\n  b\n  c\nd\ne"), "jjzc");
+        let mut terminal = Terminal::new(TestBackend::new(30, 6)).unwrap();
+        terminal
+            .draw(|frame| {
+                render(frame, &Screen::of(&editor));
+            })
+            .unwrap();
+        let cursor = terminal.get_cursor_position().unwrap();
+        assert_eq!((cursor.x, cursor.y), (3, 1));
+    }
+
+    #[test]
+    fn scrolling_counts_a_closed_fold_as_one_row() {
+        // 40 indented lines under the first; 10 more after them
+        let mut lines = vec!["top".to_string()];
+        lines.extend((0..40).map(|n| format!("  {n}")));
+        lines.extend((0..10).map(|n| format!("end {n}")));
+        let text = lines.join("\n");
+        // G: the last line is the 12th row, so the view needn't move
+        let editor = editor_after(Buffer::from_text(&text), "zcG");
+        let rows = screen(&editor, 30, 16);
+        assert!(rows[1].contains("top ··· 41 lines"), "{rows:#?}");
+        assert!(rows[11].contains("end 9"), "{rows:#?}");
+        // Ctrl+D goes half the test's 21-row window down: 10 rows, the fold being one
+        let editor = editor_after(Buffer::from_text(&text), "zc<C-d>");
+        assert_eq!(editor.cursor().pos.line, 41 + 9);
+    }
+
+    #[test]
+    fn whitespace_shows_as_faint_dots_and_arrows_once_toggled() {
+        let text = "a b\n\tc";
+        let plain = screen(&editor_after(Buffer::from_text(text), ""), 20, 6);
+        assert!(
+            plain[1].contains("a b") && !plain[1].contains('·'),
+            "{plain:#?}"
+        );
+        let editor = editor_after(Buffer::from_text(text), " uW");
+        assert!(editor.shows_whitespace());
+        let rows = screen(&editor, 20, 6);
+        assert!(rows[1].contains("a·b"), "{rows:#?}");
+        let tab = format!("→{}c", " ".repeat(TAB_STOP - 1));
+        assert!(rows[2].contains(&tab), "{rows:#?}");
+        // the text itself is untouched, and the same keys hide them again
+        assert_eq!(editor.buffer().text(), text);
+        let editor = editor_after(Buffer::from_text(text), " uW uW");
+        assert!(!screen(&editor, 20, 6)[1].contains('·'));
+        assert_eq!(editor.status(), Some("Whitespace hidden"));
+    }
+
+    #[test]
+    fn a_block_selection_covers_the_same_columns_on_each_line() {
+        let editor = editor_after(Buffer::from_text("abcd\nx\nabcd"), "l<C-v>jjl");
+        assert_eq!(
+            highlighted(&editor, 8, 3),
+            ["....##..", "........", "....##.."]
         );
     }
 
@@ -1973,6 +2207,7 @@ cd",
                         None,
                         FileFilter::default(),
                     ),
+                    title: None,
                 }));
                 let screen = Screen {
                     popup: Some(&popup),
@@ -2251,7 +2486,7 @@ cd",
 
     #[test]
     fn the_help_lists_sections_keys_and_descriptions() {
-        let popup = Popup::Help(crate::help::Help::open());
+        let popup = Popup::Help(crate::help::Help::open_at("Split windows"));
         let editor = editor_after(Buffer::from_text(""), "");
         let mut terminal = Terminal::new(TestBackend::new(110, 40)).unwrap();
         terminal
@@ -2266,17 +2501,24 @@ cd",
             .unwrap();
         let screen = terminal.backend().buffer();
         let text: Vec<String> = crate::testing::screen_rows(screen);
+        let shown = text.join("\n");
         let at = |needle: &str| text.iter().position(|line| line.contains(needle));
-        assert!(at("Help: keys and commands").is_some(), "{text:#?}");
-        let start = at(" Start here").expect("first section");
-        let row = at(":q<CR>").expect("an entry");
-        assert!(row > start, "{text:#?}");
+        assert!(at("Help: keys and commands").is_some(), "{shown}");
+        // the list on the left marks the section shown, the keys on the right start with it
+        assert!(at("▸ Split windows").is_some(), "{shown}");
+        let title = at("│ Split windows").expect(&shown);
+        assert!(text[title].contains("NORMAL"), "{shown}");
+        assert!(at("  Start here").is_some(), "{shown}");
+        // a long entry goes on in its own columns, inside the popup
+        let row = at("Ctrl+W +  Ctrl+W -").expect(&shown);
         assert!(
-            text[row].contains("close the file (or split window); in an empty editor, quit"),
-            "{}",
-            text[row]
+            text[row].contains("make the window a line taller"),
+            "{shown}"
         );
-        assert!(at("entries").is_some(), "{text:#?}");
+        assert!(text[row + 1].contains("count: that many)"), "{shown}");
+        let row = at("Ctrl+<Up>  Ctrl+<Down>").expect(&shown);
+        assert!(text[row + 1].contains("Ctrl+<Right>"), "{shown}");
+        assert!(at("keys").is_some(), "{shown}");
     }
 
     #[test]
@@ -2315,8 +2557,9 @@ cd",
     fn split_windows_are_drawn_side_by_side_with_a_divider() {
         let editor = editor_after(Buffer::from_text("ab\ncd"), "<C-w>vjx");
         let rows = screen(&editor, 21, 6);
+        // numbers count from each window's own cursor: line 1 on the left, line 2 on the right
         assert_eq!(rows[1], "1  ab     │1  ab     ");
-        assert_eq!(rows[2], "2  d      │2  d      ");
+        assert_eq!(rows[2], "1  d      │2  d      ");
 
         let layout = layout_of(&editor, None, 21, 6);
         let [left, right] = editor.layout().windows()[..] else {

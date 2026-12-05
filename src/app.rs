@@ -32,6 +32,9 @@ pub fn run(buffers: Vec<Buffer>, project: Option<ProjectTree>) -> io::Result<()>
         buffers.next().unwrap_or_default(),
         Box::new(SystemClipboard),
     );
+    if let Some(home) = crate::recent::yked_home() {
+        editor = editor.with_undo_folder(home.join("undo"));
+    }
     for buffer in buffers {
         editor.open(buffer);
     }
@@ -41,6 +44,9 @@ pub fn run(buffers: Vec<Buffer>, project: Option<ProjectTree>) -> io::Result<()>
         session = session.with_project(tree);
     }
     session = session.with_git();
+    if let Some(home) = crate::recent::yked_home() {
+        session = session.with_recent_files(home.join("recent"));
+    }
     let mut terminal = ratatui::init();
     // yked takes the mouse, so a drag selects inside one panel instead of across the screen;
     // a paste arrives as one event rather than as keys, which would autoindent each line
@@ -224,11 +230,13 @@ fn mouse_target(
 fn cursor_style(mode: Mode) -> SetCursorStyle {
     match mode {
         Mode::Normal => SetCursorStyle::SteadyBlock,
+        Mode::Replace => SetCursorStyle::SteadyUnderScore,
         Mode::Insert | Mode::Command | Mode::Popup | Mode::CommitMessage | Mode::GitFilter => {
             SetCursorStyle::SteadyBar
         }
         Mode::Visual
         | Mode::VisualLine
+        | Mode::VisualBlock
         | Mode::OperatorPending
         | Mode::ProjectTree
         | Mode::CommitFiles

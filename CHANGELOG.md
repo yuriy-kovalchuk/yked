@@ -7,6 +7,45 @@ refuses a tag with no section or an empty one rather than publishing notes nobod
 
 ## [Unreleased]
 
+### Added
+
+- **Marks**: `m{a-z}` / `m{A-Z}`, `'a` / `` `a ``, `''`, `'.` `'^` `'<` `'>`; marks follow edits.
+- **Visual block mode** (`Ctrl+V`), with `I` / `A` / `c` / `$` on every line and block paste.
+- **More vim keys**: `ge` `gE` `+` `-` `_` `|` `M` `(` `)` `is` `as`, `gJ`, `R`, `Ctrl+A` /
+  `Ctrl+X`, `gp` `gP` `]p` `[p`, `gi`, `gv`, `=`, `gq` / `gw`, `g*` `g#`, `gn` `gN`, `g;` `g,`,
+  `ZZ` `ZQ`, `Ctrl+^`, `gf`, `gx`.
+- **Window keys**: `Ctrl+W x`, `Ctrl+W r` / `R`, `Ctrl+W H J K L`, `Ctrl+W _` / `|`.
+- **Show whitespace**: `<Space>uW` draws spaces as faint `·` and tabs as `→`; again hides them.
+- **Macros**: `q{reg}` records, `@{reg}` plays (with a count), `@@` plays the last one again.
+- **Flash jumps**: `s` labels matches of what you type, `S` labels the code around the cursor.
+- **Insert-mode keys**: `Ctrl+W`, `Ctrl+U`, `Ctrl+R {reg}`, `Ctrl+O {command}`.
+- **Auto-pairs** for brackets and quotes; `<Space>up` turns them off.
+- **Text objects**: `ia` / `aa` (argument), `if` / `af` (function), `ic` / `ac` (class).
+- **LazyVim keys**: `<Space>bd` `<Space>bo` `<Space>qq` `<Space>fn` `<Space>fr` `<Space>,`,
+  `Alt+J` / `Alt+K`, `gco` / `gcO`; `:enew`.
+- **Relative line numbers** (`<Space>uL` turns them off) and a 4-line scroll margin.
+- **Help examples**: `Ctrl+X` in `:help` shows, for every key and command, when to use it
+  and an example.
+- **`:s` repeats and asks**: `&` / `:&` / `:&&` / `:s` repeat the last replacement, `\u` `\l`
+  `\U` `\L` `\e` change its case and `~` is the previous one; `:s/…/…/c` asks about every
+  match (`y` `n` `a` `q` `l`).
+- **Commands over a range of lines**: `:d`, `:y`, `:m`, `:t` / `:co`, `:>`, `:<`, and
+  `:g/{pat}/{cmd}` / `:v/{pat}/{cmd}`, which run one of them on every matching line.
+- **Folds**: `za` `zo` `zc` `zO` `zv` `zM` `zR`, `zj` / `zk`, `[z` / `]z`, by the syntax tree
+  (by indent without one). A closed fold is one line with `··· N lines`; `j` / `k`, counts,
+  scrolling and `dd` / `yy` treat it as one.
+- **Undo across restarts**: each saved file's undo history is kept in `~/.yked/undo`, so `u`
+  goes on after the file is opened again (unless it was changed outside yked).
+
+### Changed
+
+- **`n` / `N`** always search down / up, even after `?` or `#`, as in LazyVim.
+- **`gc`** leaves the cursor where Neovim does (`gcc`: the line's first non-blank).
+- **Visual `s` / `S`** are flash jumps now, as in LazyVim (`c` / `C` still change).
+- **Help**: a list of sections on the left (`<Tab>` goes to the next), badges naming the modes
+  a section's keys work in, keys coloured by kind, filter matches highlighted, long lines
+  wrapped; it opens at the section about where you are.
+
 ## [0.1.0-alpha.3] - 2026-12-05
 
 ### Added

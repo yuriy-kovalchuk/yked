@@ -134,6 +134,9 @@ pub struct Everywhere {
     pub tab: EverywhereTab,
     pub files: FileSearch,
     pub text: FindInFiles,
+    /// Set for a fixed list of files (Recent Files, the open tabs): shown in place of the
+    /// tabs, and there is no Text tab to switch to.
+    pub title: Option<&'static str>,
 }
 
 impl Everywhere {
@@ -142,6 +145,24 @@ impl Everywhere {
             tab: EverywhereTab::Files,
             files: FileSearch::open(root, filter),
             text: FindInFiles::open(root, None, filter),
+            title: None,
+        }
+    }
+
+    /// Only `files` (full paths), under `title`; those under `root` are shown relative to it.
+    pub fn listed(root: &Path, filter: FileFilter, title: &'static str, files: &[PathBuf]) -> Self {
+        let shown = files
+            .iter()
+            .map(|path| {
+                let path = path.strip_prefix(root).unwrap_or(path);
+                path.to_string_lossy().replace('\\', "/")
+            })
+            .collect();
+        Self {
+            tab: EverywhereTab::Files,
+            files: FileSearch::listed(root, shown),
+            text: FindInFiles::open(root, None, filter),
+            title: Some(title),
         }
     }
 
@@ -154,6 +175,9 @@ impl Everywhere {
 
     /// Tab: the other tab, with the query carried over.
     fn switch_tab(&mut self) {
+        if self.title.is_some() {
+            return;
+        }
         let query = self.query().to_string();
         self.tab = match self.tab {
             EverywhereTab::Files => EverywhereTab::Text,
@@ -323,7 +347,8 @@ impl Popup {
         match self {
             Popup::Everywhere(everywhere) => everywhere.switch_tab(),
             Popup::Text(find) => find.next_field(),
-            Popup::Help(_) | Popup::Branches(_) | Popup::Conflicts(_) | Popup::File(_) => {}
+            Popup::Help(help) => help.next_section(),
+            Popup::Branches(_) | Popup::Conflicts(_) | Popup::File(_) => {}
         }
     }
 

@@ -3,8 +3,6 @@
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
 
-use ratatui::crossterm::event::{KeyCode, KeyModifiers};
-
 use crate::editor::Editor;
 use crate::input::Key;
 use crate::session::Session;
@@ -30,63 +28,16 @@ pub fn marked(buffer: &Buffer, pos: Position) -> String {
     text.into_iter().collect()
 }
 
-/// Parses `"ab<Esc><C-s>"` into keys. Supports `<Esc> <CR> <BS> <Del> <Tab> <Left> <Right>
-/// <Home> <End> <lt> <C-x> <M-x>`.
+/// Parses `"ab<Esc><C-s>"` into keys, as `Key::parse_notation`; a `<name>` it doesn't know
+/// fails the test.
 pub fn keys(notation: &str) -> Vec<Key> {
-    let mut keys = Vec::new();
-    let mut rest = notation;
-    while let Some(c) = rest.chars().next() {
-        if c == '<' {
-            let end = rest.find('>').expect("<name> is closed");
-            keys.push(named_key(&rest[1..end]));
-            rest = &rest[end + 1..];
-        } else {
-            keys.push(Key::char(c));
-            rest = &rest[c.len_utf8()..];
-        }
-    }
+    let keys = Key::parse_notation(notation);
+    let written: String = keys.iter().filter_map(|key| key.vim_notation()).collect();
+    assert_eq!(
+        written, notation,
+        "a key in {notation:?} has no name yked knows"
+    );
     keys
-}
-
-fn named_key(name: &str) -> Key {
-    match name {
-        "Esc" => Key::plain(KeyCode::Esc),
-        "CR" => Key::plain(KeyCode::Enter),
-        "BS" => Key::plain(KeyCode::Backspace),
-        "Del" => Key::plain(KeyCode::Delete),
-        "Tab" => Key::plain(KeyCode::Tab),
-        "lt" => Key::char('<'),
-        "F1" => Key::plain(KeyCode::F(1)),
-        "Left" => Key::plain(KeyCode::Left),
-        "Right" => Key::plain(KeyCode::Right),
-        "Home" => Key::plain(KeyCode::Home),
-        "End" => Key::plain(KeyCode::End),
-        "C-Up" | "C-Down" | "C-Left" | "C-Right" => Key {
-            code: match name {
-                "C-Up" => KeyCode::Up,
-                "C-Down" => KeyCode::Down,
-                "C-Left" => KeyCode::Left,
-                _ => KeyCode::Right,
-            },
-            modifiers: KeyModifiers::CONTROL,
-        },
-        _ => {
-            let single = |prefix| {
-                let rest: &str = name.strip_prefix(prefix)?;
-                let mut chars = rest.chars();
-                let c = chars.next()?;
-                chars.next().is_none().then_some(c)
-            };
-            match (single("C-"), single("M-")) {
-                (Some(c), _) => Key::ctrl(c),
-                (_, Some(c)) => Key {
-                    code: KeyCode::Char(c),
-                    modifiers: KeyModifiers::ALT,
-                },
-                _ => panic!("unknown key <{name}>"),
-            }
-        }
-    }
 }
 
 /// Types `notation` into an editor opened on `start`; returns the marked text and the mode.

@@ -2,7 +2,7 @@
 //! `.` (repeat last change), which needs the keys of the last change and so can't live in
 //! either alone. Keys go to whichever side has focus.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -32,6 +32,7 @@ use crate::input::{Dispatcher, Key, Lookup};
 use crate::merge_view::MergeView;
 use crate::popup::{Everywhere, Popup, QueryInput};
 use crate::project::{FileFilter, ProjectTree};
+use crate::recent::RecentFiles;
 use crate::text::Position;
 use crate::text::counted;
 use crate::vim::ex::{self, ExCommand};
@@ -148,6 +149,19 @@ pub struct Session {
     open_url: fn(&str) -> std::io::Result<()>,
     /// The file the Project tool window last showed as current, while it is shown.
     followed: Option<PathBuf>,
+    /// The keys typed since `q{reg}` began recording.
+    macro_keys: Vec<Key>,
+    /// The keys macros being played still have to type, as vim's typeahead: a macro played
+    /// from a macro puts its keys first, and a failed motion drops them all.
+    macro_queue: VecDeque<Key>,
+    /// Whether `macro_queue` is being typed.
+    is_playing_macro: bool,
+    /// The register `@@` plays again.
+    last_macro: Option<char>,
+    /// The files shown lately, for `<leader>fr` and `<leader>,`.
+    recent: RecentFiles,
+    /// The file last noted in `recent`, as the buffer names it.
+    noted: Option<PathBuf>,
     /// The window whose edge (left when true, otherwise top) is being dragged.
     resizing_window: Option<(WindowId, bool)>,
     /// The Git panel's divider being dragged, and which side of the Log it is.
@@ -204,6 +218,12 @@ impl Session {
             is_resizing_tree: false,
             open_url: open_in_browser,
             followed: None,
+            macro_keys: Vec::new(),
+            macro_queue: VecDeque::new(),
+            is_playing_macro: false,
+            last_macro: None,
+            recent: RecentFiles::default(),
+            noted: None,
             resizing_window: None,
             resizing_git: None,
             last_press: None,
@@ -224,6 +244,74 @@ impl Session {
             annotations: HashMap::new(),
             annotated_at: String::new(),
         }
+    }
+
+    /// The same session keeping its recent files in `store` between runs.
+    pub fn with_recent_files(mut self, store: PathBuf) -> Self {
+        self.recent = RecentFiles::load(store);
+        self.note_recent_file();
+        self
+    }
+
+    /// The file shown now goes first in the recent files.
+    fn note_recent_file(&mut self) {
+        let current = self.editor.buffer().path();
+        if current == self.noted.as_deref() {
+            return;
+        }
+        self.noted = current.map(Path::to_path_buf);
+        if let Some(path) = current {
+            let full = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+            self.recent.note(&full);
+        }
+    }
+
+    /// `<leader>fr`: the recent files that still exist, the one shown now left out.
+    fn open_recent_files(&mut self) {
+        let current = self
+            .noted
+            .as_deref()
+            .and_then(|path| path.canonicalize().ok());
+        let files: Vec<PathBuf> = self
+            .recent
+            .files()
+            .iter()
+            .filter(|file| Some(*file) != current.as_ref() && file.is_file())
+            .cloned()
+            .collect();
+        self.open_file_list("Recent Files", &files);
+    }
+
+    /// `<leader>,`: the open files, the last shown first, then this one, as LazyVim's
+    /// buffer list.
+    fn open_tab_switcher(&mut self) {
+        let open: Vec<PathBuf> = self
+            .editor
+            .open_files()
+            .into_iter()
+            .map(|path| path.canonicalize().unwrap_or(path))
+            .collect();
+        let mut files: Vec<PathBuf> = self
+            .recent
+            .files()
+            .iter()
+            .filter(|file| open.contains(file))
+            .cloned()
+            .collect();
+        files.extend(
+            open.into_iter()
+                .filter(|file| !files.contains(file))
+                .collect::<Vec<_>>(),
+        );
+        if files.len() > 1 {
+            files.swap(0, 1);
+        }
+        self.open_file_list("Open Files", &files);
+    }
+
+    fn open_file_list(&mut self, title: &'static str, files: &[PathBuf]) {
+        let everywhere = Everywhere::listed(&self.project_root(), self.file_filter(), title, files);
+        self.open_popup(Popup::Everywhere(Box::new(everywhere)));
     }
 
     /// The same session with the Project tool window shown and focused, as `yked dir` starts.
@@ -515,6 +603,20 @@ impl Session {
     }
 
     /// The keymap layer keys go to: the editor's mode, or the tree's while it has focus.
+    /// `:help`, opened at the section about where it was asked from.
+    fn open_help(&mut self) {
+        let section = match self.focus {
+            Focus::Project => "Project tool window",
+            Focus::Git => "Git panel",
+            Focus::Diff => "Diff viewer",
+            Focus::Merge => "Conflicts and merging",
+            Focus::Commit => "Commit dialog",
+            Focus::Editor if self.editor.is_previewing() => "Markdown preview",
+            Focus::Editor | Focus::Popup => "Start here",
+        };
+        self.open_popup(Popup::Help(Help::open_at(section)));
+    }
+
     pub fn input_mode(&self) -> Mode {
         match self.focus {
             Focus::Project => Mode::ProjectTree,
@@ -608,7 +710,42 @@ impl Session {
     }
 
     pub fn handle_key(&mut self, key: Key) {
+        if self.editor.recording_macro().is_some() {
+            // `q` in NORMAL mode, with nothing half typed, ends the recording
+            if key == Key::char('q') && self.is_idle() && self.focus == Focus::Editor {
+                let keys: String = std::mem::take(&mut self.macro_keys)
+                    .into_iter()
+                    .filter_map(Key::vim_notation)
+                    .collect();
+                self.editor.set_recording_macro(None, &keys);
+                return;
+            }
+            self.macro_keys.push(key);
+        }
+        self.type_key(key);
+    }
+
+    /// One key, typed or played by a macro.
+    fn type_key(&mut self, key: Key) {
+        // `s` / `S` labels show: the key picks one
+        if self.editor.jump_labels().is_some() && self.focus == Focus::Editor {
+            self.editor.apply(&Action::JumpLabelKey(key));
+            self.note_recent_file();
+            return;
+        }
+        // `:s/…/…/c` asks about a match: the key answers it
+        if self.editor.is_confirming_substitute() && self.focus == Focus::Editor {
+            self.editor.apply(&Action::SubstituteAnswer(key));
+            self.note_recent_file();
+            return;
+        }
+        let waits = self.editor.waits_for_insert_command();
         self.feed_key(key);
+        self.note_recent_file();
+        // Ctrl+O in INSERT mode: once its command is complete, typing goes on
+        if waits && self.dispatcher.pending().is_empty() && self.focus == Focus::Editor {
+            self.editor.end_insert_command();
+        }
         self.follow_current_file();
     }
 
@@ -627,9 +764,13 @@ impl Session {
             return;
         }
         match self.input_mode() {
-            Mode::Normal | Mode::Insert | Mode::Visual | Mode::VisualLine | Mode::Command => {
-                self.editor.apply(&Action::Paste(text))
-            }
+            Mode::Normal
+            | Mode::Insert
+            | Mode::Replace
+            | Mode::Visual
+            | Mode::VisualLine
+            | Mode::VisualBlock
+            | Mode::Command => self.editor.apply(&Action::Paste(text)),
             Mode::CommitMessage => self.commit.message_box_mut().paste(&text),
             Mode::Popup => {
                 if let Some(popup) = &mut self.popup {
@@ -674,12 +815,16 @@ impl Session {
                     everywhere.text.set_open_texts(self.editor.unsaved_texts());
                     self.open_popup(Popup::Everywhere(Box::new(everywhere)));
                 }
-                Action::OpenHelp => self.open_popup(Popup::Help(Help::open())),
+                Action::OpenHelp => self.open_help(),
+                Action::OpenRecentFiles => self.open_recent_files(),
+                Action::RecordMacro(register) => self.record_macro(register),
+                Action::PlayMacro { register, count } => self.play_macro(register, count),
+                Action::OpenTabSwitcher => self.open_tab_switcher(),
                 Action::ExecuteCommandLine
                     if ex::parse(self.editor.command_line()) == Ok(ExCommand::Help) =>
                 {
                     self.editor.apply(&Action::SetMode(Mode::Normal));
-                    self.open_popup(Popup::Help(Help::open()));
+                    self.open_help();
                 }
                 Action::OpenFindInFiles => self.open_find_in_files(false),
                 Action::OpenReplaceInFiles => self.open_find_in_files(true),
@@ -712,6 +857,8 @@ impl Session {
                 Action::Merge(action) => self.merge_action(action),
                 Action::RollBack { whole_file } => self.roll_back(whole_file),
                 Action::FollowLink => self.follow_link(true),
+                Action::OpenUrlUnderCursor => self.open_url_under_cursor(),
+                Action::OpenFileUnderCursor => self.open_file_under_cursor(),
                 Action::Diff(action) => self.diff_action(action),
                 Action::ToggleProject => self.toggle_project(),
                 Action::NextHunk { forward } => self.next_hunk(forward),
@@ -770,6 +917,7 @@ impl Session {
         text_height: usize,
     ) {
         self.mouse(kind, target, now, text_height);
+        self.note_recent_file();
         self.follow_current_file();
     }
 
@@ -1136,6 +1284,11 @@ impl Session {
             PopupAction::ToggleRegex => popup.toggle(|options| options.regex ^= true),
             PopupAction::ToggleDirectory => popup.toggle_directory(),
             PopupAction::NextTab => popup.next_tab_or_field(),
+            PopupAction::ToggleExamples => {
+                if let Popup::Help(help) = popup {
+                    help.toggle_examples();
+                }
+            }
             PopupAction::ReplaceSelected => self.replace(false),
             PopupAction::ReplaceAll => self.replace(true),
             PopupAction::Close => self.close_popup(),
@@ -2041,6 +2194,68 @@ impl Session {
         }
     }
 
+    /// `gx`: the web address under the cursor, in the browser.
+    fn open_url_under_cursor(&mut self) {
+        let word = self.editor.text_under_cursor(|c| !c.is_whitespace());
+        let url = word.as_deref().map(|word| {
+            word.trim_start_matches(['(', '[', '<', '{', '"', '\'', '`'])
+                .trim_end_matches([')', ']', '>', '}', '"', '\'', '`', '.', ',', ';', ':'])
+        });
+        let is_web = |url: &str| {
+            let lower = url.to_lowercase();
+            ["http://", "https://", "mailto:"]
+                .iter()
+                .any(|scheme| lower.starts_with(scheme))
+        };
+        let Some(url) = url.filter(|url| is_web(url)) else {
+            self.editor
+                .show_message("No web address under the cursor".to_string());
+            return;
+        };
+        let message = match (self.open_url)(url) {
+            Ok(()) => format!("Opened {url}"),
+            Err(error) => format!("Can't open {url}: {error}"),
+        };
+        self.editor.show_message(message);
+    }
+
+    /// `gf`: the file named under the cursor, found from this file's folder or the
+    /// project's, as vim's 'path' (`.,,`) does.
+    fn open_file_under_cursor(&mut self) {
+        // vim's 'isfname'
+        let is_part = |c: char| c.is_alphanumeric() || "/.-_+,#$%~=".contains(c);
+        let Some(name) = self.editor.text_under_cursor(is_part) else {
+            self.editor
+                .show_message("E446: No file name under cursor".to_string());
+            return;
+        };
+        let name = name.trim_end_matches(['.', ',']);
+        let named = match name.strip_prefix("~/") {
+            Some(rest) => std::env::var_os("HOME").map_or_else(
+                || PathBuf::from(name),
+                |home| PathBuf::from(home).join(rest),
+            ),
+            None => PathBuf::from(name),
+        };
+        let folder = self
+            .editor
+            .buffer()
+            .path()
+            .and_then(Path::parent)
+            .map(Path::to_path_buf);
+        let found = folder
+            .into_iter()
+            .chain([self.project_root()])
+            .map(|folder| folder.join(&named))
+            .find(|path| path.is_file());
+        match found {
+            Some(path) => self.editor.open_file(&path),
+            None => self
+                .editor
+                .show_message(format!("E447: Can't find file \"{name}\" in path")),
+        }
+    }
+
     /// A click on an annotation: its commit, selected in the Git panel.
     fn show_annotated_commit(&mut self, window: WindowId, line: usize) {
         let buffer = self.editor.window(window).document.buffer();
@@ -2486,6 +2701,72 @@ impl Session {
 
     fn is_idle(&self) -> bool {
         self.editor.mode() == Mode::Normal && self.dispatcher.pending().is_empty()
+    }
+
+    /// `q{reg}`: the keys typed from now on go into the register at the next `q`.
+    fn record_macro(&mut self, register: char) {
+        if !register.is_ascii_alphabetic() {
+            let message = format!("E354: Invalid register name: '{register}'");
+            self.editor.show_message(message);
+            return;
+        }
+        self.macro_keys.clear();
+        self.editor.set_recording_macro(Some(register), "");
+    }
+
+    /// `@{reg}`: the register's keys, `count` times, go before any keys a macro still has
+    /// to type; then they are typed, stopping at the first motion or search that fails.
+    fn play_macro(&mut self, register: char, count: Option<usize>) {
+        /// A macro that keeps playing itself without failing stops after this many keys.
+        const MAX_KEYS: usize = 1_000_000;
+        let register = match (register, self.last_macro) {
+            ('@', Some(last)) => last,
+            ('@', None) => {
+                let message = "E748: No previously used register".to_string();
+                self.editor.show_message(message);
+                return;
+            }
+            _ => register,
+        };
+        let text = match self.editor.macro_keys(register) {
+            Ok(text) => text,
+            Err(message) => {
+                self.editor.show_message(message);
+                return;
+            }
+        };
+        self.last_macro = Some(register);
+        // a line break in the register (a yanked line) is Enter, as in vim
+        let keys: Vec<Key> = Key::parse_notation(&text)
+            .into_iter()
+            .map(|key| match key {
+                key if key == Key::char('\n') => Key::plain(KeyCode::Enter),
+                key => key,
+            })
+            .collect();
+        let mut queue: VecDeque<Key> = std::iter::repeat_n(keys, count.unwrap_or(1))
+            .flatten()
+            .collect();
+        queue.append(&mut self.macro_queue);
+        self.macro_queue = queue;
+        if self.is_playing_macro {
+            return;
+        }
+        self.is_playing_macro = true;
+        self.editor.take_failure();
+        let mut typed = 0;
+        while let Some(key) = self.macro_queue.pop_front() {
+            self.type_key(key);
+            typed += 1;
+            if self.editor.take_failure() {
+                self.macro_queue.clear();
+            } else if typed == MAX_KEYS {
+                self.macro_queue.clear();
+                let message = "The macro stopped after a million keys".to_string();
+                self.editor.show_message(message);
+            }
+        }
+        self.is_playing_macro = false;
     }
 
     /// Replays the last change; a count given to `.` replaces the change's own.
@@ -4470,6 +4751,59 @@ mod tests {
     }
 
     #[test]
+    fn gx_opens_the_web_address_under_the_cursor() {
+        let text = "see (https://x.dev/a). or ftp://y";
+        let mut session = Session::new(Editor::for_test(Buffer::from_text(text)));
+        session.open_url = record_url;
+        session.press("wwgx");
+        assert_eq!(OPENED.with_borrow(Clone::clone), ["https://x.dev/a"]);
+        session.press("$gx");
+        assert_eq!(OPENED.with_borrow(Vec::len), 1);
+        assert_eq!(
+            session.editor().status(),
+            Some("No web address under the cursor")
+        );
+    }
+
+    #[test]
+    fn gf_opens_the_file_named_under_the_cursor() {
+        let dir = crate::testing::TempDir::new("gf");
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("src/a.rs"), "mod b; // see src/b.rs, c.rs\n").unwrap();
+        std::fs::write(dir.join("src/b.rs"), "b\n").unwrap();
+        std::fs::write(dir.join("src/c.rs"), "c\n").unwrap();
+        let open = |keys: &str| {
+            let editor = Editor::for_test(Buffer::open(&dir.join("src/a.rs")).unwrap());
+            let mut session = Session::new(editor).with_project(ProjectTree::open(&dir).unwrap());
+            // the Project tool window has focus at first
+            session.press("<Esc>");
+            session.press(keys);
+            session
+        };
+        // from the project's folder, and from the file's own
+        let session = open("fsWgf");
+        assert_eq!(
+            session.editor().buffer().path(),
+            Some(dir.join("src/b.rs").as_path())
+        );
+        let session = open("$gf");
+        assert_eq!(
+            session.editor().buffer().path(),
+            Some(dir.join("src/c.rs").as_path())
+        );
+        let session = open("gf");
+        assert_eq!(
+            session.editor().status(),
+            Some("E447: Can't find file \"mod\" in path")
+        );
+        let session = open("f;lgf");
+        assert_eq!(
+            session.editor().status(),
+            Some("E446: No file name under cursor")
+        );
+    }
+
+    #[test]
     fn links_on_a_markdown_preview_open_pages_headings_and_files() {
         let dir = crate::testing::TempDir::new("links");
         let page = "[site](https://x.dev) [b](b.md) [down](#usage)\n\n## Usage\n\ntext\n";
@@ -4820,7 +5154,8 @@ mod tests {
         let text: String = (0..30).map(|n| format!("line {n}\n")).collect();
         let session = after_mouse(&text, &[(MouseKind::ScrollDown, text_target(), 0); 2]);
         assert_eq!(session.editor().view().viewport.get().top, 6);
-        assert_eq!(session.editor().cursor().pos.line, 6);
+        // scrolloff: 4 lines above the cursor
+        assert_eq!(session.editor().cursor().pos.line, 10);
         let session = after_mouse(&text, &[(MouseKind::ScrollUp, text_target(), 0)]);
         assert_eq!(session.editor().view().viewport.get().top, 0);
     }
@@ -4871,6 +5206,93 @@ mod tests {
             Some(Popup::Everywhere(everywhere)) => &everywhere.files,
             _ => panic!("Search Everywhere is not open"),
         }
+    }
+
+    #[test]
+    fn q_records_keys_and_at_plays_them_until_a_motion_fails() {
+        assert_normal(&[
+            (
+                "|apple\nbanana\ncherry",
+                "qaI-<Esc>A;<Esc>jq2@a",
+                "-apple;\n-banana;\n-cherry|;",
+            ),
+            // a count stops early once j fails on the last line
+            ("|a\nb\nc\nd", "qaxjq10@a", "\n\n\n|"),
+            // @@ plays the last register again
+            ("|a\na\na", "qqxjq@q@@", "\n\n|"),
+            // a yanked line plays too, its line break as Enter
+            ("|xx\nabcd\nz", "\"byyj@b", "xx\ncd\n|z"),
+            // a macro playing another one
+            ("|@b\nxx\nabcd", "\"ayyj\"bylj@a", "@b\nxx\n|bcd"),
+        ]);
+    }
+
+    #[test]
+    fn q_ends_recording_only_in_normal_mode_and_capitals_add_to_a_register() {
+        let mut session = Session::new(Editor::for_test(Buffer::from_text("")));
+        session.press("qa");
+        assert_eq!(session.editor().recording_macro(), Some('a'));
+        // q typed as text, then the q that ends the recording
+        session.press("iq<Esc>q");
+        assert_eq!(session.editor().recording_macro(), None);
+        session.press("\"ap");
+        assert_eq!(session.editor().buffer().text(), "qiq<Esc>");
+
+        let mut session = Session::new(Editor::for_test(Buffer::from_text("")));
+        session.press("qaxqqAyyq\"ap");
+        assert_eq!(session.editor().buffer().text(), "xyy");
+
+        let mut session = Session::new(Editor::for_test(Buffer::from_text("")));
+        session.press("q!");
+        assert_eq!(session.editor().recording_macro(), None);
+        assert_eq!(
+            session.editor().status(),
+            Some("E354: Invalid register name: '!'")
+        );
+        session.press("@@");
+        assert_eq!(
+            session.editor().status(),
+            Some("E748: No previously used register")
+        );
+    }
+
+    fn listed(session: &Session) -> Vec<String> {
+        files_popup(session)
+            .results()
+            .iter()
+            .map(|result| result.path.clone())
+            .collect()
+    }
+
+    #[test]
+    fn leader_fr_lists_the_files_opened_lately_and_keeps_them_between_runs() {
+        let (session, root) = on_folder("recent", "");
+        let store = root.join("state/recent");
+        let mut session = session.with_recent_files(store.clone());
+        session.press("<Esc>  guide<CR>  notes<CR> fr");
+        // the file shown now is left out
+        assert_eq!(listed(&session), ["docs/guide.md"]);
+        session.press("<CR>");
+        assert_eq!(open_file(&session).as_deref(), Some("guide.md"));
+
+        let editor = Editor::for_test(Buffer::default());
+        let mut again = Session::new(editor)
+            .with_project(ProjectTree::open(&root).unwrap())
+            .with_recent_files(store);
+        again.press("<Esc> fr");
+        assert_eq!(listed(&again), ["docs/guide.md", "notes.txt"]);
+    }
+
+    #[test]
+    fn leader_comma_lists_the_open_files_the_one_shown_before_first() {
+        let (mut session, _root) = on_folder("switcher", "<Esc>  guide<CR>  notes<CR>");
+        session.press(" ,");
+        assert_eq!(listed(&session), ["docs/guide.md", "notes.txt"]);
+        session.press("<CR>");
+        assert_eq!(open_file(&session).as_deref(), Some("guide.md"));
+        // typing narrows the list, and Tab doesn't switch to searching text
+        session.press(" ,not<Tab>");
+        assert_eq!(listed(&session), ["notes.txt"]);
     }
 
     #[test]
@@ -5103,6 +5525,21 @@ mod tests {
         }
         let (session, _root) = on_folder("help", "<F1>");
         assert!(matches!(session.popup(), Some(Popup::Help(_))));
+    }
+
+    #[test]
+    fn help_opens_at_the_section_about_where_it_was_asked_from() {
+        let section = |session: &Session| {
+            let help = help_popup(session);
+            help.sections()[help.current_section()].title
+        };
+        let (session, _root) = on_folder("help-tree", "<F1>");
+        assert_eq!(section(&session), "Project tool window");
+        let (session, _root) = on_folder("help-editor", "<Esc><F1>");
+        assert_eq!(section(&session), "Start here");
+        let (mut session, _root) = on_folder("help-tab", "<Esc><F1>");
+        session.press("<Tab>");
+        assert_eq!(section(&session), "How vim commands work");
     }
 
     #[test]

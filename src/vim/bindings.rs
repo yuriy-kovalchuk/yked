@@ -3,14 +3,16 @@ use ratatui::crossterm::event::{KeyCode, KeyModifiers};
 use super::{BracketKind, FindKind, Mode, Motion, Operator, QuoteKind, TextObject, WordKind};
 use crate::action::{
     Action, CommitAction, DiffAction, GitAction, MergeAction, PopupAction, PreviewAction,
-    ProjectAction,
+    ProjectAction, PutStyle,
 };
 use crate::editor::Direction;
 use crate::git::remote::Operation;
 use crate::input::{Binding, CharArgument, CountedCommand, Key, Keymap};
+use crate::syntax::SyntaxObject;
+use crate::vim::ex::ExCommand;
 
 /// Motions shared by Normal and Visual mode.
-const NORMAL_MOTIONS: [(&str, Motion); 22] = [
+const NORMAL_MOTIONS: [(&str, Motion); 30] = [
     ("h", Motion::Left),
     ("j", Motion::Down),
     ("k", Motion::Up),
@@ -26,6 +28,14 @@ const NORMAL_MOTIONS: [(&str, Motion); 22] = [
     ("E", Motion::NextWordEnd(WordKind::BigWord)),
     ("b", Motion::PrevWordStart(WordKind::Word)),
     ("B", Motion::PrevWordStart(WordKind::BigWord)),
+    ("ge", Motion::PrevWordEnd(WordKind::Word)),
+    ("gE", Motion::PrevWordEnd(WordKind::BigWord)),
+    ("+", Motion::NextLineFirstNonBlank),
+    ("-", Motion::PrevLineFirstNonBlank),
+    ("_", Motion::CurrentLineFirstNonBlank),
+    ("|", Motion::Column),
+    (")", Motion::NextSentence),
+    ("(", Motion::PrevSentence),
     (";", Motion::RepeatFind { reversed: false }),
     (",", Motion::RepeatFind { reversed: true }),
     ("%", Motion::MatchingPair),
@@ -77,32 +87,39 @@ const ARROW_MOTIONS: [(KeyCode, Motion); 6] = [
 
 const EXIT_HINT: &str = "Type :qa and press <Enter> to exit yked";
 
-const VISUAL_MODES: [Mode; 2] = [Mode::Visual, Mode::VisualLine];
+const VISUAL_MODES: [Mode; 3] = [Mode::Visual, Mode::VisualLine, Mode::VisualBlock];
 
 /// Operator keys; also bound after an operator, so doubling one (`dd`, `>>`) takes lines.
-const OPERATORS: [(&str, Operator); 5] = [
+const OPERATORS: [(&str, Operator); 6] = [
     ("d", Operator::Delete),
     ("c", Operator::Change),
     ("y", Operator::Yank),
     (">", Operator::Indent),
     ("<", Operator::Outdent),
+    ("=", Operator::Reindent),
 ];
 
 /// Operators behind `g`; doubling the last key takes lines (`gUU`, `gcc`), so does `gUgU`.
-const G_OPERATORS: [(&str, Operator); 4] = [
+const G_OPERATORS: [(&str, Operator); 6] = [
     ("gu", Operator::Lowercase),
     ("gU", Operator::Uppercase),
     ("g~", Operator::SwapCase),
     ("gc", Operator::Comment),
+    ("gq", Operator::Format { keep_cursor: false }),
+    ("gw", Operator::Format { keep_cursor: true }),
 ];
 
 /// What follows `i`/`a` in a text object. The opening-bracket keys trim the whitespace just
 /// inside the brackets for `i`, as LazyVim's mini.ai does; the closing ones don't.
-const TEXT_OBJECTS: [(char, TextObject); 18] = [
+const TEXT_OBJECTS: [(char, TextObject); 22] = [
     ('w', TextObject::Word(WordKind::Word)),
     ('W', TextObject::Word(WordKind::BigWord)),
     ('p', TextObject::Paragraph),
+    ('s', TextObject::Sentence),
     ('t', TextObject::Tag),
+    ('a', TextObject::Argument),
+    ('f', TextObject::Syntax(SyntaxObject::Function)),
+    ('c', TextObject::Syntax(SyntaxObject::Class)),
     ('"', TextObject::Quote(QuoteKind::Double)),
     ('\'', TextObject::Quote(QuoteKind::Single)),
     ('`', TextObject::Quote(QuoteKind::Backtick)),
@@ -132,7 +149,9 @@ pub fn default_keymap() -> Keymap {
     bind_visual(&mut keymap);
     bind_normal_and_visual(&mut keymap);
     bind_scrolling(&mut keymap);
-    bind_not_yet(&mut keymap);
+    bind_folds(&mut keymap);
+    bind_macros(&mut keymap);
+    bind_jump_labels(&mut keymap);
     bind_insert(&mut keymap);
     bind_command_line(&mut keymap);
     bind_project(&mut keymap);
@@ -143,7 +162,15 @@ pub fn default_keymap() -> Keymap {
     bind_git(&mut keymap);
     bind_preview(&mut keymap);
     bind_popups(&mut keymap);
-    for mode in [Mode::Normal, Mode::Insert, Mode::Visual, Mode::VisualLine] {
+    bind_lazyvim_extras(&mut keymap);
+    for mode in [
+        Mode::Normal,
+        Mode::Insert,
+        Mode::Replace,
+        Mode::Visual,
+        Mode::VisualLine,
+        Mode::VisualBlock,
+    ] {
         keymap.bind(mode, &[Key::ctrl('s')], actions([Action::Save]));
     }
     // as in Neovim: Ctrl-Z stops yked and the shell's `fg` brings it back
@@ -151,6 +178,7 @@ pub fn default_keymap() -> Keymap {
         Mode::Normal,
         Mode::Visual,
         Mode::VisualLine,
+        Mode::VisualBlock,
         Mode::ProjectTree,
     ] {
         keymap.bind(mode, &[Key::ctrl('z')], actions([Action::Suspend]));
@@ -164,6 +192,7 @@ fn bind_motions(keymap: &mut Keymap) {
         Mode::Normal,
         Mode::Visual,
         Mode::VisualLine,
+        Mode::VisualBlock,
         Mode::OperatorPending,
     ];
     for mode in modes {
@@ -180,8 +209,35 @@ fn bind_motions(keymap: &mut Keymap) {
         for (keys, forward) in [("/", true), ("?", false)] {
             keymap.bind(mode, &chars(keys), Binding::StartSearch { forward });
         }
+        // not in a Markdown preview: there <CR> follows a link, and there is no window to
+        // find the middle of
+        let enter = [Key::plain(KeyCode::Enter)];
+        keymap.bind(mode, &enter, Binding::Motion(Motion::NextLineFirstNonBlank));
+        keymap.bind(mode, &chars("M"), Binding::Motion(Motion::WindowMiddle));
     }
-    for mode in [Mode::Normal, Mode::Visual, Mode::VisualLine] {
+    for mode in [
+        Mode::Normal,
+        Mode::Visual,
+        Mode::VisualLine,
+        Mode::VisualBlock,
+        Mode::OperatorPending,
+    ] {
+        for (keys, linewise) in [("'", true), ("`", false)] {
+            let go = Binding::AwaitChar(CharArgument::GoToMark { linewise });
+            keymap.bind(mode, &chars(keys), go);
+        }
+    }
+    keymap.bind(
+        Mode::Normal,
+        &chars("m"),
+        Binding::AwaitChar(CharArgument::SetMark),
+    );
+    for mode in [
+        Mode::Normal,
+        Mode::Visual,
+        Mode::VisualLine,
+        Mode::VisualBlock,
+    ] {
         keymap.bind(
             mode,
             &chars("\""),
@@ -191,8 +247,10 @@ fn bind_motions(keymap: &mut Keymap) {
     for mode in [
         Mode::Normal,
         Mode::Insert,
+        Mode::Replace,
         Mode::Visual,
         Mode::VisualLine,
+        Mode::VisualBlock,
         Mode::OperatorPending,
     ] {
         for (code, motion) in ARROW_MOTIONS {
@@ -210,7 +268,28 @@ fn bind_operator_pending(keymap: &mut Keymap) {
             Binding::Operator(operator),
         );
     }
-    for mode in [Mode::OperatorPending, Mode::Visual, Mode::VisualLine] {
+    for mode in [
+        Mode::OperatorPending,
+        Mode::Normal,
+        Mode::Visual,
+        Mode::VisualLine,
+        Mode::VisualBlock,
+    ] {
+        for (keys, forward) in [("gn", true), ("gN", false)] {
+            let object = TextObject::SearchMatch { forward };
+            let binding = Binding::TextObject {
+                object,
+                around: false,
+            };
+            keymap.bind(mode, &chars(keys), binding);
+        }
+    }
+    for mode in [
+        Mode::OperatorPending,
+        Mode::Visual,
+        Mode::VisualLine,
+        Mode::VisualBlock,
+    ] {
         for (key, object) in TEXT_OBJECTS {
             for (prefix, around) in [('i', false), ('a', true)] {
                 let binding = Binding::TextObject { object, around };
@@ -240,8 +319,29 @@ fn bind_normal(keymap: &mut Keymap) {
             "Y",
             Binding::OperatorMotion(Operator::Yank, Motion::LineEnd),
         ),
-        ("p", Binding::Put { before: false }),
-        ("P", Binding::Put { before: true }),
+        ("p", put(false, PutStyle::Plain)),
+        ("P", put(true, PutStyle::Plain)),
+        ("gp", put(false, PutStyle::CursorAfter)),
+        ("gP", put(true, PutStyle::CursorAfter)),
+        ("]p", put(false, PutStyle::MatchIndent)),
+        ("[p", put(true, PutStyle::MatchIndent)),
+        ("gv", actions([Action::SelectLastSelection])),
+        ("gi", actions([Action::InsertWhereLeft])),
+        (
+            "g;",
+            Binding::Repeat(Action::ChangeListJump { older: true }),
+        ),
+        (
+            "g,",
+            Binding::Repeat(Action::ChangeListJump { older: false }),
+        ),
+        ("gx", actions([Action::OpenUrlUnderCursor])),
+        ("gf", actions([Action::OpenFileUnderCursor])),
+        ("ZZ", actions([Action::Command(ExCommand::Exit)])),
+        (
+            "ZQ",
+            actions([Action::Command(ExCommand::Quit { force: true })]),
+        ),
         ("u", Binding::Repeat(Action::Undo)),
         // tabs, as LazyVim's buffer keys
         ("L", Binding::Repeat(Action::NextTab)),
@@ -252,6 +352,14 @@ fn bind_normal(keymap: &mut Keymap) {
         ("]h", Binding::Repeat(Action::NextHunk { forward: true })),
         ("[h", Binding::Repeat(Action::NextHunk { forward: false })),
         (".", Binding::Counted(CountedCommand::RepeatChange)),
+        // the last `:s` again on this line
+        (
+            "&",
+            actions([Action::Command(ExCommand::RepeatSubstitute {
+                range: None,
+                keep_flags: false,
+            })]),
+        ),
         ("i", actions([Action::SetMode(Mode::Insert)])),
         ("a", actions(append)),
         (
@@ -267,16 +375,13 @@ fn bind_normal(keymap: &mut Keymap) {
         ),
         ("o", actions([Action::OpenLine { above: false }])),
         ("O", actions([Action::OpenLine { above: true }])),
-        (
-            "*",
-            actions([Action::SearchWordUnderCursor { forward: true }]),
-        ),
-        (
-            "#",
-            actions([Action::SearchWordUnderCursor { forward: false }]),
-        ),
+        ("*", search_word(true, true)),
+        ("#", search_word(false, true)),
+        ("g*", search_word(true, false)),
+        ("g#", search_word(false, false)),
         ("v", actions([Action::SetMode(Mode::Visual)])),
         ("V", actions([Action::SetMode(Mode::VisualLine)])),
+        ("R", actions([Action::SetMode(Mode::Replace)])),
         (":", actions([Action::SetMode(Mode::Command)])),
     ];
     for (keys, binding) in bindings {
@@ -290,6 +395,19 @@ fn bind_normal(keymap: &mut Keymap) {
         &[Key::ctrl('r')],
         Binding::Repeat(Action::Redo),
     );
+    keymap.bind(
+        Mode::Normal,
+        &[Key::ctrl('v')],
+        actions([Action::SetMode(Mode::VisualBlock)]),
+    );
+    // terminals send Ctrl+^ as Ctrl+6, or as Ctrl+^ itself
+    for c in ['^', '6'] {
+        keymap.bind(
+            Mode::Normal,
+            &[Key::ctrl(c)],
+            actions([Action::AlternateFile]),
+        );
+    }
     // the jump list; terminals send <Tab> for Ctrl+I, so <Tab> does it too (bind_preview)
     for (c, action) in [('o', Action::JumpBack), ('i', Action::JumpForward)] {
         keymap.bind(Mode::Normal, &[Key::ctrl(c)], Binding::Repeat(action));
@@ -314,17 +432,16 @@ fn bind_visual(keymap: &mut Keymap) {
             ("d", Binding::Operator(Operator::Delete)),
             ("x", Binding::Operator(Operator::Delete)),
             ("c", Binding::Operator(Operator::Change)),
-            ("s", Binding::Operator(Operator::Change)),
             ("y", Binding::Operator(Operator::Yank)),
             (">", Binding::Operator(Operator::Indent)),
             ("<", Binding::Operator(Operator::Outdent)),
+            ("=", Binding::Operator(Operator::Reindent)),
             ("D", Binding::LineOperator(Operator::Delete)),
             ("X", Binding::LineOperator(Operator::Delete)),
             ("C", Binding::LineOperator(Operator::Change)),
-            ("S", Binding::LineOperator(Operator::Change)),
             ("Y", Binding::LineOperator(Operator::Yank)),
-            ("p", Binding::Put { before: false }),
-            ("P", Binding::Put { before: true }),
+            ("p", put(false, PutStyle::Plain)),
+            ("P", put(true, PutStyle::Plain)),
             ("o", actions([Action::SwapSelectionEnds])),
             ("u", Binding::Operator(Operator::Lowercase)),
             ("U", Binding::Operator(Operator::Uppercase)),
@@ -340,15 +457,29 @@ fn bind_visual(keymap: &mut Keymap) {
             keymap.bind(mode, &[key], actions([Action::SetMode(Mode::Normal)]));
         }
     }
-    // the same key leaves its Visual mode; the other one switches between them
-    let toggles = [
-        (Mode::Visual, "v", Mode::Normal),
-        (Mode::Visual, "V", Mode::VisualLine),
-        (Mode::VisualLine, "V", Mode::Normal),
-        (Mode::VisualLine, "v", Mode::Visual),
+    // the same key leaves its Visual mode; the others switch between them
+    let keys = [
+        (chars("v"), Mode::Visual),
+        (chars("V"), Mode::VisualLine),
+        (vec![Key::ctrl('v')], Mode::VisualBlock),
     ];
-    for (mode, keys, target) in toggles {
-        keymap.bind(mode, &chars(keys), actions([Action::SetMode(target)]));
+    for mode in VISUAL_MODES {
+        for (keys, target) in &keys {
+            let target = if *target == mode {
+                Mode::Normal
+            } else {
+                *target
+            };
+            keymap.bind(mode, keys, actions([Action::SetMode(target)]));
+        }
+    }
+    let block = [
+        ("I", Action::BlockInsert { append: false }),
+        ("A", Action::BlockInsert { append: true }),
+        ("O", Action::SwapBlockCorner),
+    ];
+    for (keys, action) in block {
+        keymap.bind(Mode::VisualBlock, &chars(keys), actions([action]));
     }
 }
 
@@ -361,8 +492,22 @@ fn bind_insert(keymap: &mut Keymap) {
         (Key::plain(KeyCode::Delete), Action::DeleteForward),
         (Key::plain(KeyCode::Tab), Action::InsertTab),
     ] {
-        keymap.bind(Mode::Insert, &[key], actions([action]));
+        for mode in [Mode::Insert, Mode::Replace] {
+            keymap.bind(mode, &[key], actions([action.clone()]));
+        }
     }
+    for (c, action) in [
+        ('w', Action::DeleteWordBefore),
+        ('u', Action::DeleteLineBefore),
+        ('o', Action::InsertModeCommand),
+    ] {
+        keymap.bind(Mode::Insert, &[Key::ctrl(c)], actions([action]));
+    }
+    keymap.bind(
+        Mode::Insert,
+        &[Key::ctrl('r')],
+        Binding::AwaitChar(CharArgument::InsertRegister),
+    );
 }
 
 fn bind_command_line(keymap: &mut Keymap) {
@@ -373,6 +518,40 @@ fn bind_command_line(keymap: &mut Keymap) {
         (Key::plain(KeyCode::Backspace), Action::DeleteBackward),
     ] {
         keymap.bind(Mode::Command, &[key], actions([action]));
+    }
+}
+
+/// LazyVim's own keys for tabs, quitting, new files and moving lines.
+fn bind_lazyvim_extras(keymap: &mut Keymap) {
+    let normal = Mode::Normal;
+    for (keys, action) in [
+        ("bd", Action::Command(ExCommand::CloseTab { force: false })),
+        ("bo", Action::CloseOtherTabs),
+        ("qq", Action::Command(ExCommand::QuitAll { force: false })),
+        ("fn", Action::Command(ExCommand::NewFile)),
+    ] {
+        keymap.bind(
+            normal,
+            &chars(&format!("{LEADER}{keys}")),
+            actions([action]),
+        );
+    }
+    for (c, down) in [('j', true), ('k', false)] {
+        for mode in [
+            normal,
+            Mode::Insert,
+            Mode::Visual,
+            Mode::VisualLine,
+            Mode::VisualBlock,
+        ] {
+            let action = Action::MoveLines { down };
+            let binding = if mode == normal {
+                Binding::Repeat(action)
+            } else {
+                actions([action])
+            };
+            keymap.bind(mode, &[Key::alt(c)], binding);
+        }
     }
 }
 
@@ -439,6 +618,18 @@ fn bind_project(keymap: &mut Keymap) {
             mode,
             &[Key::char(LEADER), Key::char('e')],
             actions([Action::ToggleProject]),
+        );
+    }
+    // the "ui" toggles; LazyVim's <leader>uw is line wrap, so whitespace is W
+    for (c, action) in [
+        ('W', Action::ToggleWhitespace),
+        ('L', Action::ToggleRelativeNumbers),
+        ('p', Action::ToggleAutoPairs),
+    ] {
+        keymap.bind(
+            Mode::Normal,
+            &[Key::char(LEADER), Key::char('u'), Key::char(c)],
+            actions([action]),
         );
     }
 }
@@ -751,6 +942,15 @@ fn bind_windows(keymap: &mut Keymap) {
         ('q', actions([Action::CloseWindow])),
         ('o', actions([Action::OnlyWindow])),
         ('w', actions([Action::NextWindow])),
+        ('x', actions([Action::ExchangeWindow])),
+        ('r', actions([Action::RotateWindows { forward: true }])),
+        ('R', actions([Action::RotateWindows { forward: false }])),
+        ('_', actions([Action::MaximizeWindow { vertical: false }])),
+        ('|', actions([Action::MaximizeWindow { vertical: true }])),
+        ('H', actions([Action::MoveWindowToEdge(Direction::Left)])),
+        ('J', actions([Action::MoveWindowToEdge(Direction::Down)])),
+        ('K', actions([Action::MoveWindowToEdge(Direction::Up)])),
+        ('L', actions([Action::MoveWindowToEdge(Direction::Right)])),
     ];
     for (c, binding) in window_keys {
         keymap.bind(normal, &[Key::ctrl('w'), Key::char(c)], binding);
@@ -802,6 +1002,8 @@ fn bind_popups(keymap: &mut Keymap) {
         (&[LEADER, 's', 'g'], Action::OpenFindInFiles),
         (&[LEADER, 's', 'r'], Action::OpenReplaceInFiles),
         (&[LEADER, 's', 'k'], Action::OpenHelp),
+        (&[LEADER, 'f', 'r'], Action::OpenRecentFiles),
+        (&[LEADER, ','], Action::OpenTabSwitcher),
     ];
     for mode in [Mode::Normal, Mode::ProjectTree] {
         for (keys, action) in openers.clone() {
@@ -839,6 +1041,7 @@ fn bind_popups(keymap: &mut Keymap) {
         (Key::plain(KeyCode::Tab), NextTab),
         (Key::ctrl('r'), ReplaceSelected),
         (Key::ctrl('a'), ReplaceAll),
+        (Key::ctrl('x'), ToggleExamples),
     ];
     for (key, action) in search {
         keymap.bind(Mode::Popup, &[key], actions([Action::Popup(action)]));
@@ -847,14 +1050,59 @@ fn bind_popups(keymap: &mut Keymap) {
 
 /// Keys that act on the cursor's text in Normal mode and on the selection in Visual mode.
 fn bind_normal_and_visual(keymap: &mut Keymap) {
-    for mode in [Mode::Normal, Mode::Visual, Mode::VisualLine] {
-        keymap.bind(mode, &chars("J"), Binding::Counted(CountedCommand::Join));
+    for mode in [
+        Mode::Normal,
+        Mode::Visual,
+        Mode::VisualLine,
+        Mode::VisualBlock,
+    ] {
+        for (keys, spaces) in [("J", true), ("gJ", false)] {
+            let join = Binding::Counted(CountedCommand::Join { spaces });
+            keymap.bind(mode, &chars(keys), join);
+        }
+        for (c, subtract) in [('a', false), ('x', true)] {
+            for (keys, progressive) in [
+                (vec![Key::ctrl(c)], false),
+                (vec![Key::char('g'), Key::ctrl(c)], true),
+            ] {
+                // g Ctrl+A only counts up across a selection
+                if progressive && mode == Mode::Normal {
+                    continue;
+                }
+                let add = CountedCommand::AddToNumber {
+                    subtract,
+                    progressive,
+                };
+                keymap.bind(mode, &keys, Binding::Counted(add));
+            }
+        }
         keymap.bind(
             mode,
             &chars("~"),
             Binding::Counted(CountedCommand::ToggleCase),
         );
         keymap.bind(mode, &chars("r"), Binding::AwaitChar(CharArgument::Replace));
+    }
+}
+
+/// Folds: `za` `zo` `zO` `zv` `zc` `zR` `zM`, `zj` / `zk`, `[z` / `]z`, in Normal mode.
+fn bind_folds(keymap: &mut Keymap) {
+    use crate::action::FoldCommand::*;
+    let keys = [
+        ("za", Toggle),
+        ("zo", Open),
+        ("zO", OpenRecursive),
+        ("zv", OpenAround),
+        ("zc", Close),
+        ("zR", OpenAll),
+        ("zM", CloseAll),
+        ("zj", NextStart),
+        ("zk", PreviousEnd),
+        ("[z", CurrentStart),
+        ("]z", CurrentEnd),
+    ];
+    for (keys, command) in keys {
+        keymap.bind(Mode::Normal, &chars(keys), actions([Action::Fold(command)]));
     }
 }
 
@@ -872,7 +1120,13 @@ fn bind_scrolling(keymap: &mut Keymap) {
         (chars("zz"), CursorToMiddle),
         (chars("zb"), CursorToBottom),
     ];
-    for mode in [Mode::Normal, Mode::Visual, Mode::VisualLine] {
+    for mode in [
+        Mode::Normal,
+        Mode::Visual,
+        Mode::VisualLine,
+        Mode::VisualBlock,
+        Mode::MarkdownPreview,
+    ] {
         for (keys, scroll) in keys.clone() {
             keymap.bind(
                 mode,
@@ -883,48 +1137,43 @@ fn bind_scrolling(keymap: &mut Keymap) {
     }
 }
 
-const MACROS_NOT_YET: &str = "Macros (q, @) are not in yked yet";
-const MARKS_NOT_YET: &str = "Marks (m, ', `) are not in yked yet";
-
-/// Vim keys yked doesn't have yet: they say so instead of doing nothing, and those taking a
-/// char skip it, so `qa` or `ma` never runs `a` as a command.
-fn bind_not_yet(keymap: &mut Keymap) {
-    let unsupported = |message| Binding::AwaitChar(CharArgument::Unsupported(message));
-    for keys in ["q", "@"] {
-        keymap.bind(Mode::Normal, &chars(keys), unsupported(MACROS_NOT_YET));
+/// Macros: `q{reg}` records, `@{reg}` plays. The `q` that ends a recording is caught by the
+/// session before it gets here.
+fn bind_macros(keymap: &mut Keymap) {
+    for (c, argument) in [
+        ('q', CharArgument::RecordMacro),
+        ('@', CharArgument::PlayMacro),
+    ] {
+        keymap.bind(Mode::Normal, &[Key::char(c)], Binding::AwaitChar(argument));
     }
-    keymap.bind(Mode::Normal, &chars("m"), unsupported(MARKS_NOT_YET));
-    let modes = [
+}
+
+/// LazyVim's flash: `s` jumps to a label on a match of what is typed next, `S` picks a
+/// syntax node around the cursor by its label; both also finish an operator.
+fn bind_jump_labels(keymap: &mut Keymap) {
+    for mode in [
         Mode::Normal,
         Mode::Visual,
         Mode::VisualLine,
+        Mode::VisualBlock,
         Mode::OperatorPending,
-    ];
-    for mode in modes {
-        for keys in ["'", "`"] {
-            keymap.bind(mode, &chars(keys), unsupported(MARKS_NOT_YET));
+    ] {
+        for (c, nodes) in [('s', false), ('S', true)] {
+            let motion = Motion::JumpLabels { nodes };
+            keymap.bind(mode, &[Key::char(c)], Binding::Motion(motion));
         }
     }
-    let messages = [
-        (chars("R"), "Replace mode (R) is not in yked yet"),
-        (chars("s"), "LazyVim's flash jump (s, S) is not in yked yet"),
-        (chars("S"), "LazyVim's flash jump (s, S) is not in yked yet"),
-        (
-            vec![Key::ctrl('v')],
-            "Visual block mode (Ctrl+V) is not in yked yet",
-        ),
-        (
-            vec![Key::ctrl('a')],
-            "Adding to a number (Ctrl+A, Ctrl+X) is not in yked yet",
-        ),
-        (
-            vec![Key::ctrl('x')],
-            "Adding to a number (Ctrl+A, Ctrl+X) is not in yked yet",
-        ),
-    ];
-    for (keys, message) in messages {
-        keymap.bind(Mode::Normal, &keys, actions([Action::Notify(message)]));
-    }
+}
+
+fn put(before: bool, style: PutStyle) -> Binding {
+    Binding::Put { before, style }
+}
+
+fn search_word(forward: bool, whole_word: bool) -> Binding {
+    actions([Action::SearchWordUnderCursor {
+        forward,
+        whole_word,
+    }])
 }
 
 fn move_to(motion: Motion) -> Action {

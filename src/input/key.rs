@@ -1,5 +1,23 @@
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
+/// The keys vim notation names (`<Esc>`) that aren't a char or a function key.
+const NAMES: [(&str, KeyCode); 14] = [
+    ("Esc", KeyCode::Esc),
+    ("CR", KeyCode::Enter),
+    ("BS", KeyCode::Backspace),
+    ("Del", KeyCode::Delete),
+    ("Tab", KeyCode::Tab),
+    ("Left", KeyCode::Left),
+    ("Right", KeyCode::Right),
+    ("Up", KeyCode::Up),
+    ("Down", KeyCode::Down),
+    ("Home", KeyCode::Home),
+    ("End", KeyCode::End),
+    ("PageUp", KeyCode::PageUp),
+    ("PageDown", KeyCode::PageDown),
+    ("Insert", KeyCode::Insert),
+];
+
 /// One key press, normalized so bindings compare equal regardless of how the terminal sent it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Key {
@@ -23,6 +41,13 @@ impl Key {
         Self {
             code: KeyCode::Char(c),
             modifiers: KeyModifiers::CONTROL,
+        }
+    }
+
+    pub const fn alt(c: char) -> Self {
+        Self {
+            code: KeyCode::Char(c),
+            modifiers: KeyModifiers::ALT,
         }
     }
 
@@ -56,11 +81,84 @@ impl Key {
         let mut written = String::new();
         for (index, key) in keys.iter().enumerate() {
             written.push_str(&key.notation());
-            if !key.modifiers.is_empty() && index + 1 < keys.len() {
+            // a Ctrl or Alt key stands apart from its neighbours: `Ctrl+W v`, `g Ctrl+A`
+            let next = keys.get(index + 1);
+            if next.is_some_and(|next| !key.modifiers.is_empty() || !next.modifiers.is_empty()) {
                 written.push(' ');
             }
         }
         written
+    }
+
+    /// The key in vim notation, as a macro keeps it in a register: `a`, `<Esc>`, `<C-r>`,
+    /// `<M-j>`, `<lt>`; None for a key vim has no name for.
+    pub fn vim_notation(self) -> Option<String> {
+        let mut prefix = String::new();
+        if self.modifiers.contains(KeyModifiers::CONTROL) {
+            prefix.push_str("C-");
+        }
+        if self.modifiers.contains(KeyModifiers::ALT) {
+            prefix.push_str("M-");
+        }
+        let name = match self.code {
+            KeyCode::Char('<') if prefix.is_empty() => "lt".to_string(),
+            KeyCode::Char(c) if prefix.is_empty() => return Some(c.to_string()),
+            KeyCode::Char(c) => c.to_string(),
+            KeyCode::F(number) => format!("F{number}"),
+            code => NAMES
+                .iter()
+                .find(|(_, named)| *named == code)?
+                .0
+                .to_string(),
+        };
+        Some(format!("<{prefix}{name}>"))
+    }
+
+    /// The key a name in vim notation stands for (`Esc`, `lt`, `C-r`, `M-j`, `C-Up`, `F1`).
+    pub fn named(name: &str) -> Option<Key> {
+        if name == "lt" {
+            return Some(Key::char('<'));
+        }
+        let (mut modifiers, mut rest) = (KeyModifiers::NONE, name);
+        loop {
+            if let Some(after) = rest.strip_prefix("C-") {
+                modifiers |= KeyModifiers::CONTROL;
+                rest = after;
+            } else if let Some(after) = rest.strip_prefix("M-") {
+                modifiers |= KeyModifiers::ALT;
+                rest = after;
+            } else {
+                break;
+            }
+        }
+        let mut chars = rest.chars();
+        let code = match (chars.next(), chars.next()) {
+            (Some(c), None) if !modifiers.is_empty() => KeyCode::Char(c),
+            _ => match rest
+                .strip_prefix('F')
+                .and_then(|number| number.parse().ok())
+            {
+                Some(number) => KeyCode::F(number),
+                None => NAMES.iter().find(|(named, _)| *named == rest)?.1,
+            },
+        };
+        Some(Key { code, modifiers })
+    }
+
+    /// Keys written in vim notation (`dw<Esc>`); a `<` that starts no known name is itself.
+    pub fn parse_notation(notation: &str) -> Vec<Key> {
+        let mut keys = Vec::new();
+        let mut rest = notation;
+        while let Some(c) = rest.chars().next() {
+            let named = rest
+                .find('>')
+                .filter(|_| c == '<')
+                .and_then(|end| Some((Key::named(&rest[1..end])?, end + 1)));
+            let (key, length) = named.unwrap_or((Key::char(c), c.len_utf8()));
+            keys.push(key);
+            rest = &rest[length..];
+        }
+        keys
     }
 
     /// The char this key types in Insert mode, if any.
@@ -105,6 +203,8 @@ mod tests {
         assert_eq!(Key::sequence_notation(&split), "Ctrl+W v");
         let leader = [Key::char(' '), Key::char('g'), Key::char('g')];
         assert_eq!(Key::sequence_notation(&leader), "<Space>gg");
+        let progressive = [Key::char('g'), Key::ctrl('a')];
+        assert_eq!(Key::sequence_notation(&progressive), "g Ctrl+A");
     }
 
     #[test]

@@ -41,12 +41,20 @@ pub fn render(frame: &mut Frame, everywhere: &Everywhere, screen: Rect) -> (Rect
         };
         Span::styled(format!(" {label} "), style)
     };
-    let tabs = Line::from(vec![
-        tab("Files", EverywhereTab::Files),
-        Span::raw(" "),
-        tab("Text", EverywhereTab::Text),
-    ]);
-    let hint = "tab switch   ↑↓ select   ⏎ open   esc close ";
+    let (tabs, hint) = match everywhere.title {
+        Some(title) => (
+            Line::from(Span::styled(format!(" {title} "), TAB_STYLE)),
+            "↑↓ select   ⏎ open   esc close ",
+        ),
+        None => (
+            Line::from(vec![
+                tab("Files", EverywhereTab::Files),
+                Span::raw(" "),
+                tab("Text", EverywhereTab::Text),
+            ]),
+            "tab switch   ↑↓ select   ⏎ open   esc close ",
+        ),
+    };
     // the key hint only when it fits beside the tabs
     let room = usize::from(header.width).saturating_sub(tabs.width() + 1);
     frame.render_widget(Paragraph::new(tabs), header);

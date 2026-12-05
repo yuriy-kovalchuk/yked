@@ -30,11 +30,38 @@ pub fn col_at_display(line: impl Iterator<Item = char>, width: usize) -> usize {
     col
 }
 
-fn advance(shown: usize, c: char) -> usize {
+/// The screen column after `c`, drawn at column `shown`.
+pub fn advance(shown: usize, c: char) -> usize {
     match c {
         '\t' => shown + TAB_STOP - shown % TAB_STOP,
         _ => shown + 1,
     }
+}
+
+/// How many screen columns `indent` (a line's leading whitespace) takes.
+pub fn width(indent: &str) -> usize {
+    indent.chars().fold(0, advance)
+}
+
+/// `text` (whole lines) moved so its first line's indent becomes `target`, the others keeping
+/// their indent relative to it, written with spaces; empty lines stay empty (`]p`).
+pub fn reindented(text: &str, target: &str) -> String {
+    let leading = |line: &str| line.len() - line.trim_start().len();
+    let first = text
+        .lines()
+        .find(|line| !line.trim().is_empty())
+        .map_or(0, |line| width(&line[..leading(line)]));
+    let target = width(target);
+    text.split_inclusive('\n')
+        .map(|line| {
+            let body = line.trim_start_matches([' ', '\t']);
+            if body.trim().is_empty() {
+                return body.to_string();
+            }
+            let own = width(&line[..line.len() - body.len()]);
+            " ".repeat((own + target).saturating_sub(first)) + body
+        })
+        .collect()
 }
 
 /// `indent` (a line's leading whitespace) moved one level in or out, rounded to a whole
@@ -58,6 +85,13 @@ mod tests {
         assert_eq!(display_col("\tab".chars(), 1), 2);
         assert_eq!(col_at_display("  ab".chars(), 2), 2);
         assert_eq!(col_at_display("a".chars(), 5), 1);
+    }
+
+    #[test]
+    fn reindented_lines_keep_their_relative_indent() {
+        assert_eq!(reindented("a\n  b\n", "    "), "    a\n      b\n");
+        assert_eq!(reindented("    a\n\n      b\n", "  "), "  a\n\n    b\n");
+        assert_eq!(reindented("  a\n b\n", ""), "a\nb\n");
     }
 
     #[test]

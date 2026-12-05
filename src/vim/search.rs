@@ -6,11 +6,10 @@ use regex::{Captures, Regex, RegexBuilder};
 
 use crate::text::{Buffer, Position};
 
-/// A compiled search, as typed and in which direction it was started.
+/// A compiled search, as typed.
 #[derive(Debug, Clone)]
 pub struct Search {
     pub pattern: String,
-    pub forward: bool,
     regex: Regex,
 }
 
@@ -24,7 +23,7 @@ pub struct Found {
 impl Search {
     /// Compiles `pattern`. Case is ignored unless the pattern has a capital (smart case, as in
     /// LazyVim); `\c` / `\C` anywhere force it either way.
-    pub fn new(pattern: &str, forward: bool) -> Result<Self, String> {
+    pub fn new(pattern: &str) -> Result<Self, String> {
         let (translated, case) = translate(pattern);
         let has_capital = pattern.chars().any(char::is_uppercase);
         let ignore_case = case.unwrap_or(!has_capital);
@@ -34,18 +33,25 @@ impl Search {
             .map_err(|_| format!("E486: Invalid pattern: {pattern}"))?;
         Ok(Self {
             pattern: pattern.to_string(),
-            forward,
             regex,
         })
     }
 
     /// A search for the whole word `word` (`*` and `#`).
-    pub fn for_word(word: &str, forward: bool) -> Self {
+    pub fn for_word(word: &str) -> Self {
         let regex =
             Regex::new(&format!(r"\b{}\b", regex::escape(word))).expect("an escaped word compiles");
         Self {
             pattern: format!(r"\<{word}\>"),
-            forward,
+            regex,
+        }
+    }
+
+    /// A search for `text` anywhere, inside longer words too (`g*` and `g#`).
+    pub fn for_text(text: &str) -> Self {
+        let regex = Regex::new(&regex::escape(text)).expect("escaped text compiles");
+        Self {
+            pattern: text.to_string(),
             regex,
         }
     }
@@ -74,10 +80,16 @@ impl Search {
 
     /// The matches on `line`, as char column ranges.
     pub fn matches_on(&self, buffer: &Buffer, line: usize) -> Vec<(usize, usize)> {
+        let mut matches = self.spans_on(buffer, line);
+        matches.retain(|(start, end)| start != end);
+        matches
+    }
+
+    /// The matches on `line`, those of no text (`^`, `$`) too, as `:s` and `:g` take them.
+    pub fn spans_on(&self, buffer: &Buffer, line: usize) -> Vec<(usize, usize)> {
         let text = buffer.line(line).to_string();
         self.regex
             .find_iter(&text)
-            .filter(|found| !found.is_empty())
             .map(|found| (char_col(&text, found.start()), char_col(&text, found.end())))
             .collect()
     }
@@ -93,6 +105,28 @@ impl Search {
             expand(replacement, captures)
         });
         (replaced > 0).then(|| (text.into_owned(), replaced))
+    }
+
+    /// `:s` with the `c` flag: the line with only the match that begins at char `start`
+    /// replaced by `replacement`, and how many matches (always one) it replaced.
+    pub fn substitute_at(
+        &self,
+        line: &str,
+        start: usize,
+        replacement: &str,
+    ) -> Option<(String, usize)> {
+        let byte = line
+            .char_indices()
+            .nth(start)
+            .map_or(line.len(), |(byte, _)| byte);
+        // searched in the whole line, so `^` and word edges see what comes before
+        let captures = self.regex.captures_at(line, byte)?;
+        let found = captures.get(0)?;
+        if found.start() != byte {
+            return None;
+        }
+        let new = expand(replacement, &captures);
+        Some((format!("{}{new}{}", &line[..byte], &line[found.end()..]), 1))
     }
 
     fn next_after(&self, buffer: &Buffer, from: Position) -> Option<Found> {
@@ -142,19 +176,70 @@ impl Search {
 /// A `:s` replacement for one match, in vim's syntax.
 fn expand(replacement: &str, captures: &Captures) -> String {
     let mut expanded = String::new();
+    let mut case = Case::default();
     let mut chars = replacement.chars();
     while let Some(c) = chars.next() {
         match c {
-            '&' => expanded.push_str(&captures[0]),
+            '&' => case.push(&mut expanded, captures[0].chars()),
             '\\' => match chars.next() {
                 Some(digit @ '0'..='9') => {
                     let group = digit.to_digit(10).map_or(0, |group| group as usize);
-                    expanded.push_str(captures.get(group).map_or("", |found| found.as_str()));
+                    let text = captures.get(group).map_or("", |found| found.as_str());
+                    case.push(&mut expanded, text.chars());
                 }
                 // vim's \n puts a NUL; a line break is what people mean by it
-                Some('r' | 'n') => expanded.push('\n'),
-                Some('t') => expanded.push('\t'),
-                Some(other) => expanded.push(other),
+                Some('r' | 'n') => case.push(&mut expanded, ['\n'].into_iter()),
+                Some('t') => case.push(&mut expanded, ['\t'].into_iter()),
+                Some('u') => case.next = Some(true),
+                Some('l') => case.next = Some(false),
+                Some('U') => case.rest = Some(true),
+                Some('L') => case.rest = Some(false),
+                Some('e' | 'E') => case = Case::default(),
+                Some(other) => case.push(&mut expanded, [other].into_iter()),
+                None => expanded.push('\\'),
+            },
+            c => case.push(&mut expanded, [c].into_iter()),
+        }
+    }
+    expanded
+}
+
+/// The case changes `\u` / `\l` / `\U` / `\L` ask for (`true`: upper case); `\e` and `\E`
+/// end them. A one-char change goes over a running one (`\U\l&` on `ab` gives `aB`).
+#[derive(Default)]
+struct Case {
+    /// The next char only.
+    next: Option<bool>,
+    /// Every char until `\e` or `\E`.
+    rest: Option<bool>,
+}
+
+impl Case {
+    /// Appends `text` with the case changes applied; the one-char change is then used up.
+    fn push(&mut self, out: &mut String, text: impl Iterator<Item = char>) {
+        for c in text {
+            match self.next.take().or(self.rest) {
+                Some(true) => out.extend(c.to_uppercase()),
+                Some(false) => out.extend(c.to_lowercase()),
+                None => out.push(c),
+            }
+        }
+    }
+}
+
+/// `~` in a replacement stands for the previous one; `\~` is a plain `~`.
+pub fn with_previous(replacement: &str, previous: &str) -> String {
+    let mut expanded = String::new();
+    let mut chars = replacement.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '~' => expanded.push_str(previous),
+            '\\' => match chars.next() {
+                Some('~') => expanded.push('~'),
+                Some(other) => {
+                    expanded.push('\\');
+                    expanded.push(other);
+                }
                 None => expanded.push('\\'),
             },
             c => expanded.push(c),
@@ -214,18 +299,18 @@ mod tests {
     #[test]
     fn smart_case() {
         let buffer = Buffer::from_text("Foo foo");
-        let lower = Search::new("foo", true).unwrap();
+        let lower = Search::new("foo").unwrap();
         assert_eq!(lower.matches_on(&buffer, 0), [(0, 3), (4, 7)]);
-        let capital = Search::new("Foo", true).unwrap();
+        let capital = Search::new("Foo").unwrap();
         assert_eq!(capital.matches_on(&buffer, 0), [(0, 3)]);
-        let forced = Search::new(r"Foo\c", true).unwrap();
+        let forced = Search::new(r"Foo\c").unwrap();
         assert_eq!(forced.matches_on(&buffer, 0).len(), 2);
     }
 
     #[test]
     fn finding_wraps_around_both_ways() {
         let buffer = Buffer::from_text("x a\nb\nx c x");
-        let search = Search::new("x", true).unwrap();
+        let search = Search::new("x").unwrap();
         let at = |line, col| Position::new(line, col);
         let found = |from, forward, count| search.find(&buffer, from, forward, count);
         assert_eq!(
@@ -268,12 +353,12 @@ mod tests {
     #[test]
     fn a_lone_match_is_found_again_from_itself() {
         let buffer = Buffer::from_text("a x b");
-        let search = Search::new("x", true).unwrap();
+        let search = Search::new("x").unwrap();
         let from = Position::new(0, 2);
         assert_eq!(search.find(&buffer, from, true, 1).unwrap().start, from);
         assert_eq!(search.find(&buffer, from, false, 1).unwrap().start, from);
         assert!(
-            Search::new("zz", true)
+            Search::new("zz")
                 .unwrap()
                 .find(&buffer, from, true, 1)
                 .is_none()
@@ -282,12 +367,12 @@ mod tests {
 
     #[test]
     fn invalid_patterns_are_reported() {
-        assert!(Search::new("[", true).is_err());
+        assert!(Search::new("[").is_err());
     }
 
     #[test]
     fn substitute_replaces_the_first_match_or_all() {
-        let search = Search::new("a", true).unwrap();
+        let search = Search::new("a").unwrap();
         assert_eq!(
             search.substitute("a a", "b", false),
             Some(("b a".to_string(), 1))
@@ -301,12 +386,12 @@ mod tests {
 
     #[test]
     fn substitute_expands_the_match_groups_and_line_breaks() {
-        let search = Search::new(r"\(\w\+\)=\(\w\+\)", true).unwrap();
+        let search = Search::new(r"\(\w\+\)=\(\w\+\)").unwrap();
         assert_eq!(
             search.substitute("a=1", r"\2=\1 [&]\r\&\t", false),
             Some(("1=a [a=1]\n&\t".to_string(), 1))
         );
-        let start = Search::new("^", true).unwrap();
+        let start = Search::new("^").unwrap();
         assert_eq!(
             start.substitute("x", "# ", true),
             Some(("# x".to_string(), 1))
@@ -314,9 +399,43 @@ mod tests {
     }
 
     #[test]
+    fn substitute_changes_the_case_of_the_replacement() {
+        let word = Search::new(r"\(\w\+\)").unwrap();
+        let once = |search: &Search, text: &str, replacement: &str| {
+            search
+                .substitute(text, replacement, false)
+                .map(|(new, _)| new)
+        };
+        assert_eq!(once(&word, "abc def", r"\u\1"), Some("Abc def".to_string()));
+        assert_eq!(once(&word, "ABC DEF", r"\l\1"), Some("aBC DEF".to_string()));
+        let all = Search::new(r"\w\+").unwrap();
+        assert_eq!(
+            all.substitute("abc def", r"\u\0", true),
+            Some(("Abc Def".to_string(), 2))
+        );
+        assert_eq!(once(&all, "ab cd", r"\U&"), Some("AB cd".to_string()));
+        assert_eq!(once(&all, "AB CD", r"\L&"), Some("ab CD".to_string()));
+        assert_eq!(
+            all.substitute("ab cd", r"\L&", true),
+            Some(("ab cd".to_string(), 2))
+        );
+        assert_eq!(once(&all, "ab", r"XY\UEab"), Some("XYEAB".to_string()));
+        assert_eq!(once(&all, "ab", r"XY\eab"), Some("XYab".to_string()));
+        assert_eq!(once(&all, "ab", r"\u\Uab"), Some("AB".to_string()));
+    }
+
+    #[test]
+    fn a_tilde_in_a_replacement_is_the_previous_one() {
+        assert_eq!(with_previous("a~b", "X"), "aXb");
+        assert_eq!(with_previous(r"a\~b", "X"), "a~b");
+        assert_eq!(with_previous(r"\1~", "X"), r"\1X");
+        assert_eq!(with_previous("~", "a&b"), "a&b");
+    }
+
+    #[test]
     fn word_searches_match_whole_words() {
         let buffer = Buffer::from_text("let letter = let;");
-        let search = Search::for_word("let", true);
+        let search = Search::for_word("let");
         assert_eq!(search.matches_on(&buffer, 0), [(0, 3), (13, 16)]);
     }
 }

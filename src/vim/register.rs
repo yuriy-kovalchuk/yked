@@ -3,11 +3,13 @@
 use std::collections::HashMap;
 use std::io;
 
-/// Text in a register, and whether it was taken as whole lines (then `p` puts it below).
+/// Text in a register, and whether it was taken as whole lines (then `p` puts it below) or
+/// as a Visual block (then `p` puts its lines one under another, in a column).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Register {
     pub text: String,
     pub linewise: bool,
+    pub block: bool,
 }
 
 /// The system clipboard, behind `"+` and `"*`.
@@ -54,6 +56,26 @@ impl Registers {
         }
     }
 
+    /// A recorded macro's keys into register `name`, leaving the unnamed register as it was,
+    /// as vim does; `A`-`Z` add them to what `a`-`z` hold. Other names keep nothing.
+    pub fn record(&mut self, name: char, keys: &str) {
+        let content = Register {
+            text: keys.to_string(),
+            linewise: false,
+            block: false,
+        };
+        match name {
+            'a'..='z' => {
+                self.named.insert(name, content);
+            }
+            'A'..='Z' => append(
+                self.named.entry(name.to_ascii_lowercase()).or_default(),
+                &content,
+            ),
+            _ => {}
+        }
+    }
+
     pub fn store(
         &mut self,
         name: Option<char>,
@@ -91,7 +113,11 @@ impl Registers {
             Some('+' | '*') => {
                 let text = self.clipboard.get().map_err(clipboard_error)?;
                 let linewise = text.ends_with('\n');
-                Register { text, linewise }
+                Register {
+                    text,
+                    linewise,
+                    block: false,
+                }
             }
             Some('_') => Register::default(),
             Some(c @ ('a'..='z' | 'A'..='Z')) => self
@@ -110,7 +136,11 @@ impl Registers {
             Ok(text) if text == self.unnamed.text => self.unnamed.clone(),
             Ok(text) => {
                 let linewise = text.ends_with('\n');
-                Register { text, linewise }
+                Register {
+                    text,
+                    linewise,
+                    block: false,
+                }
             }
             Err(error) => {
                 self.warning = Some(clipboard_error(error));
@@ -175,6 +205,7 @@ mod tests {
         Register {
             text: text.to_string(),
             linewise: false,
+            block: false,
         }
     }
 
@@ -216,6 +247,7 @@ mod tests {
         let line = Register {
             text: "a".to_string(),
             linewise: true,
+            block: false,
         };
         registers.store(None, line.clone(), true).unwrap();
         assert_eq!(registers.get(None).unwrap(), line);

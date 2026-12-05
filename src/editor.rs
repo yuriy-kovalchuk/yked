@@ -1,14 +1,22 @@
+mod block;
 mod command;
+mod confirm;
 mod document;
 mod edit;
+mod folds;
+mod jump_labels;
 mod jumps;
 mod layout;
+mod marks;
 mod operate;
+mod pairs;
 mod preview;
 mod viewport;
 mod windows;
 
 pub use document::{Document, View};
+pub use folds::Folds;
+pub use jump_labels::JumpLabels;
 pub use layout::{Area, Direction, Layout, WindowId};
 pub use preview::{PageLink, Preview};
 pub use viewport::Viewport;
@@ -16,7 +24,7 @@ pub use windows::WindowContent;
 
 use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use windows::{DocumentId, Tab, Window};
@@ -25,7 +33,7 @@ use crate::action::{Action, PreviewAction};
 use crate::syntax::Syntax;
 use crate::text::counted;
 use crate::text::{Buffer, Cursor, Position};
-use crate::vim::ex::{self, ExCommand};
+use crate::vim::ex::{self, ExCommand, Substitute};
 use crate::vim::register::{Clipboard, Registers};
 use crate::vim::search::Search;
 use crate::vim::{
@@ -57,6 +65,8 @@ pub struct Editor {
     last_find: Option<Find>,
     /// The last `/`, `?`, `*` or `#`, for `n` and `N`.
     search: Option<Search>,
+    /// The last `:s` as it was carried out, for `&`, `:&`, `:&&` and `~`.
+    last_substitute: Option<Substitute>,
     /// Whether the last search's matches are highlighted (until Esc or `:noh`).
     is_search_highlighted: bool,
     /// What is typed after `:` in Command mode.
@@ -67,6 +77,24 @@ pub struct Editor {
     should_suspend: bool,
     /// What the last yank copied and when, lit up for a moment.
     flash: Option<(Flash, Instant)>,
+    /// Marks `A` to `Z`, which name a file too.
+    global_marks: HashMap<char, marks::GlobalMark>,
+    /// `<Space>uW`: spaces and tabs drawn as faint `·` and `→` in every window.
+    show_whitespace: bool,
+    /// `<Space>uL`: line numbers count from the cursor's line (on at start, as in LazyVim).
+    relative_numbers: bool,
+    /// `<Space>up`: brackets and quotes typed in pairs (on at start, as in LazyVim).
+    auto_pairs: bool,
+    /// Set when a motion or search fails; a macro being played stops there.
+    failed: bool,
+    /// Where each file's undo history is kept between runs; `None` keeps it in memory.
+    undo_folder: Option<PathBuf>,
+    /// The register `q` records into, while it records.
+    recording_macro: Option<char>,
+    /// `s` / `S`: the labels shown while the editor waits for one.
+    jump_labels: Option<jump_labels::JumpLabels>,
+    /// `:s/…/…/c`: a match the editor waits for `y` / `n` / `a` / `q` / `l` on.
+    confirm_substitute: Option<confirm::ConfirmSubstitute>,
 }
 
 /// How long copied text stays lit up, as LazyVim's yank highlight.
@@ -91,6 +119,8 @@ impl Editor {
             }],
             active: 0,
             jumps: Default::default(),
+            alternate: None,
+            left: None,
         };
         Self {
             doc,
@@ -106,12 +136,22 @@ impl Editor {
             registers: Registers::new(clipboard),
             last_find: None,
             search: None,
+            last_substitute: None,
             is_search_highlighted: false,
             command_line: String::new(),
             status,
             should_quit: false,
             should_suspend: false,
             flash: None,
+            global_marks: HashMap::new(),
+            show_whitespace: false,
+            relative_numbers: true,
+            auto_pairs: true,
+            failed: false,
+            undo_folder: None,
+            recording_macro: None,
+            jump_labels: None,
+            confirm_substitute: None,
         }
     }
 
@@ -143,6 +183,9 @@ impl Editor {
 
     /// The Visual selection, while there is one.
     pub fn selection(&self) -> Option<Range> {
+        if self.mode == Mode::VisualBlock {
+            return Some(self.block_selection());
+        }
         let linewise = self.mode == Mode::VisualLine;
         self.mode.is_visual().then(|| {
             Range::selection(
@@ -185,7 +228,7 @@ impl Editor {
         forward: bool,
         lines: std::ops::Range<usize>,
     ) -> (Vec<(Position, Position)>, Option<Position>) {
-        let search = match Search::new(pattern, forward) {
+        let search = match Search::new(pattern) {
             Ok(search) if !pattern.is_empty() => search,
             _ => return (Vec::new(), None),
         };
@@ -249,15 +292,13 @@ impl Editor {
             self.preview_scroll(lines, height);
             return;
         }
-        let last = self.doc.buffer.last_line();
+        let folds = &self.view.folds;
+        let last = folds.row_of(self.doc.buffer.last_line());
         let mut viewport = self.view.viewport.get();
-        viewport.top = viewport.top.saturating_add_signed(lines).min(last);
+        let top = folds.row_of(viewport.top).saturating_add_signed(lines);
+        viewport.top = folds.line_at_row(top.min(last));
         self.view.viewport.set(viewport);
-        let bottom = (viewport.top + height.saturating_sub(1)).min(last);
-        let line = self.view.cursor.pos.line.clamp(viewport.top, bottom);
-        if line != self.view.cursor.pos.line {
-            self.keep_column_on(line);
-        }
+        self.keep_cursor_in_view(height);
     }
 
     pub fn show_message(&mut self, message: String) {
@@ -272,6 +313,16 @@ impl Editor {
 
     pub fn clear_status(&mut self) {
         self.status = None;
+    }
+
+    /// Whether line numbers count from the cursor's line (its own line keeps its number).
+    pub fn relative_numbers(&self) -> bool {
+        self.relative_numbers
+    }
+
+    /// Whether spaces and tabs are drawn as `·` and `→`.
+    pub fn shows_whitespace(&self) -> bool {
+        self.show_whitespace
     }
 
     /// What the last yank copied, while it is still lit up.
@@ -309,11 +360,27 @@ impl Editor {
         if !self.doc.buffer.has_uncommitted_edits() {
             self.view.change_start = self.view.cursor.pos;
         }
+        if self.mode.is_visual() {
+            let (anchor, cursor) = (self.view.anchor, self.view.cursor.pos);
+            self.view.last_visual = Some((anchor, cursor, self.mode));
+        }
+        let (doc_id, revision) = (self.doc_id, self.doc.buffer.revision());
+        let before = self.view.cursor.pos;
         self.carry_out(action);
-        if self.mode != Mode::Insert || breaks_undo_in_insert(action) {
+        let moved = self.view.cursor.pos != before || self.doc.buffer.revision() != revision;
+        if moved && self.doc_id == doc_id && !keeps_folds_closed(action) {
+            self.open_folds_at_cursor();
+        }
+        // an Insert session and a `:s` asked about match by match each close as one change
+        let one_change = self.mode.is_typing() || self.is_confirming_substitute();
+        if !one_change || breaks_undo_in_insert(action) {
             self.doc.buffer.commit_change(self.view.change_start);
         }
-        self.doc.sync_syntax();
+        let edits = self.doc.sync_syntax();
+        if self.doc_id == doc_id && self.doc.buffer.revision() != revision {
+            self.follow_edits(&edits);
+            self.doc.record_change(self.view.cursor.pos);
+        }
     }
 
     fn carry_out(&mut self, action: &Action) {
@@ -322,14 +389,34 @@ impl Editor {
             Action::Move { motion, count } if self.is_previewing() => {
                 self.preview_motion(*motion, *count)
             }
-            Action::Move { motion, count } => self.move_cursor(*motion, *count),
+            Action::Move { motion, count } => {
+                self.move_cursor(*motion, *count);
+                // an arrow key while typing starts a new insert where it lands, as in vim
+                if self.mode.is_typing() {
+                    self.view.insert_start = Some(self.view.cursor.pos);
+                }
+            }
             Action::SetMode(mode) => self.set_mode(*mode),
             Action::InsertChar(c) if self.mode == Mode::Command => self.command_line.push(*c),
+            Action::InsertChar(c) if self.mode == Mode::Replace => self.type_over(*c),
+            Action::InsertChar(c) if self.mode == Mode::Insert && self.type_paired(*c) => {}
             Action::InsertChar(c) => self.insert(c.encode_utf8(&mut [0; 4])),
+            Action::InsertNewline if self.mode == Mode::Insert && self.open_pair() => {}
             Action::InsertNewline => self.insert_newline(),
+            Action::DeleteWordBefore => self.delete_word_before(),
+            Action::DeleteLineBefore => self.delete_line_before(),
+            Action::InsertRegister(name) => self.insert_register(*name),
+            Action::InsertModeCommand => self.start_insert_command(),
+            Action::InsertTab if self.mode == Mode::Replace => {
+                indent::tab_spaces(self.view.cursor.pos.col)
+                    .chars()
+                    .for_each(|c| self.type_over(c));
+            }
             Action::InsertTab => self.insert(&indent::tab_spaces(self.view.cursor.pos.col)),
             Action::Paste(text) => self.paste(text),
             Action::DeleteBackward if self.mode == Mode::Command => self.command_line_backspace(),
+            Action::DeleteBackward if self.mode == Mode::Replace => self.untype_over(),
+            Action::DeleteBackward if self.mode == Mode::Insert && self.delete_pair() => {}
             Action::DeleteBackward => self.delete_backward(),
             Action::DeleteForward => self.delete_forward(),
             Action::Operate {
@@ -344,7 +431,14 @@ impl Editor {
                 register,
             } => self.operate_lines(*operator, *count, *register),
             Action::OpenLine { above } => self.open_line(*above),
-            Action::JoinLines { count } => self.join_lines(*count),
+            Action::JoinLines { count, spaces } => self.join_lines(*count, *spaces),
+            Action::AddToNumber { delta, progressive } => self.add_to_number(*delta, *progressive),
+            Action::SelectLastSelection => self.select_last_selection(),
+            Action::InsertWhereLeft => self.insert_where_left(),
+            Action::ChangeListJump { older } => self.change_list_jump(*older),
+            Action::AlternateFile => self.alternate_file(),
+            Action::SetMark(mark) => self.set_mark(*mark),
+            Action::Command(command) => self.run(command.clone()),
             Action::ToggleCase { count } => self.toggle_case(*count),
             Action::ReplaceChar { ch, count } => self.replace_char(*ch, *count),
             Action::OperateTextObject {
@@ -368,8 +462,11 @@ impl Editor {
                 before,
                 count,
                 register,
-            } => self.put(*before, *count, *register),
+                style,
+            } => self.put(*before, *count, *register, *style),
             Action::SwapSelectionEnds => self.swap_selection_ends(),
+            Action::SwapBlockCorner => self.swap_block_corner(),
+            Action::BlockInsert { append } => self.block_insert(*append),
             Action::NextTab => self.cycle_tab(true),
             Action::PreviousTab => self.cycle_tab(false),
             Action::TogglePreview => self.toggle_preview(),
@@ -392,8 +489,54 @@ impl Editor {
                     .resize(window, *vertical, i32::from(*cells), area);
             }
             Action::EqualizeWindows => self.layout.equalize(),
-            Action::SetSearch { pattern, forward } => self.set_search(pattern, *forward),
-            Action::SearchWordUnderCursor { forward } => self.search_word_under_cursor(*forward),
+            Action::ToggleAutoPairs => self.toggle_auto_pairs(),
+            Action::MoveLines { down } => self.move_lines(*down),
+            Action::JumpLabelKey(key) => self.jump_label_key(*key),
+            Action::SubstituteAnswer(key) => self.answer_substitute(*key),
+            Action::AddCommentLine { above } => self.add_comment_line(*above),
+            Action::CloseOtherTabs => self.close_other_tabs(),
+            Action::ToggleRelativeNumbers => {
+                self.relative_numbers = !self.relative_numbers;
+                self.status = Some(
+                    if self.relative_numbers {
+                        "Relative line numbers"
+                    } else {
+                        "Line numbers"
+                    }
+                    .to_string(),
+                );
+            }
+            Action::ToggleWhitespace => {
+                self.show_whitespace = !self.show_whitespace;
+                self.status = Some(
+                    if self.show_whitespace {
+                        "Whitespace shown"
+                    } else {
+                        "Whitespace hidden"
+                    }
+                    .to_string(),
+                );
+            }
+            Action::MaximizeWindow { vertical } => {
+                let (window, area) = (self.active_window, self.windows_area.get());
+                self.layout
+                    .resize(window, *vertical, i32::from(u16::MAX), area);
+            }
+            Action::ExchangeWindow => self.exchange_window(),
+            Action::RotateWindows { forward } => {
+                if !self.layout.rotate(self.active_window, *forward) {
+                    self.status =
+                        Some("E443: Cannot rotate when another window is split".to_string());
+                }
+            }
+            Action::MoveWindowToEdge(direction) => {
+                self.layout.move_to_edge(self.active_window, *direction)
+            }
+            Action::SetSearch { pattern } => self.set_search(pattern),
+            Action::SearchWordUnderCursor {
+                forward,
+                whole_word,
+            } => self.search_word_under_cursor(*forward, *whole_word),
             Action::ClearSearchHighlight => self.is_search_highlighted = false,
             // the session owns the Project tool window and which side has focus
             Action::Project(_)
@@ -413,7 +556,13 @@ impl Editor {
             | Action::Diff(_)
             | Action::RollBack { .. }
             | Action::FollowLink
+            | Action::OpenUrlUnderCursor
+            | Action::OpenFileUnderCursor
             | Action::OpenSearch
+            | Action::OpenRecentFiles
+            | Action::OpenTabSwitcher
+            | Action::RecordMacro(_)
+            | Action::PlayMacro { .. }
             | Action::OpenHelp
             | Action::OpenFindInFiles
             | Action::OpenReplaceInFiles
@@ -434,6 +583,7 @@ impl Editor {
             Action::ExecuteCommandLine => self.execute_command_line(),
             Action::Notify(message) => self.status = Some(message.to_string()),
             Action::Scroll { scroll, count } => self.scroll(*scroll, *count),
+            Action::Fold(command) => self.fold(*command),
             Action::JumpBack => self.jump_back(),
             Action::JumpForward => self.jump_forward(),
             Action::Suspend => self.should_suspend = true,
@@ -491,6 +641,7 @@ impl Editor {
             } => self.split(vertical),
             ExCommand::Close => self.close_window(),
             ExCommand::Only => self.only(),
+            ExCommand::NewFile => self.open(Buffer::default()),
             ExCommand::Edit {
                 path: Some(path), ..
             } => self.open_file(&path),
@@ -504,6 +655,34 @@ impl Editor {
             ExCommand::PreviousTab => self.cycle_tab(false),
             ExCommand::GoToLine(address) => self.go_to_line(address),
             ExCommand::Substitute(substitute) => self.substitute(&substitute),
+            ExCommand::RepeatSubstitute { range, keep_flags } => {
+                self.repeat_substitute(range, keep_flags);
+            }
+            ExCommand::Lines { range, command } => self.run_lines(range, command),
+            ExCommand::Global {
+                range,
+                pattern,
+                inverted,
+                command,
+            } => self.global(range, &pattern, inverted, &command),
+        }
+    }
+
+    /// Keeps every file's undo history in `folder` between runs, for the files open now and
+    /// those opened later.
+    pub fn with_undo_folder(mut self, folder: PathBuf) -> Self {
+        let documents = std::iter::once(&mut self.doc).chain(self.docs.values_mut());
+        for doc in documents {
+            doc.buffer.keep_undo_in(&folder);
+        }
+        self.undo_folder = Some(folder);
+        self
+    }
+
+    /// A buffer just read from disk keeps its undo history where the others do.
+    fn keep_undo(&self, buffer: &mut Buffer) {
+        if let Some(folder) = &self.undo_folder {
+            buffer.keep_undo_in(folder);
         }
     }
 
@@ -518,7 +697,8 @@ impl Editor {
             return;
         };
         match Buffer::open(&path) {
-            Ok(buffer) => {
+            Ok(mut buffer) => {
+                self.keep_undo(&mut buffer);
                 let lines = counted(buffer.line_count(), "line");
                 let (doc, error) = Document::new(buffer);
                 self.doc = doc;
@@ -529,12 +709,12 @@ impl Editor {
         }
     }
 
-    fn set_search(&mut self, pattern: &str, forward: bool) {
+    fn set_search(&mut self, pattern: &str) {
         let pattern = match (&self.search, pattern) {
             (Some(last), "") => last.pattern.clone(),
             _ => pattern.to_string(),
         };
-        match Search::new(&pattern, forward) {
+        match Search::new(&pattern) {
             Ok(search) => {
                 self.search = Some(search);
                 self.is_search_highlighted = true;
@@ -547,7 +727,7 @@ impl Editor {
         }
     }
 
-    fn search_word_under_cursor(&mut self, forward: bool) {
+    fn search_word_under_cursor(&mut self, forward: bool, whole_word: bool) {
         let Position { line, col } = self.view.cursor.pos;
         let text: Vec<char> = self.doc.buffer.line(line).chars().collect();
         let is_word = |c: &char| c.is_alphanumeric() || *c == '_';
@@ -562,13 +742,45 @@ impl Editor {
             .last()
             .unwrap_or(found);
         let word: String = text[start..].iter().take_while(|c| is_word(c)).collect();
-        self.search = Some(Search::for_word(&word, forward));
+        self.search = Some(if whole_word {
+            Search::for_word(&word)
+        } else {
+            Search::for_text(&word)
+        });
         self.is_search_highlighted = true;
         self.view.cursor = Cursor::at(Position::new(line, start));
-        self.move_cursor(Motion::SearchNext { reversed: false }, None);
+        self.move_cursor(Motion::SearchNext { reversed: !forward }, None);
+    }
+
+    /// Whether a motion or search failed since the last call (vim beeps); a macro being
+    /// played stops there.
+    pub fn take_failure(&mut self) -> bool {
+        std::mem::take(&mut self.failed)
+    }
+
+    /// The register `q` records into, while it records; the status bar shows it.
+    pub fn recording_macro(&self) -> Option<char> {
+        self.recording_macro
+    }
+
+    /// Recording into `register` begins (Some) or ends (None, keeping `keys`, in vim
+    /// notation, in the register; `q{A-Z}` adds them to what it holds).
+    pub fn set_recording_macro(&mut self, register: Option<char>, keys: &str) {
+        if register.is_none()
+            && let Some(name) = self.recording_macro
+        {
+            self.registers.record(name, keys);
+        }
+        self.recording_macro = register;
+    }
+
+    /// The keys `@{reg}` plays: the register's text, in vim notation.
+    pub fn macro_keys(&mut self, register: char) -> Result<String, String> {
+        Ok(self.registers.get(Some(register))?.text)
     }
 
     fn report_search_failure(&mut self) {
+        self.failed = true;
         self.status = Some(match &self.search {
             Some(search) => format!("E486: Pattern not found: {}", search.pattern),
             None => "E35: No previous regular expression".to_string(),
@@ -577,10 +789,10 @@ impl Editor {
 
     /// "search hit BOTTOM, continuing at TOP" when `n` went around the end, as vim says.
     fn report_search_wrap(&mut self, before: Position, after: Position, reversed: bool) {
-        let Some(search) = &self.search else {
+        if self.search.is_none() {
             return;
-        };
-        let forward = search.forward != reversed;
+        }
+        let forward = !reversed;
         if after != before && (after < before) == forward {
             self.status = Some(if forward {
                 "search hit BOTTOM, continuing at TOP".to_string()
@@ -592,6 +804,15 @@ impl Editor {
 
     /// A failed motion (`fx` with no `x` on the line) leaves the cursor where it is.
     fn move_cursor(&mut self, motion: Motion, count: Option<usize>) {
+        if let Motion::JumpLabels { nodes } = motion {
+            self.start_jump_labels(nodes, None);
+            return;
+        }
+        if let Motion::ToMark { mark, .. } = motion
+            && self.go_to_mark_file(mark)
+        {
+            return;
+        }
         let context = MotionContext {
             buffer: &self.doc.buffer,
             mode: self.mode,
@@ -599,8 +820,15 @@ impl Editor {
             count,
             last_find: self.last_find,
             search: self.search.as_ref(),
+            window: Some(self.window_lines()),
+            mark: self.mark_for(motion),
         };
         let before = self.view.cursor.pos;
+        let Some(count) = self.rows_as_lines(motion, count) else {
+            self.failed = true;
+            return;
+        };
+        let context = MotionContext { count, ..context };
         match motion.apply(self.view.cursor, &context) {
             Some(cursor) => {
                 if motion.is_jump() && cursor.pos != before {
@@ -609,7 +837,8 @@ impl Editor {
                 self.view.cursor = cursor;
             }
             None if matches!(motion, Motion::SearchNext { .. }) => self.report_search_failure(),
-            None => {}
+            None if matches!(motion, Motion::ToMark { .. }) => self.report_mark_not_set(),
+            None => self.failed = true,
         }
         if let Motion::SearchNext { reversed } = motion {
             self.report_search_wrap(before, self.view.cursor.pos, reversed);
@@ -632,17 +861,51 @@ impl Editor {
         if mode.is_visual() && !self.mode.is_visual() {
             self.view.anchor = self.view.cursor.pos;
         }
-        if self.mode == Mode::Insert && mode != Mode::Insert {
+        let mut block_start = None;
+        if self.mode.is_typing() && !mode.is_typing() {
+            block_start = self.finish_block_insert();
             self.drop_unused_auto_indent();
+            self.view.last_insert = Some(self.view.cursor.pos);
+        }
+        if mode == Mode::Replace {
+            self.view.replaced.clear();
+        }
+        if mode.is_typing() && !self.mode.is_typing() {
+            self.view.insert_start = Some(self.view.cursor.pos);
         }
         // leaving Insert steps back onto the last typed char, as vim does
-        let col = if self.mode == Mode::Insert && mode == Mode::Normal {
+        let col = if self.mode.is_typing() && mode == Mode::Normal {
             self.view.cursor.pos.col.saturating_sub(1)
         } else {
             self.view.cursor.pos.col
         };
         self.mode = mode;
-        self.place_cursor(Position::new(self.view.cursor.pos.line, col));
+        // after a block's `I`, `A` or `c`, on its top left, as vim
+        let pos = block_start.unwrap_or(Position::new(self.view.cursor.pos.line, col));
+        self.place_cursor(pos);
+    }
+
+    /// The run of chars around the cursor that `is_part` accepts (none when the cursor isn't
+    /// on one), for `gx` and `gf`.
+    pub fn text_under_cursor(&self, is_part: impl Fn(char) -> bool) -> Option<String> {
+        let Position { line, col } = self.view.cursor.pos;
+        let text: Vec<char> = self.doc.buffer.line(line).chars().collect();
+        if !text.get(col).is_some_and(|&c| is_part(c)) {
+            return None;
+        }
+        let start = (0..col)
+            .rev()
+            .take_while(|&i| is_part(text[i]))
+            .last()
+            .unwrap_or(col);
+        Some(text[start..].iter().take_while(|&&c| is_part(c)).collect())
+    }
+
+    /// `gi`: INSERT mode where it was last left (at the cursor when it never was).
+    fn insert_where_left(&mut self) {
+        let at = self.view.last_insert.unwrap_or(self.view.cursor.pos);
+        self.set_mode(Mode::Insert);
+        self.place_cursor(at);
     }
 
     fn insert(&mut self, text: &str) {
@@ -676,7 +939,7 @@ impl Editor {
         let is_last_line = line + 1 == self.doc.buffer.line_count();
         let end = if col < self.doc.buffer.line_len(line) {
             Position::new(line, col + 1)
-        } else if self.mode == Mode::Insert && !is_last_line {
+        } else if self.mode.is_typing() && !is_last_line {
             Position::new(line + 1, 0)
         } else {
             return;
@@ -731,12 +994,26 @@ fn matches_on(
         .collect()
 }
 
+/// Whether `action` may leave the cursor in a closed fold: moving up or down a line, to a
+/// line (`G`, `gg`) or scrolling. Anything else that moves it or changes the text opens the
+/// folds it is in.
+fn keeps_folds_closed(action: &Action) -> bool {
+    match action {
+        Action::Move { motion, .. } => matches!(
+            motion,
+            Motion::Up | Motion::Down | Motion::FirstLine | Motion::LastLine | Motion::WindowMiddle
+        ),
+        Action::Scroll { .. } | Action::Fold(_) => true,
+        _ => false,
+    }
+}
+
 /// Where an Insert session's undo step ends early: after LazyVim's `,` `.` `;` break points,
 /// and at an arrow key, which in vim starts a new insert.
 fn breaks_undo_in_insert(action: &Action) -> bool {
     matches!(
         action,
-        Action::InsertChar(',' | '.' | ';') | Action::Move { .. }
+        Action::InsertChar(',' | '.' | ';') | Action::Move { .. } | Action::MoveLines { .. }
     )
 }
 
@@ -760,6 +1037,43 @@ mod tests {
     use super::*;
     use crate::session::Session;
     use crate::testing::{assert_normal, editor_after, keys, marked, type_keys};
+
+    #[test]
+    fn n_always_searches_down_and_capital_n_up_as_lazyvim() {
+        assert_normal(&[
+            ("x1\nx2\n|x3\nx4", "?x<CR>", "x1\n|x2\nx3\nx4"),
+            ("x1\nx2\n|x3\nx4", "?x<CR>n", "x1\nx2\n|x3\nx4"),
+            ("x1\nx2\n|x3\nx4", "?x<CR>N", "|x1\nx2\nx3\nx4"),
+            ("a\n|a\na", "#", "|a\na\na"),
+            ("a\n|a\na", "#n", "a\n|a\na"),
+            ("a\n|a\na", "/a<CR>N", "a\n|a\na"),
+        ]);
+        let editor = editor_after(Buffer::from_text("x\nx"), "j?x<CR>nn");
+        assert_eq!(
+            editor.status(),
+            Some("search hit BOTTOM, continuing at TOP")
+        );
+    }
+
+    #[test]
+    fn undo_puts_the_cursor_back_where_neovim_does() {
+        // where the cursor was before the change, as Neovim
+        assert_normal(&[
+            ("abc |def ghi", "dwu", "abc |def ghi"),
+            ("abcd|ef", "xu", "abcd|ef"),
+            ("abc |def", ">>u", "abc |def"),
+            ("one\n  tw|o\nthree", "ddu", "one\n  tw|o\nthree"),
+            ("one\n|two", "ddu", "one\n|two"),
+            ("o|ne\ntwo", "yyjpu", "one\nt|wo"),
+            ("|abcdef\nxyz", "xjlu", "|abcdef\nxyz"),
+            ("|abc", "Axyz<Esc>u", "ab|c"),
+            ("a|bc\ndef", "onew<Esc>u", "a|bc\ndef"),
+            ("abc |def ghi", "cwX<Esc>u", "abc |def ghi"),
+            ("abc|def", "iXY<Esc>u", "abc|def"),
+            ("abc\nd|ef", "Onew<Esc>u", "abc\nd|ef"),
+            ("a|bc\ndef", "Ju", "a|bc\ndef"),
+        ]);
+    }
 
     #[test]
     fn normal_mode_keys() {
@@ -794,6 +1108,76 @@ mod tests {
                 "{keys:?} on {start:?}"
             );
         }
+    }
+
+    #[test]
+    fn gi_inserts_where_insert_mode_was_left() {
+        assert_normal(&[
+            ("|ab\ncd", "Ax<Esc>jgiy<Esc>", "abx|y\ncd"),
+            ("a|b", "giy<Esc>", "a|yb"),
+        ]);
+    }
+
+    #[test]
+    fn g_semicolon_and_comma_go_through_the_changes() {
+        assert_normal(&[
+            ("|a\nb\nc\nd", "xjjxggg;", "\nb\n|\nd"),
+            ("|a\nb\nc\nd", "xjjxggg;g;", "|\nb\n\nd"),
+            ("|a\nb\nc\nd", "xjjxgg2g;g,", "\nb\n|\nd"),
+            ("|ab\nc", "xxjg;", "|\nc"),
+        ]);
+        let editor = editor_after(Buffer::from_text("a"), "g;");
+        assert_eq!(editor.status(), Some("E664: changelist is empty"));
+        let editor = editor_after(Buffer::from_text("a\nb"), "xjg;g;");
+        assert_eq!(editor.status(), Some("E662: At start of changelist"));
+        let editor = editor_after(Buffer::from_text("a\nb"), "xjg;g,");
+        assert_eq!(editor.status(), Some("E663: At end of changelist"));
+    }
+
+    #[test]
+    fn g_star_finds_the_word_inside_longer_words() {
+        assert_normal(&[
+            ("|ab abc ab", "*", "ab abc |ab"),
+            ("|ab abc ab", "g*", "ab |abc ab"),
+            ("ab abc |ab", "g#", "ab |abc ab"),
+        ]);
+    }
+
+    #[test]
+    fn undo_goes_on_after_the_file_is_opened_again() {
+        let dir = crate::testing::TempDir::new("undo-again");
+        let (path, undo) = (dir.join("f.txt"), dir.join("undo"));
+        std::fs::write(&path, "ab\n").unwrap();
+        let session = |buffer: Buffer, keys: &str| {
+            let editor =
+                Editor::with_cursor(buffer, Position::default()).with_undo_folder(undo.clone());
+            let mut session = crate::session::Session::new(editor);
+            session.press(keys);
+            session.into_editor()
+        };
+        session(Buffer::open(&path).unwrap(), "x:w<CR>");
+        // opened at start, with `:e` and reloaded with `:e!`
+        let editor = session(Buffer::open(&path).unwrap(), "u");
+        assert_eq!(editor.buffer().text(), "ab");
+        let keys = format!(":e {}<CR>u", path.display());
+        let editor = session(Buffer::from_text(""), &keys);
+        assert_eq!(editor.buffer().text(), "ab");
+        let editor = session(Buffer::open(&path).unwrap(), "ix<Esc>:e!<CR>u");
+        assert_eq!(editor.buffer().text(), "ab");
+    }
+
+    #[test]
+    fn zz_saves_and_closes_zq_closes_without_saving() {
+        let dir = crate::testing::TempDir::new("zz");
+        let path = dir.join("f");
+        std::fs::write(&path, "ab\n").unwrap();
+        let editor = editor_after(Buffer::open(&path).unwrap(), "xZZ");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "b\n");
+        assert_eq!(active_name(&editor), "[No Name]");
+        let editor = editor_after(Buffer::open(&path).unwrap(), "xZQ");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "b\n");
+        assert_eq!(active_name(&editor), "[No Name]");
+        assert!(editor_after(Buffer::default(), "ZQ").should_quit());
     }
 
     #[test]

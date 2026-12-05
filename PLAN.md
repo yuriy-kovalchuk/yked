@@ -53,36 +53,6 @@ start the next one until `make check` is green. What is already built is in `COM
 - Gutter breakpoints, Debug tool window (Frames, Variables, Watches), step toolbar, inline values.
 - → verify: fake-adapter integration test; manual sessions with codelldb and delve.
 
-## LazyVim parity (from the 2026-12-04 comparison)
-
-The basics a LazyVim user reaches for that yked lacks, most used first.
-
-- Macros: `q{reg}` records, `@{reg}` plays, `@@` again (now they only say they are missing).
-- Marks: `m{a-z}`, `'a` / `` `a ``, `''` / ``` `` ``` back to the last jump; `'a` in a `:` range.
-  Marks and jumps should follow edits above them (now a jump keeps its line number).
-- Visual block (`Ctrl+V`), with `I` / `A` / `c` / `$` on every line.
-- `gv` (the last selection again), `gi` (Insert where it was left), `gJ`, `R` (Replace mode).
-- Insert-mode keys: `Ctrl+W` / `Ctrl+U` (each its own undo step, as in Neovim), `Ctrl+R {reg}`,
-  `Ctrl+O {command}`.
-- Auto-pairs as LazyVim's mini.pairs: `(` `[` `{` `"` `'` `` ` `` close themselves, typing the
-  closer steps over it, `<BS>` between a pair deletes both.
-- `Ctrl+A` / `Ctrl+X`: add to / subtract from the number under or after the cursor.
-- LazyVim's flash on `s` / `S` (jump by typed chars and labels).
-- Persistent undo (LazyVim's `undofile`): undo history kept across restarts, per file.
-- Relative line numbers (LazyVim's `relativenumber`), with the cursor line absolute.
-- `scrolloff=4`: keep 4 lines above and below the cursor; `sidescrolloff=8`.
-- LazyVim's leader keys: `<Space>bd` / `<Space>bo` (close this / other tabs), `<Space>qq`
-  (quit all), `<Space>fn` (new file), `<Space>fr` (recent files), `<Space>,` (switch tabs),
-  `Alt+J` / `Alt+K` (move lines), `gco` / `gcO` (a comment line below / above).
-- mini.ai text objects: `if` / `af` (function), `ic` / `ac` (class), `ia` / `aa` (argument), from
-  tree-sitter.
-- `:s` leftovers: `:s` / `:&` / `&` repeat the last one, the `c` flag (confirm each), `\u` `\U`
-  `\l` `\L` `\e` in the replacement, `~` (the previous replacement); other ranged commands
-  (`:d`, `:y`, `:m`, `:t`, `:>`, `:g/pat/cmd`).
-- Scrolling keys in a Markdown preview (`Ctrl+D` / `Ctrl+U` there now do nothing).
-- Check against LazyVim: `n` / `N` always searching down / up whatever `/` or `?` started it
-  (LazyVim maps them so); the cursor's column after `gc` and after undo.
-
 ## Security and robustness (from the 2026-12-01 review)
 
 - Ask before a click on a web link opens the browser ("Open https://…?"), as lazygit and

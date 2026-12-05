@@ -231,6 +231,116 @@ impl Layout {
         true
     }
 
+    /// `Ctrl+W x`: `window` trades places with the next window of its split (the one before,
+    /// when it is the last); the other window's id, or `None` when that one is split itself.
+    pub fn exchange(&mut self, window: WindowId) -> Option<WindowId> {
+        self.with_parent(window, &mut |children, sizes, index| {
+            let other = if index + 1 < children.len() {
+                index + 1
+            } else {
+                index.checked_sub(1)?
+            };
+            let Layout::Window(id) = children[other] else {
+                return None;
+            };
+            children.swap(index, other);
+            if sizes.len() == children.len() {
+                sizes.swap(index, other);
+            }
+            Some(id)
+        })
+        .flatten()
+    }
+
+    /// `Ctrl+W r` / `Ctrl+W R` (`forward` false): the windows of `window`'s split move one
+    /// place on, the last becoming the first (or back). False when one of them is split.
+    pub fn rotate(&mut self, window: WindowId, forward: bool) -> bool {
+        self.with_parent(window, &mut |children, sizes, _| {
+            if !children
+                .iter()
+                .all(|child| matches!(child, Layout::Window(_)))
+            {
+                return false;
+            }
+            let has_sizes = sizes.len() == children.len();
+            if forward {
+                children.rotate_right(1);
+                if has_sizes {
+                    sizes.rotate_right(1);
+                }
+            } else {
+                children.rotate_left(1);
+                if has_sizes {
+                    sizes.rotate_left(1);
+                }
+            }
+            true
+        })
+        .unwrap_or(true)
+    }
+
+    /// `Ctrl+W H` / `J` / `K` / `L`: `window` moves to that side of the whole area, as wide
+    /// or as tall as it.
+    pub fn move_to_edge(&mut self, window: WindowId, direction: Direction) {
+        if *self == Layout::Window(window) {
+            return;
+        }
+        self.remove(window);
+        let vertical = matches!(direction, Direction::Left | Direction::Right);
+        let at_start = matches!(direction, Direction::Left | Direction::Up);
+        let moved = Layout::Window(window);
+        match self {
+            Layout::Split {
+                vertical: direction,
+                children,
+                sizes,
+            } if *direction == vertical => {
+                if at_start {
+                    children.insert(0, moved);
+                } else {
+                    children.push(moved);
+                }
+                sizes.clear();
+            }
+            _ => {
+                let rest = std::mem::replace(self, Layout::Window(window));
+                let children = if at_start {
+                    vec![moved, rest]
+                } else {
+                    vec![rest, moved]
+                };
+                *self = Layout::Split {
+                    vertical,
+                    children,
+                    sizes: Vec::new(),
+                };
+            }
+        }
+    }
+
+    /// Calls `apply` with the children and sizes of the split holding `window` itself, and
+    /// its index there; `None` when no split holds it.
+    fn with_parent<R, F>(&mut self, window: WindowId, apply: &mut F) -> Option<R>
+    where
+        F: FnMut(&mut Vec<Layout>, &mut Vec<u16>, usize) -> R,
+    {
+        let Layout::Split {
+            children, sizes, ..
+        } = self
+        else {
+            return None;
+        };
+        match children
+            .iter()
+            .position(|child| *child == Layout::Window(window))
+        {
+            Some(index) => Some(apply(children, sizes, index)),
+            None => children
+                .iter_mut()
+                .find_map(|child| child.with_parent(window, apply)),
+        }
+    }
+
     /// The window next to `from` in `direction`, as laid out in `area`.
     pub fn neighbour(&self, from: WindowId, direction: Direction, area: Area) -> Option<WindowId> {
         let arranged = self.arrange(area);
@@ -495,6 +605,34 @@ mod tests {
         let arranged = layout.arrange(SCREEN);
         let area = |id| arranged.iter().find(|(window, _)| *window == id).unwrap().1;
         assert_eq!(area(3).height, MIN_HEIGHT);
+    }
+
+    #[test]
+    fn windows_trade_places_rotate_and_move_to_an_edge() {
+        let mut layout = three();
+        assert_eq!(layout.exchange(2), Some(3));
+        assert_eq!(layout.windows(), [1, 3, 2]);
+        assert_eq!(layout.exchange(2), Some(3));
+        assert_eq!(layout.windows(), [1, 2, 3]);
+        // 1's neighbour is a split, not a window
+        assert_eq!(layout.exchange(1), None);
+        assert!(!layout.rotate(1, true));
+        assert!(layout.rotate(2, true));
+        assert_eq!(layout.windows(), [1, 3, 2]);
+        assert!(layout.rotate(2, false));
+        assert_eq!(layout.windows(), [1, 2, 3]);
+
+        let mut layout = three();
+        layout.move_to_edge(3, Direction::Up);
+        assert_eq!(layout.windows(), [3, 1, 2]);
+        let arranged = layout.arrange(SCREEN);
+        assert_eq!(arranged[0].1.width, SCREEN.width);
+        let mut layout = three();
+        layout.move_to_edge(1, Direction::Right);
+        assert_eq!(layout.windows(), [2, 3, 1]);
+        let mut single = Layout::Window(1);
+        single.move_to_edge(1, Direction::Left);
+        assert_eq!(single, Layout::Window(1));
     }
 
     #[test]

@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 
 use super::Key;
-use crate::action::Action;
+use crate::action::{Action, PutStyle};
 use crate::vim::{FindKind, Mode, Motion, Operator, TextObject};
 
 /// What a complete key sequence does. The dispatcher combines these with counts and registers.
@@ -15,9 +15,10 @@ pub enum Binding {
     OperatorMotion(Operator, Motion),
     /// In Visual mode: an operator over the selection's whole lines (`D`, `Y`).
     LineOperator(Operator),
-    /// `p`/`P`.
+    /// `p`/`P`, `gp`/`gP`, `]p`/`[p`.
     Put {
         before: bool,
+        style: PutStyle,
     },
     /// After an operator, the text it takes; in Visual mode, selects it (`iw`, `a(`).
     TextObject {
@@ -44,15 +45,32 @@ pub enum CharArgument {
     Register,
     /// `r{char}`.
     Replace,
-    /// A vim key yked doesn't have yet (`q{reg}`, `m{char}`): its char is skipped, so it is
-    /// never taken as a command, and the message says so.
-    Unsupported(&'static str),
+    /// `m{mark}`.
+    SetMark,
+    /// `Ctrl+R {reg}` in INSERT mode.
+    InsertRegister,
+    /// `'{mark}` (`linewise`) / `` `{mark} ``.
+    GoToMark {
+        linewise: bool,
+    },
+    /// `q{reg}`: records the keys typed next into the register.
+    RecordMacro,
+    /// `@{reg}`: plays the keys kept in the register (`@@`: the register played last).
+    PlayMacro,
 }
 
 /// Commands whose count means something other than "do it again".
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CountedCommand {
-    Join,
+    /// `J`, and `gJ` (`spaces` false).
+    Join {
+        spaces: bool,
+    },
+    /// `Ctrl+A` / `Ctrl+X` (`subtract`), and `g Ctrl+A` / `g Ctrl+X` (`progressive`).
+    AddToNumber {
+        subtract: bool,
+        progressive: bool,
+    },
     ToggleCase,
     /// `.`: a count replaces the repeated change's own.
     RepeatChange,

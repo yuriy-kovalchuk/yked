@@ -12,22 +12,31 @@ use crate::vim::{LEADER, Mode};
 pub const DELAY: Duration = Duration::from_millis(200);
 
 /// Short names for the leader's groups, by their keys.
-const GROUPS: [(&str, &str); 5] = [
+const GROUPS: [(&str, &str); 8] = [
+    ("<Space>b", "tabs"),
     ("<Space>f", "file/find"),
     ("<Space>g", "git"),
     ("<Space>gh", "hunks"),
+    ("<Space>q", "quit"),
     ("<Space>s", "search"),
+    ("<Space>u", "ui"),
     ("<Space>w", "windows"),
 ];
 
 /// Short names for what each leader and window sequence does (the help says more).
-const LABELS: [(&str, &str); 38] = [
+const LABELS: [(&str, &str); 56] = [
     ("<Space><Space>", "Search Everywhere"),
     ("<Space>/", "Find in Files"),
     ("<Space>-", "Split Below"),
     ("<Space>|", "Split Right"),
     ("<Space>e", "Project Tree"),
     ("<Space>ff", "Find Files"),
+    ("<Space>fr", "Recent Files"),
+    ("<Space>fn", "New File"),
+    ("<Space>,", "Switch Tab"),
+    ("<Space>bd", "Close Tab"),
+    ("<Space>bo", "Close Other Tabs"),
+    ("<Space>qq", "Quit All"),
     ("<Space>gb", "Branches, Tags, Remotes"),
     ("<Space>gc", "Commit"),
     ("<Space>gd", "Diff File"),
@@ -44,6 +53,9 @@ const LABELS: [(&str, &str); 38] = [
     ("<Space>sg", "Find in Files"),
     ("<Space>sk", "Keys (help)"),
     ("<Space>sr", "Replace in Files"),
+    ("<Space>uL", "Relative Numbers"),
+    ("<Space>up", "Auto Pairs"),
+    ("<Space>uW", "Whitespace"),
     ("<Space>wd", "Close Window"),
     ("Ctrl+W h", "Window Left"),
     ("Ctrl+W j", "Window Below"),
@@ -60,6 +72,15 @@ const LABELS: [(&str, &str); 38] = [
     ("Ctrl+W >", "Wider"),
     ("Ctrl+W <lt>", "Narrower"),
     ("Ctrl+W =", "Equal Sizes"),
+    ("Ctrl+W _", "Tallest"),
+    ("Ctrl+W |", "Widest"),
+    ("Ctrl+W x", "Swap With Next"),
+    ("Ctrl+W r", "Rotate Down"),
+    ("Ctrl+W R", "Rotate Up"),
+    ("Ctrl+W H", "Move Far Left"),
+    ("Ctrl+W J", "Move to Bottom"),
+    ("Ctrl+W K", "Move to Top"),
+    ("Ctrl+W L", "Move Far Right"),
 ];
 
 /// The keys a guide shows what follows: the leader, and vim's window key.

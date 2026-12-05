@@ -1,5 +1,7 @@
 use crate::editor::Direction;
 use crate::git::remote::Operation;
+use crate::input::Key;
+use crate::vim::ex::ExCommand;
 use crate::vim::{Mode, Motion, Operator, TextObject};
 
 /// What the Project tool window's keys do.
@@ -199,6 +201,32 @@ pub enum PopupAction {
     NextTab,
     ReplaceSelected,
     ReplaceAll,
+    /// `Ctrl+X` in the help: each key's use and example shown or hidden.
+    ToggleExamples,
+}
+
+/// What a fold key does, at the cursor's line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FoldCommand {
+    /// `za`: open the closed fold, or close the open one.
+    Toggle,
+    /// `zo`: open the closed fold (one level).
+    Open,
+    /// `zO`: open the closed fold and every fold inside it.
+    OpenRecursive,
+    /// `zv`: open every fold the cursor is in, so its line shows.
+    OpenAround,
+    /// `zc`: close the innermost open fold.
+    Close,
+    /// `zR` / `zM`: open / close every fold.
+    OpenAll,
+    CloseAll,
+    /// `zj` / `zk`: to the next fold's first line / the previous fold's last.
+    NextStart,
+    PreviousEnd,
+    /// `[z` / `]z`: to the first / last line of the fold the cursor is in.
+    CurrentStart,
+    CurrentEnd,
 }
 
 /// Vim's scrolling keys, in the active window.
@@ -223,6 +251,17 @@ pub enum Scroll {
     CursorToBottom,
 }
 
+/// Where `p` / `P` leave the cursor and how they indent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PutStyle {
+    /// `p` / `P`: on the pasted text.
+    Plain,
+    /// `gp` / `gP`: just after the pasted text.
+    CursorAfter,
+    /// `]p` / `[p`: whole lines take the cursor line's indent.
+    MatchIndent,
+}
+
 /// Everything the editor can be asked to do. Keys map to these; the editor carries them out.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Action {
@@ -234,6 +273,14 @@ pub enum Action {
     /// Typed text; goes into the buffer, or the command line in Command mode.
     InsertChar(char),
     InsertNewline,
+    /// `Ctrl+W` in INSERT mode: the word before the cursor goes, not past where typing began.
+    DeleteWordBefore,
+    /// `Ctrl+U` in INSERT mode: back to where typing began, the indent or the line's start.
+    DeleteLineBefore,
+    /// `Ctrl+R {reg}` in INSERT mode: the register's text typed in.
+    InsertRegister(char),
+    /// `Ctrl+O` in INSERT mode: one NORMAL mode command, then back to typing.
+    InsertModeCommand,
     /// The Tab key: spaces up to the next tab stop.
     InsertTab,
     /// Text pasted into the terminal, all at once and without autoindent.
@@ -243,8 +290,10 @@ pub enum Action {
         above: bool,
     },
     /// `J`: `count` lines (at least two) become one; in Visual mode, the selected lines.
+    /// `gJ` (`spaces` false) joins them as they are, adding and removing no spaces.
     JoinLines {
         count: Option<usize>,
+        spaces: bool,
     },
     /// `~`: swaps the case of `count` chars and moves past them; in Visual mode, the selection.
     ToggleCase {
@@ -296,9 +345,43 @@ pub enum Action {
         before: bool,
         count: Option<usize>,
         register: Option<char>,
+        style: PutStyle,
     },
+    /// `Ctrl+A` / `Ctrl+X`: adds `delta` to the number at or after the cursor; in Visual
+    /// mode, to the first number of each selected line (`progressive`, `g Ctrl+A`: `delta`
+    /// times the line's place in the selection).
+    AddToNumber {
+        delta: i64,
+        progressive: bool,
+    },
+    /// `gv`: the last Visual selection again.
+    SelectLastSelection,
+    /// `gi`: INSERT mode where it was last left.
+    InsertWhereLeft,
+    /// `g;` / `g,`: to an older / newer place in the list of changes.
+    ChangeListJump {
+        older: bool,
+    },
+    /// `Ctrl+^`: back to the file this window showed before this one.
+    AlternateFile,
+    /// `m{mark}`: remembers the cursor's place as `mark`.
+    SetMark(char),
+    /// `gx`: opens the web address under the cursor in the browser (the session carries
+    /// it out).
+    OpenUrlUnderCursor,
+    /// `gf`: opens the file whose name is under the cursor (the session carries it out).
+    OpenFileUnderCursor,
+    /// A `:` command given by a key (`ZZ` is `:x`, `ZQ` is `:q!`).
+    Command(ExCommand),
     /// `o` in Visual mode: the cursor jumps to the other end of the selection.
     SwapSelectionEnds,
+    /// `O` in Visual block mode: the cursor goes to the other corner on its line.
+    SwapBlockCorner,
+    /// `I` / `A` (`append`) in Visual block mode: typing at the block's left edge / after
+    /// its right edge, on each of its lines.
+    BlockInsert {
+        append: bool,
+    },
     NextTab,
     PreviousTab,
     /// `<Tab>` on a Markdown file: its rendered page instead of its text, or the text again;
@@ -328,6 +411,39 @@ pub enum Action {
     },
     /// `<C-w>=`: every window the same size again.
     EqualizeWindows,
+    /// `<leader>uW`: spaces and tabs shown as `·` and `→`, or hidden again.
+    ToggleWhitespace,
+    /// `<leader>uL`: line numbers relative to the cursor's line, or counted from the top.
+    ToggleRelativeNumbers,
+    /// `<leader>up`: brackets and quotes typed in pairs, or one at a time.
+    ToggleAutoPairs,
+    /// `Alt+J` / `Alt+K` (`down` false): the cursor's line, or the selected lines, swap with
+    /// the line below / above, and are indented again.
+    MoveLines {
+        down: bool,
+    },
+    /// `gco` / `gcO` (`above`): a new comment line below / above, typing after its marker.
+    AddCommentLine {
+        above: bool,
+    },
+    /// `<leader>bo`: closes the window's other tabs (keeping those with unsaved changes).
+    CloseOtherTabs,
+    /// A key while `s` / `S` labels show: a label, more of the pattern, `<CR>` or `<Esc>`.
+    JumpLabelKey(Key),
+    /// A key while `:s/…/…/c` asks about a match: `y`, `n`, `a`, `q`, `l` or `<Esc>`.
+    SubstituteAnswer(Key),
+    /// `<C-w>_` / `<C-w>|` (`vertical`): the window as tall / as wide as it can be.
+    MaximizeWindow {
+        vertical: bool,
+    },
+    /// `<C-w>x`: the window trades places with the next one.
+    ExchangeWindow,
+    /// `<C-w>r` / `<C-w>R`: the windows of the split move one place on / back.
+    RotateWindows {
+        forward: bool,
+    },
+    /// `<C-w>H` / `J` / `K` / `L`: the window moves to that side, as wide or tall as all.
+    MoveWindowToEdge(Direction),
     /// `]h` / `[h`: the next or previous block of lines changed since the last commit
     /// (the session carries it out; it knows the changes).
     NextHunk {
@@ -377,11 +493,12 @@ pub enum Action {
     /// An empty pattern keeps the last one, as `//` does in vim.
     SetSearch {
         pattern: String,
-        forward: bool,
     },
-    /// `*` / `#`: searches for the whole word under the cursor.
+    /// `*` / `#`: searches for the whole word under the cursor; `g*` / `g#` also for it
+    /// inside longer words.
     SearchWordUnderCursor {
         forward: bool,
+        whole_word: bool,
     },
     /// Esc in Normal mode and `:noh`: match highlighting off until the next search.
     ClearSearchHighlight,
@@ -389,6 +506,19 @@ pub enum Action {
     OpenHelp,
     /// Opens Search Everywhere on the project's files.
     OpenSearch,
+    /// `<leader>fr`: a list of the files opened lately, last first.
+    OpenRecentFiles,
+    /// `<leader>,`: a list of the open files, the one shown before this first.
+    OpenTabSwitcher,
+    /// `q{reg}`: the keys typed from now until `q` go into the register (the session
+    /// records them).
+    RecordMacro(char),
+    /// `@{reg}` (`@@`: the last one played): the register's keys typed again, `count` times;
+    /// the session plays them.
+    PlayMacro {
+        register: char,
+        count: Option<usize>,
+    },
     /// Opens Find in Files: text search across the project.
     OpenFindInFiles,
     /// Opens Replace in Files: Find in Files with a replacement.
@@ -410,6 +540,8 @@ pub enum Action {
     JumpBack,
     /// `Ctrl+I` (and `<Tab>` on a file that isn't Markdown): forward again after `Ctrl+O`.
     JumpForward,
+    /// `za` `zo` `zc` `zO` `zv` `zM` `zR` `zj` `zk` `[z` `]z`: folds.
+    Fold(FoldCommand),
     /// Scrolls the active window.
     Scroll {
         scroll: Scroll,

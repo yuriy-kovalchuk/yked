@@ -42,6 +42,9 @@ pub enum TextObject {
     SearchMatch {
         forward: bool,
     },
+    /// `ih`: the lines changed since the last commit around the cursor, as gitsigns has it.
+    /// The editor finds them, as the session hands it the changes; `range` gives `None`.
+    Hunk,
 }
 
 impl TextObject {
@@ -64,7 +67,7 @@ impl TextObject {
             TextObject::Quote(kind) => quote::range(buffer, cursor, kind, around),
             TextObject::Tag => tag::range(buffer, cursor, around, count),
             TextObject::Argument => argument::range(buffer, cursor, around, count),
-            TextObject::SearchMatch { .. } | TextObject::Syntax(_) => None,
+            TextObject::SearchMatch { .. } | TextObject::Syntax(_) | TextObject::Hunk => None,
         }
     }
 }

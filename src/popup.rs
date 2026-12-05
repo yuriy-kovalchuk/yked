@@ -4,6 +4,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::branches::Branches;
+use crate::command_picker::CommandPicker;
 use crate::conflicts::Conflicts;
 use crate::file_dialog::FileDialog;
 use crate::find_in_files::{FindInFiles, Options};
@@ -121,6 +122,8 @@ pub enum Popup {
     Conflicts(Conflicts),
     /// A new file's name, a new name, or a question before deleting, for the Project tree.
     File(FileDialog),
+    /// `<Space>sc`: the commands run before.
+    Commands(CommandPicker),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -228,6 +231,7 @@ impl QueryInput for Popup {
             Popup::Help(help) => help.typed(),
             Popup::Branches(branches) => branches.typed(),
             Popup::File(dialog) => dialog.typed(),
+            Popup::Commands(picker) => picker.typed(),
             // no text of its own
             Popup::Conflicts(_) => "",
         }
@@ -240,6 +244,7 @@ impl QueryInput for Popup {
             Popup::Help(help) => help.cursor(),
             Popup::Branches(branches) => branches.cursor(),
             Popup::File(dialog) => dialog.cursor(),
+            Popup::Commands(picker) => picker.cursor(),
             Popup::Conflicts(_) => 0,
         }
     }
@@ -251,6 +256,7 @@ impl QueryInput for Popup {
             Popup::Help(help) => help.set_cursor(at),
             Popup::Branches(branches) => branches.set_cursor(at),
             Popup::File(dialog) => dialog.set_cursor(at),
+            Popup::Commands(picker) => picker.set_cursor(at),
             Popup::Conflicts(_) => {}
         }
     }
@@ -262,6 +268,7 @@ impl QueryInput for Popup {
             Popup::Help(help) => help.edit_query(edit),
             Popup::Branches(branches) => branches.edit_query(edit),
             Popup::File(dialog) => dialog.edit_query(edit),
+            Popup::Commands(picker) => picker.edit_query(edit),
             // the session gives its letters their meaning
             Popup::Conflicts(_) => {}
         }
@@ -287,6 +294,7 @@ impl Popup {
             Popup::Help(help) => help.scroll_by(rows),
             Popup::Branches(branches) => branches.move_by(rows),
             Popup::Conflicts(conflicts) => conflicts.move_by(rows),
+            Popup::Commands(picker) => picker.move_by(rows),
             Popup::File(_) => {}
         }
     }
@@ -302,6 +310,7 @@ impl Popup {
             Popup::Help(_) => {}
             Popup::Branches(branches) => branches.select(row),
             Popup::Conflicts(conflicts) => conflicts.select(row),
+            Popup::Commands(picker) => picker.select(row),
             Popup::File(_) => {}
         }
     }
@@ -316,7 +325,8 @@ impl Popup {
             | Popup::Help(_)
             | Popup::Branches(_)
             | Popup::Conflicts(_)
-            | Popup::File(_) => None,
+            | Popup::File(_)
+            | Popup::Commands(_) => None,
             Popup::Text(find) => Some(find),
         }
     }
@@ -330,7 +340,8 @@ impl Popup {
             | Popup::Help(_)
             | Popup::Branches(_)
             | Popup::Conflicts(_)
-            | Popup::File(_) => None,
+            | Popup::File(_)
+            | Popup::Commands(_) => None,
             Popup::Text(find) => Some(find),
         }
     }
@@ -348,7 +359,7 @@ impl Popup {
             Popup::Everywhere(everywhere) => everywhere.switch_tab(),
             Popup::Text(find) => find.next_field(),
             Popup::Help(help) => help.next_section(),
-            Popup::Branches(_) | Popup::Conflicts(_) | Popup::File(_) => {}
+            Popup::Branches(_) | Popup::Conflicts(_) | Popup::File(_) | Popup::Commands(_) => {}
         }
     }
 
@@ -373,7 +384,8 @@ impl Popup {
             | Popup::Help(_)
             | Popup::Branches(_)
             | Popup::Conflicts(_)
-            | Popup::File(_) => None,
+            | Popup::File(_)
+            | Popup::Commands(_) => None,
         }
     }
 }

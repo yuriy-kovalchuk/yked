@@ -296,6 +296,11 @@ fn bind_operator_pending(keymap: &mut Keymap) {
                 keymap.bind(mode, &[Key::char(prefix), Key::char(key)], binding);
             }
         }
+        let hunk = Binding::TextObject {
+            object: TextObject::Hunk,
+            around: false,
+        };
+        keymap.bind(mode, &chars("ih"), hunk);
     }
 }
 
@@ -351,6 +356,8 @@ fn bind_normal(keymap: &mut Keymap) {
         // changed lines, as LazyVim's gitsigns keys
         ("]h", Binding::Repeat(Action::NextHunk { forward: true })),
         ("[h", Binding::Repeat(Action::NextHunk { forward: false })),
+        ("]H", actions([Action::EdgeHunk { last: true }])),
+        ("[H", actions([Action::EdgeHunk { last: false }])),
         (".", Binding::Counted(CountedCommand::RepeatChange)),
         // the last `:s` again on this line
         (
@@ -516,6 +523,16 @@ fn bind_command_line(keymap: &mut Keymap) {
         (Key::ctrl('c'), Action::SetMode(Mode::Normal)),
         (Key::plain(KeyCode::Enter), Action::ExecuteCommandLine),
         (Key::plain(KeyCode::Backspace), Action::DeleteBackward),
+        (Key::plain(KeyCode::Tab), Action::CompleteCommandLine),
+    ] {
+        keymap.bind(Mode::Command, &[key], actions([action]));
+    }
+    let history = |back, prefix| Action::CommandLineHistory { back, prefix };
+    for (key, action) in [
+        (Key::plain(KeyCode::Up), history(true, true)),
+        (Key::plain(KeyCode::Down), history(false, true)),
+        (Key::ctrl('p'), history(true, false)),
+        (Key::ctrl('n'), history(false, false)),
     ] {
         keymap.bind(Mode::Command, &[key], actions([action]));
     }
@@ -751,6 +768,11 @@ fn bind_diff(keymap: &mut Keymap) {
             actions([Action::RollBack { whole_file }]),
         );
     }
+    keymap.bind(
+        Mode::Normal,
+        &chars(&format!("{LEADER}ghp")),
+        actions([Action::PreviewHunk]),
+    );
     for (keys, is_whole_file) in [("ghb", false), ("ghB", true)] {
         keymap.bind(
             Mode::Normal,
@@ -1004,7 +1026,20 @@ fn bind_popups(keymap: &mut Keymap) {
         (&[LEADER, 's', 'k'], Action::OpenHelp),
         (&[LEADER, 'f', 'r'], Action::OpenRecentFiles),
         (&[LEADER, ','], Action::OpenTabSwitcher),
+        (&[LEADER, 'f', 'b'], Action::OpenTabSwitcher),
+        (&[LEADER, 's', 'b'], Action::SearchFileLines),
+        (&[LEADER, 's', 'R'], Action::ResumeSearch),
+        (&[LEADER, 's', 'c'], Action::OpenCommandHistory),
     ];
+    for mode in [
+        Mode::Normal,
+        Mode::Visual,
+        Mode::VisualLine,
+        Mode::VisualBlock,
+    ] {
+        let keys = chars(&format!("{LEADER}sw"));
+        keymap.bind(mode, &keys, actions([Action::SearchWordInFiles]));
+    }
     for mode in [Mode::Normal, Mode::ProjectTree] {
         for (keys, action) in openers.clone() {
             let keys: Vec<Key> = keys.iter().copied().map(Key::char).collect();

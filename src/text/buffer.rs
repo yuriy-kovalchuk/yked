@@ -104,8 +104,12 @@ impl Buffer {
         self.path.as_deref()
     }
 
-    /// The file was moved to `path`: the text is saved there from now on.
+    /// The file was moved to `path`: the text is saved there from now on. Text that had no
+    /// file yet gets the line ending a new file gets.
     pub fn set_path(&mut self, path: PathBuf) {
+        if self.path.is_none() && self.final_newline.is_empty() {
+            self.final_newline = NEW_FILE_ENDING;
+        }
         self.path = Some(path);
     }
 
@@ -273,13 +277,18 @@ impl Buffer {
             .path
             .as_ref()
             .ok_or_else(|| io::Error::other("no file name"))?;
-        let mut writer = BufWriter::new(File::create(path)?);
-        self.text.write_to(&mut writer)?;
-        writer.write_all(self.final_newline.as_bytes())?;
-        writer.flush()?;
+        self.write_copy(path)?;
         self.history.mark_saved();
         self.write_undo();
         Ok(())
+    }
+
+    /// Writes the text to `path`, leaving the buffer as it is (`:w {path}`).
+    pub fn write_copy(&self, path: &Path) -> io::Result<()> {
+        let mut writer = BufWriter::new(File::create(path)?);
+        self.text.write_to(&mut writer)?;
+        writer.write_all(self.final_newline.as_bytes())?;
+        writer.flush()
     }
 
     /// Keeps the undo history in `folder` from now on: it is written on every save, and read

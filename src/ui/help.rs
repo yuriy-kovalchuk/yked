@@ -618,4 +618,84 @@ mod tests {
         let many = [Mode::Normal, Mode::Insert, Mode::Visual, Mode::ProjectTree];
         assert!(labels(&many).is_empty());
     }
+
+    /// `tutorial/keys.js`, the tutorial page's list: every help entry, under its section.
+    fn tutorial_keys() -> String {
+        fn quoted(text: &str) -> String {
+            let mut out = String::from("\"");
+            for c in text.chars() {
+                match c {
+                    '"' => out.push_str("\\\""),
+                    '\\' => out.push_str("\\\\"),
+                    '\n' => out.push_str("\\n"),
+                    '<' => out.push_str("\\u003c"),
+                    c => out.push(c),
+                }
+            }
+            out.push('"');
+            out
+        }
+        let list = |items: &[&str]| {
+            let items: Vec<String> = items.iter().map(|item| quoted(item)).collect();
+            format!("[{}]", items.join(", "))
+        };
+        let mut out = String::from(
+            "// Made from src/help.rs by `make tutorial-keys`; a test fails when it is stale.\n\
+             const HELP = [\n",
+        );
+        for section in crate::help::SECTIONS {
+            let modes: Vec<&str> = badges(section.modes)
+                .iter()
+                .map(|(name, _)| *name)
+                .collect();
+            out += &format!(
+                "  {{\"title\": {}, \"modes\": {}, \"intro\": {}, \"entries\": [\n",
+                quoted(section.title),
+                list(&modes),
+                list(section.intro),
+            );
+            for entry in section.entries {
+                let example = match entry.example {
+                    Some(Example::Text {
+                        why,
+                        before,
+                        keys,
+                        after,
+                    }) => format!(
+                        "\"why\": {}, \"before\": {}, \"typed\": {}, \"after\": {}",
+                        quoted(why),
+                        quoted(before),
+                        quoted(keys),
+                        quoted(after)
+                    ),
+                    Some(Example::Steps { why, steps }) => {
+                        format!("\"why\": {}, \"steps\": {}", quoted(why), quoted(steps))
+                    }
+                    None => String::new(),
+                };
+                out += &format!(
+                    "    {{\"keys\": {}, \"what\": {}, {example}}},\n",
+                    list(entry.keys),
+                    quoted(entry.what)
+                );
+            }
+            out += "  ]},\n";
+        }
+        out + "];\n"
+    }
+
+    /// The tutorial lists what the help lists; `make tutorial-keys` writes it again.
+    #[test]
+    fn the_tutorial_lists_every_help_entry() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tutorial/keys.js");
+        let fresh = tutorial_keys();
+        if std::env::var_os("YKED_WRITE_TUTORIAL").is_some() {
+            std::fs::write(&path, &fresh).unwrap();
+        }
+        let written = std::fs::read_to_string(&path).unwrap_or_default();
+        assert!(
+            written == fresh,
+            "tutorial/keys.js is out of date with src/help.rs: run `make tutorial-keys`"
+        );
+    }
 }

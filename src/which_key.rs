@@ -24,7 +24,7 @@ const GROUPS: [(&str, &str); 8] = [
 ];
 
 /// Short names for what each leader and window sequence does (the help says more).
-const LABELS: [(&str, &str); 56] = [
+const LABELS: [(&str, &str); 62] = [
     ("<Space><Space>", "Search Everywhere"),
     ("<Space>/", "Find in Files"),
     ("<Space>-", "Split Below"),
@@ -34,6 +34,7 @@ const LABELS: [(&str, &str); 56] = [
     ("<Space>fr", "Recent Files"),
     ("<Space>fn", "New File"),
     ("<Space>,", "Switch Tab"),
+    ("<Space>fb", "Open Files"),
     ("<Space>bd", "Close Tab"),
     ("<Space>bo", "Close Other Tabs"),
     ("<Space>qq", "Quit All"),
@@ -50,9 +51,14 @@ const LABELS: [(&str, &str); 56] = [
     ("<Space>ghB", "Blame File"),
     ("<Space>ghr", "Reset Change"),
     ("<Space>ghR", "Reset File"),
+    ("<Space>ghp", "Preview Change"),
+    ("<Space>sb", "Lines in File"),
+    ("<Space>sc", "Command History"),
     ("<Space>sg", "Find in Files"),
     ("<Space>sk", "Keys (help)"),
     ("<Space>sr", "Replace in Files"),
+    ("<Space>sR", "Resume Search"),
+    ("<Space>sw", "Word in Files"),
     ("<Space>uL", "Relative Numbers"),
     ("<Space>up", "Auto Pairs"),
     ("<Space>uW", "Whitespace"),
@@ -204,7 +210,13 @@ mod tests {
         let labels: Vec<&str> = guide.items.iter().map(|item| item.label).collect();
         assert_eq!(
             labels,
-            ["Blame Line", "Blame File", "Reset Change", "Reset File"]
+            [
+                "Blame Line",
+                "Blame File",
+                "Preview Change",
+                "Reset Change",
+                "Reset File"
+            ]
         );
         assert_eq!(guide.typed, "<Space>gh");
     }

@@ -1,6 +1,6 @@
 //! `:` commands. Adding one: an `ExCommand` variant, its spelling in `parse`, its arm in the editor.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExCommand {
@@ -38,6 +38,17 @@ pub enum ExCommand {
     Close,
     /// `:only`: closes every other window.
     Only,
+    /// `:w {path}` (`:w! {path}` over an existing file): a copy of the text written there; a
+    /// file with no name takes that name.
+    WriteTo {
+        path: PathBuf,
+        force: bool,
+    },
+    /// `:sav {path}` (`:saveas`): the file is saved under `path`, its name from now on.
+    SaveAs {
+        path: PathBuf,
+        force: bool,
+    },
     /// `:enew`: a new, empty file in a new tab.
     NewFile,
     /// `:help`: the popup listing every key and command (the session opens it).
@@ -206,9 +217,10 @@ pub enum LineCommand {
 /// The commands by their usual names, for checking that `:help` lists them all (RULES.md).
 /// Keep it in step with `parse`.
 #[cfg(test)]
-pub const NAMES: [&str; 38] = [
+pub const NAMES: [&str; 39] = [
     "ene",
     "w",
+    "sav new.rs",
     "wa",
     "q",
     "qa",
@@ -246,6 +258,91 @@ pub const NAMES: [&str; 38] = [
     "v/{pat}/d",
     "42",
 ];
+
+/// The full names `<Tab>` completes a command to.
+const COMMANDS: [&str; 30] = [
+    "bdelete",
+    "bnext",
+    "bprevious",
+    "close",
+    "copy",
+    "delete",
+    "edit",
+    "enew",
+    "exit",
+    "global",
+    "help",
+    "move",
+    "nohlsearch",
+    "only",
+    "qall",
+    "quit",
+    "saveas",
+    "split",
+    "stop",
+    "substitute",
+    "suspend",
+    "vglobal",
+    "vsplit",
+    "wall",
+    "wq",
+    "wqall",
+    "write",
+    "xall",
+    "xit",
+    "yank",
+];
+
+/// The commands whose argument is a file.
+const TAKES_PATH: [&str; 10] = [
+    "e", "edit", "sp", "split", "vs", "vsplit", "w", "write", "sav", "saveas",
+];
+
+/// What `<Tab>` can put in place of the end of the command `line`: the byte where the word it
+/// replaces starts, and the words, in order. A command's name, or after a command taking a
+/// file, a file or folder (folders end in `/`) in `folder` or the folder typed.
+pub fn completions(line: &str, folder: &Path) -> (usize, Vec<String>) {
+    let Some(space) = line.find(' ') else {
+        // after a range (`'<,'>`): the letters that start the command
+        let start = line
+            .rfind(|c: char| !c.is_ascii_alphabetic())
+            .map_or(0, |at| at + 1);
+        let word = &line[start..];
+        let names = COMMANDS.iter().filter(|name| name.starts_with(word));
+        return (start, names.map(|name| name.to_string()).collect());
+    };
+    let command = line[..space].trim_end_matches('!');
+    if !TAKES_PATH.contains(&command) {
+        return (line.len(), Vec::new());
+    }
+    let start = line.rfind(' ').map_or(0, |at| at + 1);
+    let word = &line[start..];
+    let (typed_folder, prefix) = word
+        .rsplit_once('/')
+        .map_or(("", word), |(folder, prefix)| {
+            (&word[..=folder.len()], prefix)
+        });
+    let look_in = match typed_folder {
+        "" => folder.to_path_buf(),
+        typed => file_path(typed).map_or_else(|| folder.to_path_buf(), |path| folder.join(path)),
+    };
+    let Ok(entries) = std::fs::read_dir(look_in) else {
+        return (start, Vec::new());
+    };
+    let mut names: Vec<String> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().into_string().ok()?;
+            let hidden = name.starts_with('.') && !prefix.starts_with('.');
+            (name.starts_with(prefix) && !hidden).then(|| {
+                let slash = if entry.path().is_dir() { "/" } else { "" };
+                format!("{typed_folder}{name}{slash}")
+            })
+        })
+        .collect();
+    names.sort();
+    (start, names)
+}
 
 const SELECTION_START: &str = "'<";
 const SELECTION_END: &str = "'>";
@@ -301,7 +398,18 @@ pub fn parse(input: &str) -> Result<ExCommand, String> {
                 vertical: name.starts_with('v'),
             });
         }
-        "w" | "write" => ExCommand::Write,
+        "w" | "write" | "w!" | "write!" => match file_path(argument) {
+            Some(path) => {
+                let force = name.ends_with('!');
+                return Ok(ExCommand::WriteTo { path, force });
+            }
+            None => ExCommand::Write,
+        },
+        "sav" | "saveas" | "sav!" | "saveas!" => {
+            let path = file_path(argument).ok_or("E471: Argument required")?;
+            let force = name.ends_with('!');
+            return Ok(ExCommand::SaveAs { path, force });
+        }
         "q" | "quit" => ExCommand::Quit { force: false },
         "q!" | "quit!" => ExCommand::Quit { force: true },
         "qa" | "qall" => ExCommand::QuitAll { force: false },
@@ -490,10 +598,15 @@ fn parse_move(text: &str) -> Option<Result<LineCommand, String>> {
 
 /// `:g/pat/cmd`, `:v/pat/cmd` and `:g!/pat/cmd`; the command may be any of those above.
 fn parse_global(rest: &str) -> Option<Result<(bool, String, LineCommand), String>> {
-    let (after, inverted) = match (rest.strip_prefix('g'), rest.strip_prefix('v')) {
+    let long = |name| rest.strip_prefix(name);
+    let (after, inverted) = match (long("global"), long("vglobal")) {
         (Some(after), _) => (after, false),
         (None, Some(after)) => (after, true),
-        _ => return None,
+        _ => match (rest.strip_prefix('g'), rest.strip_prefix('v')) {
+            (Some(after), _) => (after, false),
+            (None, Some(after)) => (after, true),
+            _ => return None,
+        },
     };
     let (after, negated) = match after.strip_prefix('!') {
         Some(after) => (after, true),
@@ -578,6 +691,20 @@ mod tests {
     #[test]
     fn known_commands_parse() {
         assert_eq!(parse("w"), Ok(ExCommand::Write));
+        assert_eq!(parse("w!"), Ok(ExCommand::Write));
+        let to = |path: &str, force| ExCommand::WriteTo {
+            path: PathBuf::from(path),
+            force,
+        };
+        assert_eq!(parse("w a.txt"), Ok(to("a.txt", false)));
+        assert_eq!(parse("write! a.txt"), Ok(to("a.txt", true)));
+        let save_as = |path: &str, force| ExCommand::SaveAs {
+            path: PathBuf::from(path),
+            force,
+        };
+        assert_eq!(parse("sav b.rs"), Ok(save_as("b.rs", false)));
+        assert_eq!(parse("saveas! b.rs"), Ok(save_as("b.rs", true)));
+        assert!(parse("sav").is_err());
         assert_eq!(parse(" q "), Ok(ExCommand::Quit { force: false }));
         assert_eq!(parse("qa!"), Ok(ExCommand::QuitAll { force: true }));
         assert_eq!(parse("wq"), Ok(ExCommand::WriteQuit));
@@ -588,6 +715,44 @@ mod tests {
     fn suspend_commands_parse() {
         for name in ["sus", "suspend", "st", "stop", "sus!", "stop!"] {
             assert_eq!(parse(name), Ok(ExCommand::Suspend), ":{name}");
+        }
+    }
+
+    #[test]
+    fn tab_completes_command_names_and_files() {
+        let dir = crate::testing::TempDir::new("complete");
+        std::fs::create_dir(dir.join("src")).unwrap();
+        for file in ["src/main.rs", "src/lib.rs", "Cargo.toml", ".env"] {
+            std::fs::write(dir.join(file), "").unwrap();
+        }
+        let complete = |line: &str| {
+            let (start, words) = completions(line, &dir);
+            (start, words.join(" "))
+        };
+        assert_eq!(complete("sp"), (0, "split".to_string()));
+        // after a range, the command's letters
+        let s_names = "saveas split stop substitute suspend".to_string();
+        assert_eq!(complete("'<,'>s"), (5, s_names));
+        // files after a command taking one; folders end in /
+        assert_eq!(complete("e "), (2, "Cargo.toml src/".to_string()));
+        assert_eq!(complete("vs src/m"), (3, "src/main.rs".to_string()));
+        assert_eq!(
+            complete("e! src/"),
+            (3, "src/lib.rs src/main.rs".to_string())
+        );
+        // hidden files only when the name starts with a dot
+        assert_eq!(complete("w ."), (2, ".env".to_string()));
+        // other commands take no files
+        assert_eq!(complete("noh x"), (5, String::new()));
+    }
+
+    #[test]
+    fn every_completed_name_is_a_command() {
+        for name in COMMANDS {
+            let parses = [name.to_string(), format!("{name} 1"), format!("{name}/a/d")]
+                .iter()
+                .any(|line| parse(line).is_ok());
+            assert!(parses, ":{name}");
         }
     }
 
@@ -784,6 +949,8 @@ mod tests {
             parse("v/b/d"),
             global(None, "b", true, LineCommand::Delete { register: None })
         );
+        assert_eq!(parse("global/b/d"), parse("g/b/d"));
+        assert_eq!(parse("vglobal/b/d"), parse("v/b/d"));
         assert_eq!(
             parse("%g!#b#m 0"),
             global(

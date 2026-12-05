@@ -36,6 +36,22 @@ refuses a tag with no section or an empty one rather than publishing notes nobod
   scrolling and `dd` / `yy` treat it as one.
 - **Undo across restarts**: each saved file's undo history is kept in `~/.yked/undo`, so `u`
   goes on after the file is opened again (unless it was changed outside yked).
+- **Command-line history**: `<Up>` / `<Down>` on the `:` line and in the `/` prompt bring back
+  earlier ones starting with what was typed (`Ctrl+P` / `Ctrl+N`: all of them); kept in
+  `~/.yked/history`. `<Space>sc` lists the commands run before; `<CR>` runs one again.
+- **`<Tab>` completion** on the `:` line: command names, and files after `:e` `:w` `:sp` `:vs`
+  `:sav`; the choices show over the status bar.
+- **`:w {path}`** writes a copy (a new file takes the name) and **`:sav {path}`** saves under
+  a new name; `:global` / `:vglobal` spelled out.
+- **Searches**: `<Space>sw` (the word under the cursor, or the selection, in every file),
+  `<Space>sb` (lines of this file), `<Space>sR` (the last search again), `<Space>fb` (open
+  files).
+- **Key tutorial**: `make tutorial` opens a page in the browser listing every key from
+  `:help`, each with when to use it and an example to try, and a box to tick once done
+  (kept in `tutorial/progress.json`, outside git); filter, hide what is done, progress per
+  section.
+- **Git change keys**: `]H` / `[H` (the last / first change), `ih` (a change's lines, after an
+  operator or in Visual mode), `<Space>ghp` (the diff at the change under the cursor).
 
 ### Changed
 

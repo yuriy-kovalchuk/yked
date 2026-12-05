@@ -1,0 +1,211 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>yked tutorial</title>
+<style>
+  :root {
+    --primary: #3f6fb5;
+    --on-primary: #fff;
+    --surface: #ffffff;
+    --background: #f4f5f7;
+    --text: #1d1f23;
+    --muted: #5f6570;
+    --outline: #d9dce1;
+    --chip: #eef1f5;
+    --done: #2e7d4f;
+    --cursor: #f2c14e;
+    --shadow: 0 1px 2px rgba(0, 0, 0, .08), 0 1px 3px rgba(0, 0, 0, .06);
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --primary: #7aa7e6;
+      --on-primary: #0f1b2d;
+      --surface: #2b2d30;
+      --background: #1e1f22;
+      --text: #dfe1e5;
+      --muted: #9aa0a8;
+      --outline: #3c3f43;
+      --chip: #393b40;
+      --done: #6fbf8b;
+      --cursor: #b8902e;
+      --shadow: 0 1px 2px rgba(0, 0, 0, .4);
+    }
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    font: 15px/1.5 Roboto, "Segoe UI", system-ui, -apple-system, sans-serif;
+    background: var(--background);
+    color: var(--text);
+  }
+  header {
+    position: sticky;
+    top: 0;
+    z-index: 2;
+    background: var(--primary);
+    color: var(--on-primary);
+    box-shadow: var(--shadow);
+  }
+  .bar {
+    display: flex;
+    align-items: center;
+    gap: 16px;
+    max-width: 1200px;
+    margin: 0 auto;
+    padding: 12px 24px;
+  }
+  .bar h1 { font-size: 20px; font-weight: 500; margin: 0; flex: 1; }
+  .count { font-size: 14px; opacity: .9; white-space: nowrap; }
+  .progress { height: 4px; background: rgba(255, 255, 255, .25); }
+  .progress > div { height: 100%; width: 0; background: var(--on-primary); transition: width .3s; }
+  .tools {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 16px;
+    max-width: 1200px;
+    margin: 16px auto 0;
+    padding: 0 24px;
+  }
+  .search {
+    flex: 1;
+    min-width: 220px;
+    padding: 10px 14px;
+    border: 1px solid var(--outline);
+    border-radius: 8px;
+    background: var(--surface);
+    color: var(--text);
+    font: inherit;
+  }
+  .search:focus { outline: 2px solid var(--primary); border-color: transparent; }
+  label.switch { display: flex; align-items: center; gap: 8px; cursor: pointer; user-select: none; }
+  .switch input { appearance: none; width: 34px; height: 14px; border-radius: 7px; background: var(--outline); position: relative; cursor: pointer; margin: 0; }
+  .switch input::after { content: ""; position: absolute; top: -3px; left: -2px; width: 20px; height: 20px; border-radius: 50%; background: var(--surface); box-shadow: var(--shadow); transition: left .2s, background .2s; }
+  .switch input:checked { background: color-mix(in srgb, var(--primary) 45%, transparent); }
+  .switch input:checked::after { left: 16px; background: var(--primary); }
+  button.text {
+    border: 0;
+    background: none;
+    color: var(--primary);
+    font: 500 14px/1 inherit;
+    letter-spacing: .03em;
+    text-transform: uppercase;
+    padding: 10px 12px;
+    border-radius: 6px;
+    cursor: pointer;
+  }
+  button.text:hover { background: color-mix(in srgb, var(--primary) 10%, transparent); }
+  .layout {
+    display: grid;
+    grid-template-columns: 260px 1fr;
+    gap: 24px;
+    max-width: 1200px;
+    margin: 16px auto 48px;
+    padding: 0 24px;
+  }
+  nav { position: sticky; top: 84px; align-self: start; max-height: calc(100vh - 100px); overflow: auto; }
+  nav a {
+    display: flex;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 6px 12px;
+    border-radius: 18px;
+    color: var(--text);
+    text-decoration: none;
+    font-size: 14px;
+  }
+  nav a:hover { background: var(--chip); }
+  nav a .n { color: var(--muted); font-size: 12px; }
+  nav a.complete .n { color: var(--done); }
+  @media (max-width: 860px) { .layout { grid-template-columns: 1fr; } nav { display: none; } }
+  .card {
+    background: var(--surface);
+    border-radius: 12px;
+    box-shadow: var(--shadow);
+    margin-bottom: 20px;
+    overflow: hidden;
+    scroll-margin-top: 90px;
+  }
+  .card > .head { display: flex; align-items: center; gap: 10px; padding: 16px 20px 8px; flex-wrap: wrap; }
+  .card h2 { font-size: 18px; font-weight: 500; margin: 0; flex: 1; }
+  .mode {
+    font-size: 11px;
+    font-weight: 600;
+    letter-spacing: .05em;
+    padding: 2px 8px;
+    border-radius: 10px;
+    background: var(--chip);
+    color: var(--muted);
+  }
+  .section-progress { height: 3px; background: var(--chip); margin: 0 20px; border-radius: 2px; overflow: hidden; }
+  .section-progress > div { height: 100%; background: var(--done); transition: width .3s; }
+  details.intro { padding: 4px 20px 0; color: var(--muted); font-size: 14px; }
+  details.intro summary { cursor: pointer; color: var(--primary); width: max-content; }
+  details.intro p { margin: 8px 0; }
+  details.intro pre { margin: 8px 0; font: 13px/1.45 ui-monospace, Menlo, Consolas, monospace; white-space: pre-wrap; }
+  ul.entries { list-style: none; margin: 8px 0 0; padding: 0; }
+  li.entry {
+    display: grid;
+    grid-template-columns: 40px 1fr;
+    gap: 4px 8px;
+    padding: 12px 20px 12px 12px;
+    border-top: 1px solid var(--outline);
+  }
+  li.entry.done .what { color: var(--muted); }
+  .check { appearance: none; width: 20px; height: 20px; margin: 2px 0 0 8px; border: 2px solid var(--muted); border-radius: 4px; cursor: pointer; position: relative; transition: background .15s, border-color .15s; }
+  .check:checked { background: var(--done); border-color: var(--done); }
+  .check:checked::after { content: ""; position: absolute; left: 5px; top: 1px; width: 5px; height: 10px; border: solid #fff; border-width: 0 2px 2px 0; transform: rotate(45deg); }
+  .keys { display: flex; flex-wrap: wrap; gap: 6px; align-items: baseline; }
+  kbd {
+    font: 600 13px/1.4 ui-monospace, Menlo, Consolas, monospace;
+    padding: 1px 7px;
+    border-radius: 6px;
+    background: var(--chip);
+    border: 1px solid var(--outline);
+    border-bottom-width: 2px;
+    white-space: pre;
+  }
+  .what { margin-left: 4px; }
+  .try { grid-column: 2; font-size: 14px; color: var(--muted); }
+  .try .why::before { content: "Try it: "; font-weight: 600; color: var(--text); }
+  .demo { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-top: 6px; }
+  .demo .arrow { color: var(--muted); }
+  .text {
+    font: 13px/1.45 ui-monospace, Menlo, Consolas, monospace;
+    background: var(--background);
+    border: 1px solid var(--outline);
+    border-radius: 6px;
+    padding: 4px 8px;
+    white-space: pre;
+    color: var(--text);
+  }
+  .cursor { background: var(--cursor); color: #000; border-radius: 2px; }
+  .steps { margin-top: 4px; }
+  .empty { padding: 40px; text-align: center; color: var(--muted); }
+  footer { text-align: center; color: var(--muted); font-size: 13px; padding-bottom: 32px; }
+</style>
+</head>
+<body>
+<header>
+  <div class="bar">
+    <h1>yked tutorial</h1>
+    <span class="count" id="count"></span>
+  </div>
+  <div class="progress"><div id="progress"></div></div>
+</header>
+<div class="tools">
+  <input class="search" id="search" type="search" placeholder="Filter keys or what they do…" autocomplete="off">
+  <label class="switch"><input type="checkbox" id="hide-done"> Hide done</label>
+  <button class="text" id="reset">Reset</button>
+</div>
+<div class="layout">
+  <nav id="nav"></nav>
+  <main id="sections"></main>
+</div>
+<footer id="saved"></footer>
+<script src="keys.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

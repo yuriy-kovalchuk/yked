@@ -26,6 +26,7 @@ Other documents:
 | `CHANGELOG.md` | What each release changed; its section is the release's notes. |
 | `RULES.md` | The `:help` rule (summarised in section 4 below). |
 | `AGENTS.md` | This file. |
+| `tutorial/` | A page that lists every key from `:help` with a box to tick once tried (`make tutorial`). Its list, `keys.js`, is made from `src/help.rs`. |
 
 ## 2. Hard rules (never break these)
 
@@ -58,6 +59,8 @@ If `cargo` is not found, run `source ~/.cargo/env` first.
 | `make check-features` | Build each `lang-*` feature alone. Run after touching languages or `#[cfg(feature)]`. |
 | `make build` | Release build into `bin/yked`. |
 | `make run ARGS=path` | Build and open yked on `path`. |
+| `make tutorial` | Open the key tutorial in the browser (`tutorial/`); ticks go to `tutorial/progress.json`. |
+| `make tutorial-keys` | Write `tutorial/keys.js` again from `src/help.rs` (after any help change). |
 | `FEATURES=lang-rust,lang-go make build` | Build with only some languages. |
 
 ### Releasing
@@ -104,13 +107,18 @@ same change:**
    increase the array length in its type (`[&str; N]`).
 4. If you changed what a key does, update its old description too. Search for the key:
    `grep -n '"Ctrl+W v"' src/help.rs`.
-5. Run `cargo test help`. These tests must pass:
+5. **Update the tutorial:** run `make tutorial-keys`. It writes `tutorial/keys.js` again from
+   `src/help.rs`, so the tutorial (`tutorial/index.html`, opened with `make tutorial`) asks the
+   user to try the new key too. Commit `keys.js` with the change; never edit it by hand.
+6. Run `cargo test help`. These tests must pass:
    - `help::tests::every_key_binding_is_in_the_help`: prints every bound key that is missing,
      as `Mode: keys`: missing from every section whose `modes` has that mode. Add it there, or
      add the mode to the section it is in when the key does the same in that mode.
    - `help::tests::every_command_is_in_the_help_and_every_listed_one_exists`: a name in
      `ex::NAMES` is missing from the help, or the help names a command that does not exist.
    - `ex::tests::every_listed_name_is_a_command`.
+   - `ui::help::tests::the_tutorial_lists_every_help_entry`: `tutorial/keys.js` no longer
+     matches the help. Run `make tutorial-keys`.
 
 ## 5. How the code is organised
 
@@ -164,6 +172,7 @@ a new session-only action goes in that arm.
 | `src/diff_view.rs` | Side-by-side diff viewer model (rows, scrolling, `]c` jumps); drawn by `src/ui/diff.rs`, which also holds `code_line` (code in syntax colours over a background) and the diff colours. |
 | `src/git/` | Git through the installed `git` command: `run`, `status.rs` (porcelain v2 parser), `diff.rs` (gutter hunks, unified and side-by-side diffs, change blocks, `apply_blocks` for partial commits, all with `similar`), `commit` (through a temporary index), `blame.rs` (git blame at the last commit, following edits with a line diff), `branch.rs` (branch operations), `remote.rs` (Update Project / Push / Fetch as a background `Task`), `GitWatch` (file watcher + worker thread). Tests use `testing::git_repository` and `testing::git_repository_with_remote` (a bare remote and a second clone). |
 | `src/search.rs`, `find_in_files.rs`, `popup.rs` | Search Everywhere, Find/Replace in Files. |
+| `src/prompt_history.rs`, `command_picker.rs` | The `:` line's and the search prompt's history (`<Up>` / `<Down>`), and `<Space>sc`'s list of earlier commands (drawn by `src/ui/command_picker.rs`). |
 | `src/file_dialog.rs` | The Project tree's New / Rename / Delete dialogs (a `Popup`) and carrying them out on disk; drawn by `src/ui/file_dialog.rs`. |
 | `src/which_key.rs` | The leader's guide (which-key): short names for leader keys and groups (`LABELS`, `GROUPS`; name a new leader key there), the keys that can follow; drawn by `src/ui/which_key.rs`. |
 | `src/help.rs` | `:help` content and its tests. |
@@ -354,7 +363,8 @@ assert_eq!(editor.layout().windows().len(), 2);
 
 1. `make check` passes (if formatting fails, run `cargo fmt`, then `make check` again).
 2. If you touched languages or features: `make check-features` passes.
-3. New/changed keys and `:` commands are in `src/help.rs`; new commands in `ex::NAMES`.
+3. New/changed keys and `:` commands are in `src/help.rs`; new commands in `ex::NAMES`;
+   `make tutorial-keys` run, so `tutorial/keys.js` lists them.
 4. `COMPLETED.md` (and `PLAN.md`) updated if a feature was finished.
 5. Read your own diff (`git diff`): no debug prints, no unused code, no unrelated changes.
 6. Tell the user: what changed, which keys/commands, what you tested, anything skipped or

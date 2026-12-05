@@ -30,6 +30,7 @@ use std::time::{Duration, Instant};
 use windows::{DocumentId, Tab, Window};
 
 use crate::action::{Action, PreviewAction};
+use crate::prompt_history::PromptHistory;
 use crate::syntax::Syntax;
 use crate::text::counted;
 use crate::text::{Buffer, Cursor, Position};
@@ -71,6 +72,12 @@ pub struct Editor {
     is_search_highlighted: bool,
     /// What is typed after `:` in Command mode.
     command_line: String,
+    /// The `:` commands run before, for `<Up>` / `<Down>`.
+    command_history: PromptHistory,
+    /// While `<Tab>` goes through what the command line can be completed to.
+    completion: Option<Completion>,
+    /// The file's lines changed since the last commit, for `ih`; the session hands them over.
+    changed_lines: Vec<std::ops::Range<usize>>,
     status: Option<String>,
     should_quit: bool,
     /// Ctrl+Z or `:suspend` asked to hand the terminal back to the shell.
@@ -109,6 +116,18 @@ pub enum Flash {
     Page(Position, Position, bool),
 }
 
+/// The command line's `<Tab>` completion.
+#[derive(Debug)]
+struct Completion {
+    /// The command line before the first `<Tab>`.
+    typed: String,
+    /// Where in `typed` the completed word starts.
+    start: usize,
+    words: Vec<String>,
+    /// The word on the command line; `None`: what was typed.
+    shown: Option<usize>,
+}
+
 impl Editor {
     pub fn new(buffer: Buffer, clipboard: Box<dyn Clipboard>) -> Self {
         let (doc, status) = Document::new(buffer);
@@ -139,6 +158,9 @@ impl Editor {
             last_substitute: None,
             is_search_highlighted: false,
             command_line: String::new(),
+            command_history: PromptHistory::default(),
+            completion: None,
+            changed_lines: Vec::new(),
             status,
             should_quit: false,
             should_suspend: false,
@@ -199,6 +221,33 @@ impl Editor {
 
     pub fn command_line(&self) -> &str {
         &self.command_line
+    }
+
+    /// What `<Tab>` goes through on the command line, and which one is shown (`None`: what
+    /// was typed).
+    pub fn command_completions(&self) -> Option<(&[String], Option<usize>)> {
+        let completion = self.completion.as_ref()?;
+        Some((&completion.words, completion.shown))
+    }
+
+    /// The current file's lines changed since the last commit, for `ih`.
+    pub fn set_changed_lines(&mut self, changed: Vec<std::ops::Range<usize>>) {
+        self.changed_lines = changed;
+    }
+
+    /// The command typed is kept in the history, for one the session runs (`:help`).
+    pub fn remember_command_line(&mut self) {
+        self.command_history.add(&self.command_line);
+    }
+
+    /// The `:` commands run before, oldest first.
+    pub fn command_history(&self) -> &[String] {
+        self.command_history.entries()
+    }
+
+    /// The `:` commands run before, kept where `history` keeps them.
+    pub fn set_command_history(&mut self, history: PromptHistory) {
+        self.command_history = history;
     }
 
     /// The message from the last command, if any.
@@ -397,7 +446,12 @@ impl Editor {
                 }
             }
             Action::SetMode(mode) => self.set_mode(*mode),
-            Action::InsertChar(c) if self.mode == Mode::Command => self.command_line.push(*c),
+            Action::InsertChar(c) if self.mode == Mode::Command => {
+                self.command_line_edited();
+                self.command_line.push(*c);
+            }
+            Action::CommandLineHistory { back, prefix } => self.recall_command(*back, *prefix),
+            Action::CompleteCommandLine => self.complete_command_line(),
             Action::InsertChar(c) if self.mode == Mode::Replace => self.type_over(*c),
             Action::InsertChar(c) if self.mode == Mode::Insert && self.type_paired(*c) => {}
             Action::InsertChar(c) => self.insert(c.encode_utf8(&mut [0; 4])),
@@ -543,6 +597,8 @@ impl Editor {
             | Action::ToggleProject
             | Action::FocusEditor
             | Action::NextHunk { .. }
+            | Action::EdgeHunk { .. }
+            | Action::PreviewHunk
             | Action::Commit(_)
             | Action::ToggleCommit
             | Action::OpenDiff
@@ -561,6 +617,10 @@ impl Editor {
             | Action::OpenSearch
             | Action::OpenRecentFiles
             | Action::OpenTabSwitcher
+            | Action::SearchWordInFiles
+            | Action::SearchFileLines
+            | Action::ResumeSearch
+            | Action::OpenCommandHistory
             | Action::RecordMacro(_)
             | Action::PlayMacro { .. }
             | Action::OpenHelp
@@ -590,8 +650,64 @@ impl Editor {
         }
     }
 
+    /// Typing on the command line: `<Up>` and `<Tab>` start again from what is there.
+    pub(super) fn command_line_edited(&mut self) {
+        self.command_history.stop_browsing();
+        self.completion = None;
+    }
+
+    /// `<Up>` / `<Down>` (`prefix`: only commands starting with what was typed) and
+    /// `Ctrl+P` / `Ctrl+N` (all of them).
+    fn recall_command(&mut self, back: bool, prefix: bool) {
+        self.completion = None;
+        if let Some(line) = self.command_history.step(&self.command_line, back, prefix) {
+            self.command_line = line;
+        }
+    }
+
+    /// `<Tab>`: the next command name or file the command line can end in; after the last,
+    /// what was typed.
+    fn complete_command_line(&mut self) {
+        let completion = match self.completion.take() {
+            Some(completion) => completion,
+            None => {
+                let folder = std::env::current_dir().unwrap_or_default();
+                let (start, words) = ex::completions(&self.command_line, &folder);
+                if words.is_empty() {
+                    return;
+                }
+                Completion {
+                    typed: self.command_line.clone(),
+                    start,
+                    words,
+                    shown: None,
+                }
+            }
+        };
+        let shown = match completion.shown {
+            None => Some(0),
+            Some(index) if index + 1 < completion.words.len() => Some(index + 1),
+            Some(_) => None,
+        };
+        self.command_line = match shown {
+            Some(index) => {
+                format!(
+                    "{}{}",
+                    &completion.typed[..completion.start],
+                    completion.words[index]
+                )
+            }
+            None => completion.typed.clone(),
+        };
+        self.completion = Some(Completion {
+            shown,
+            ..completion
+        });
+    }
+
     /// Backspace on an empty command line leaves it, as in vim.
     fn command_line_backspace(&mut self) {
+        self.command_line_edited();
         if self.command_line.pop().is_none() {
             self.set_mode(Mode::Normal);
         }
@@ -603,6 +719,7 @@ impl Editor {
         if input.trim().is_empty() {
             return;
         }
+        self.command_history.add(&input);
         match ex::parse(&input) {
             Ok(command) => self.run(command),
             Err(message) => self.status = Some(message),
@@ -642,6 +759,8 @@ impl Editor {
             ExCommand::Close => self.close_window(),
             ExCommand::Only => self.only(),
             ExCommand::NewFile => self.open(Buffer::default()),
+            ExCommand::WriteTo { path, force } => self.write_to(&path, force),
+            ExCommand::SaveAs { path, force } => self.save_as(&path, force),
             ExCommand::Edit {
                 path: Some(path), ..
             } => self.open_file(&path),
@@ -849,6 +968,7 @@ impl Editor {
     }
 
     fn set_mode(&mut self, mode: Mode) {
+        self.command_line_edited();
         if mode == Mode::Command {
             self.command_line.clear();
         }
@@ -946,6 +1066,37 @@ impl Editor {
         };
         self.doc.buffer.remove(self.view.cursor.pos, end);
         self.place_cursor(self.view.cursor.pos);
+    }
+
+    /// `:w {path}`: a copy of the text goes to `path`; a file with no name takes it instead.
+    fn write_to(&mut self, path: &Path, force: bool) {
+        if self.doc.buffer.path().is_none() {
+            self.save_as(path, force);
+            return;
+        }
+        if path.exists() && !force && !self.doc.is_file(path) {
+            self.status = Some("E13: File exists (add ! to override)".to_string());
+            return;
+        }
+        self.doc.buffer.commit_change(self.view.change_start);
+        self.status = Some(match self.doc.buffer.write_copy(path) {
+            Ok(()) => format!(
+                "\"{}\" written, {}",
+                path.display(),
+                counted(self.doc.buffer.line_count(), "line")
+            ),
+            Err(error) => format!("save failed: {error}"),
+        });
+    }
+
+    /// `:sav {path}`: the file is saved under `path`, which is its name from now on.
+    fn save_as(&mut self, path: &Path, force: bool) {
+        if path.exists() && !force && !self.doc.is_file(path) {
+            self.status = Some("E13: File exists (add ! to override)".to_string());
+            return;
+        }
+        self.doc.rename(path.to_path_buf());
+        self.save();
     }
 
     /// Reports the outcome in the status bar; returns whether the file was written.
@@ -1167,6 +1318,57 @@ mod tests {
     }
 
     #[test]
+    fn write_with_a_path_writes_a_copy_or_names_a_new_file() {
+        let dir = crate::testing::TempDir::new("write-to");
+        let path = |name: &str| dir.join(name);
+        let read = |name: &str| std::fs::read_to_string(path(name)).ok();
+        // a file with no name takes the path
+        let keys = format!("iab<Esc>:w {}<CR>", path("new.txt").display());
+        let editor = editor_after(Buffer::from_text(""), &keys);
+        assert_eq!(read("new.txt").as_deref(), Some("ab\n"));
+        assert_eq!(editor.buffer().path(), Some(path("new.txt").as_path()));
+        assert!(!editor.buffer().is_dirty());
+        // a named file writes a copy and keeps its name and its unsaved state
+        std::fs::write(path("a.txt"), "a\n").unwrap();
+        let keys = format!("x:w {}<CR>", path("copy.txt").display());
+        let editor = editor_after(Buffer::open(&path("a.txt")).unwrap(), &keys);
+        assert_eq!(read("copy.txt").as_deref(), Some("\n"));
+        assert_eq!(read("a.txt").as_deref(), Some("a\n"));
+        assert_eq!(editor.buffer().path(), Some(path("a.txt").as_path()));
+        assert!(editor.buffer().is_dirty());
+        // an existing file needs !
+        let keys = format!(":w {}<CR>", path("copy.txt").display());
+        let editor = editor_after(Buffer::open(&path("a.txt")).unwrap(), &keys);
+        assert_eq!(
+            editor.status(),
+            Some("E13: File exists (add ! to override)")
+        );
+        let keys = format!(":w! {}<CR>", path("copy.txt").display());
+        editor_after(Buffer::open(&path("a.txt")).unwrap(), &keys);
+        assert_eq!(read("copy.txt").as_deref(), Some("a\n"));
+    }
+
+    #[test]
+    fn saveas_saves_under_a_new_name_from_now_on() {
+        let dir = crate::testing::TempDir::new("saveas");
+        std::fs::write(dir.join("a.txt"), "a\n").unwrap();
+        let keys = format!("x:sav {}<CR>", dir.join("b.rs").display());
+        let editor = editor_after(Buffer::open(&dir.join("a.txt")).unwrap(), &keys);
+        assert_eq!(std::fs::read_to_string(dir.join("b.rs")).unwrap(), "\n");
+        assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "a\n");
+        assert_eq!(editor.buffer().path(), Some(dir.join("b.rs").as_path()));
+        assert!(!editor.buffer().is_dirty());
+        // highlighting follows the new name
+        assert_eq!(editor.language_name(), Some("Rust"));
+        let keys = format!(":sav {}<CR>", dir.join("b.rs").display());
+        let editor = editor_after(Buffer::open(&dir.join("a.txt")).unwrap(), &keys);
+        assert_eq!(
+            editor.status(),
+            Some("E13: File exists (add ! to override)")
+        );
+    }
+
+    #[test]
     fn zz_saves_and_closes_zq_closes_without_saving() {
         let dir = crate::testing::TempDir::new("zz");
         let path = dir.join("f");
@@ -1219,6 +1421,54 @@ mod tests {
         let editor = editor_after(Buffer::from_text("a"), ":wq<BS>1");
         assert_eq!(editor.mode(), Mode::Command);
         assert_eq!(editor.command_line(), "w1");
+    }
+
+    #[test]
+    fn up_and_down_bring_back_earlier_commands() {
+        let line = |keys: &str| {
+            let keys = format!(":noh<CR>:s/a/b/<CR>:{keys}");
+            editor_after(Buffer::from_text("a"), &keys)
+                .command_line()
+                .to_string()
+        };
+        assert_eq!(line("<Up>"), "s/a/b/");
+        assert_eq!(line("<Up><Up>"), "noh");
+        assert_eq!(line("<Up><Up><Up>"), "noh");
+        // only those starting with what was typed; past the newest, what was typed
+        assert_eq!(line("n<Up>"), "noh");
+        assert_eq!(line("n<Up><Down>"), "n");
+        // Ctrl+P / Ctrl+N: every one
+        assert_eq!(line("n<C-p>"), "s/a/b/");
+        assert_eq!(line("n<C-p><C-p><C-n>"), "s/a/b/");
+        // typing starts again from what is on the line
+        assert_eq!(line("<Up><BS><BS><BS><Up>"), "s/a/b/");
+        // a command run again is the newest once
+        let keys = ":noh<CR>:s/a/b/<CR>:noh<CR>:<Up><Up><Up>";
+        let editor = editor_after(Buffer::from_text("a"), keys);
+        assert_eq!(editor.command_line(), "s/a/b/");
+    }
+
+    #[test]
+    fn tab_completes_the_command_line_and_cycles_through_the_matches() {
+        let editor = editor_after(Buffer::from_text("a"), ":sp<Tab>");
+        assert_eq!(editor.command_line(), "split");
+        let editor = editor_after(Buffer::from_text("a"), ":'<lt>,'>su<Tab>");
+        assert_eq!(editor.command_line(), "'<,'>substitute");
+        let editor = editor_after(Buffer::from_text("a"), ":q<Tab><Tab>");
+        assert_eq!(editor.command_line(), "quit");
+        let matches = editor
+            .command_completions()
+            .map(|(words, at)| (words.to_vec(), at));
+        let words = vec!["qall".to_string(), "quit".to_string()];
+        assert_eq!(matches, Some((words, Some(1))));
+        // past the last one, what was typed; typing ends the list
+        let editor = editor_after(Buffer::from_text("a"), ":q<Tab><Tab><Tab>");
+        assert_eq!(editor.command_line(), "q");
+        let editor = editor_after(Buffer::from_text("a"), ":q<Tab>!");
+        assert_eq!(editor.command_line(), "qall!");
+        assert!(editor.command_completions().is_none());
+        let editor = editor_after(Buffer::from_text("a"), ":zzz<Tab>");
+        assert_eq!(editor.command_line(), "zzz");
     }
 
     #[test]

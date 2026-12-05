@@ -149,6 +149,21 @@ impl DiffView {
     }
 
     /// The block `>>` acts on, once one was jumped to.
+    /// Marks the change on line `line` of the right side (or the deletion just after it), and
+    /// scrolls to it; whether there is one.
+    pub fn show_change_at(&mut self, line: usize) -> bool {
+        let at = |block: &ChangeBlock| {
+            block.new.contains(&line) || (block.new.is_empty() && block.new.start == line + 1)
+        };
+        let Some(index) = self.blocks.iter().position(at) else {
+            return false;
+        };
+        self.current = Some(index);
+        let start = self.blocks[index].rows.start;
+        self.top.set(start.saturating_sub(CONTEXT_ROWS));
+        true
+    }
+
     pub fn current_block(&self) -> Option<&ChangeBlock> {
         self.blocks.get(self.current?)
     }

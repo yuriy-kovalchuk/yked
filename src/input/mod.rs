@@ -12,6 +12,7 @@ pub use keymap::{Binding, CharArgument, CountedCommand, Keymap, Lookup};
 use ratatui::crossterm::event::KeyCode;
 
 use crate::action::Action;
+use crate::prompt_history::PromptHistory;
 use crate::vim::{Find, Mode, Motion, Operator};
 
 /// Collects keys until they form a complete command, then hands back its actions.
@@ -29,6 +30,8 @@ pub struct Dispatcher {
     awaiting_char: Option<CharArgument>,
     /// The pattern being typed after `/` (`true`) or `?` (`false`).
     search_input: Option<(bool, String)>,
+    /// The patterns searched for before, for `<Up>` / `<Down>` in the search prompt.
+    search_history: PromptHistory,
 }
 
 impl Dispatcher {
@@ -43,7 +46,13 @@ impl Dispatcher {
             sequence: Vec::new(),
             awaiting_char: None,
             search_input: None,
+            search_history: PromptHistory::default(),
         }
+    }
+
+    /// Keeps the searched patterns in `history` (and where it is stored).
+    pub fn set_search_history(&mut self, history: PromptHistory) {
+        self.search_history = history;
     }
 
     pub fn pending(&self) -> &[Key] {
@@ -289,6 +298,7 @@ impl Dispatcher {
         };
         match key.code {
             KeyCode::Enter => {
+                self.search_history.add(pattern);
                 let reversed = !*forward;
                 let set = Action::SetSearch {
                     pattern: std::mem::take(pattern),
@@ -299,6 +309,26 @@ impl Dispatcher {
                     .extend(self.resolve(mode, Binding::Motion(Motion::SearchNext { reversed })));
                 return actions;
             }
+            KeyCode::Up | KeyCode::Down => {
+                let back = key.code == KeyCode::Up;
+                if let Some(earlier) = self.search_history.step(pattern, back, true) {
+                    *pattern = earlier;
+                }
+                return Vec::new();
+            }
+            KeyCode::Char('p' | 'n') if key == Key::ctrl('p') || key == Key::ctrl('n') => {
+                let back = key == Key::ctrl('p');
+                if let Some(earlier) = self.search_history.step(pattern, back, false) {
+                    *pattern = earlier;
+                }
+                return Vec::new();
+            }
+            _ => self.search_history.stop_browsing(),
+        }
+        let Some((_, pattern)) = &mut self.search_input else {
+            return Vec::new();
+        };
+        match key.code {
             KeyCode::Esc => self.reset(),
             KeyCode::Char('c') if key == Key::ctrl('c') => self.reset(),
             KeyCode::Backspace => {
@@ -390,7 +420,7 @@ fn typed_text(mode: Mode, keys: &[Key]) -> Vec<Action> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testing::keys;
+    use crate::testing::{keys, type_keys};
     use crate::vim::{FindKind, default_keymap};
 
     fn feed_all(mode: Mode, notation: &str) -> Vec<Action> {
@@ -403,6 +433,17 @@ mod tests {
 
     fn moved(motion: Motion, count: Option<usize>) -> Action {
         Action::Move { motion, count }
+    }
+
+    #[test]
+    fn up_in_the_search_prompt_brings_back_earlier_patterns() {
+        let after = |keys: &str| type_keys("|x a b a b", &format!("/b<CR>/a<CR>{keys}")).0;
+        assert_eq!(after("/<Up><CR>"), "x |a b a b");
+        assert_eq!(after("/<Up><Up><CR>"), "x a b a |b");
+        // only patterns starting with what was typed
+        assert_eq!(after("/b<Up><CR>"), "x a b a |b");
+        assert_eq!(after("/<Up><Up><Down><CR>"), "x |a b a b");
+        assert_eq!(after("/<C-p><C-p><CR>"), "x a b a |b");
     }
 
     #[test]

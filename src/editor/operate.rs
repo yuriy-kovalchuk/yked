@@ -193,6 +193,17 @@ impl Editor {
                 .syntax_object(kind, cursor, around, count.unwrap_or(1))?;
             return Some(Range::Chars { start, end });
         }
+        if object == TextObject::Hunk {
+            let line = cursor.line;
+            let lines = self
+                .changed_lines
+                .iter()
+                .find(|lines| lines.contains(&line))?;
+            return Some(Range::Lines {
+                first: lines.start,
+                last: lines.end - 1,
+            });
+        }
         let TextObject::SearchMatch { forward } = object else {
             return object.range(&self.doc.buffer, cursor, around, count.unwrap_or(1));
         };
@@ -293,9 +304,11 @@ impl Editor {
                 self.view.auto_indent_line = None;
                 self.doc.buffer.commit_change(self.view.change_start);
             }
-            Mode::Command => self
-                .command_line
-                .extend(text.chars().filter(|&c| c != '\n')),
+            Mode::Command => {
+                self.command_line_edited();
+                self.command_line
+                    .extend(text.chars().filter(|&c| c != '\n'));
+            }
             // `P`'s way, so the clipboard keeps the pasted text rather than the replaced one
             mode if mode.is_visual() => self.replace_selection(text, false, true),
             _ => {

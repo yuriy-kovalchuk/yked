@@ -6,44 +6,25 @@ start the next one until `make check` is green. What is already built is in `COM
 ## M3: Syntax highlighting
 
 - More languages.
-- A theme file (TOML), once there is a config file.
-- Injections the grammars don't ship rules for (SQL in strings).
+- SQL highlighted inside strings (injections the grammars don't ship).
 
 ## M4: IDE shell
 
-- Double-Shift for Search Everywhere (needs the kitty keyboard protocol).
-- A Symbols tab in Search Everywhere (with LSP in M8).
-- Markdown preview: images (kitty / iTerm2 graphics).
-- Markdown preview: Mermaid diagrams (` ```mermaid ` blocks) drawn as text, behind a `mermaid`
-  feature; a block that can't be drawn stays a code block. Candidates (new dependency: ask
-  first): `mermansi` (MIT/Apache, a library, broad; pins `merman` alphas; check whether it gives
-  plain text or ANSI), `meraid` (MIT, 6 diagram types, but pulls in clap); not `graphs-tui`
-  (AGPL). Or our own renderer: sequence diagrams first, then flowcharts (layered layout).
-  → verify: a set of typical diagrams by eye; `make bloat` for the size it adds.
-- `<Space>uf`: toggle auto format, as LazyVim (`<Space>u` the "ui" toggles group, shown in
-  the which-key guide). Until M8 brings a formatter it can only turn autoindent (Enter,
-  `o` / `O`) on and off; decide first: global or per tab, shown in the status bar, kept
-  across restarts (needs a config file). A paste is never autoindented, so this is for typing.
-- `.` does not repeat a terminal paste (bracketed paste is not a recorded key).
+- Markdown preview: images (kitty / iTerm2 graphics), and Mermaid blocks drawn as text behind
+  a `mermaid` feature (a new dependency such as `mermansi` or `meraid`: ask first; not the
+  AGPL `graphs-tui`), or our own renderer, sequence diagrams first.
+- `.` repeating a terminal paste (bracketed paste is not a recorded key).
 - → verify: a manual pass in Ghostty and one other terminal.
 
-## M5: Git, part 1
+## M7: Git
 
-- Ctrl+Enter to commit (needs the kitty keyboard protocol).
-
-## M6: Git, part 2
-
-- Nothing left.
-
-## M7: Git, part 3
-
-- Editing the result by hand in the merge window.
-- A three-way view for binary files.
+- Editing the result by hand in the merge window, and a three-way view for binary files.
 
 ## M8: LSP (`feature = "lsp"`)
 
 - `rpc/` transport (reader/writer threads, request IDs, cancellation).
-- Diagnostics first, then go-to-definition, hover, references, completion, rename, format.
+- Diagnostics first, then go-to-definition, hover, references, completion, rename, format;
+  then a Symbols tab in Search Everywhere.
 - Server config per language in TOML.
 - → verify: transport tests on framed byte streams; a fake-server integration test.
 
@@ -53,20 +34,21 @@ start the next one until `make check` is green. What is already built is in `COM
 - Gutter breakpoints, Debug tool window (Frames, Variables, Watches), step toolbar, inline values.
 - → verify: fake-adapter integration test; manual sessions with codelldb and delve.
 
-## Security and robustness (from the 2026-12-01 review)
+## Security and robustness
 
-- Ask before a click on a web link opens the browser ("Open https://…?"), as lazygit and
-  VS Code do; `gx` / `<CR>` could open without asking.
-- Trusted folders: user-started git actions (Commit, Roll Back, Update Project, Smart
-  Checkout, Fetch / Push) still run the repository's hooks (`core.hooksPath`), `.gitattributes`
-  filters (`filter.*.smudge`) and `core.sshCommand`. Ask once per folder before git runs
-  there, or warn when the local config sets any of these.
-- The git watcher watches the whole repository recursively and status lists every untracked
-  file: narrow it (skip ignored folders such as `target/`), and measure on a big repository.
-- The Markdown preview rebuilds a rope of the whole page on each motion key: cache it until
-  the page is drawn again.
-- Crash recovery: `panic = "abort"` loses unsaved work; keep a swap / recovery file per
-  modified buffer and offer it on the next start.
+- Ask before a link opens the browser (a click, `gx`, `<CR>` in the preview).
+- Trusted folders: git actions still run the repository's hooks, `.gitattributes` filters
+  and `core.sshCommand`; ask once per folder, or warn when the local config sets them.
+- The git watcher: skip ignored folders (`target/`) instead of watching everything, and
+  measure on a big repository.
+- The Markdown preview rebuilds its page on every motion key: cache it.
+- Crash recovery: keep a recovery file per changed buffer and offer it on the next start.
+
+## Blocked
+
+- On the kitty keyboard protocol: Double-Shift for Search Everywhere, Ctrl+Enter to commit.
+- On a config file: a theme file (TOML), and `<Space>uf` (auto-format toggle; until M8 it
+  can only switch autoindent, so decide global or per tab, and keep it across restarts).
 
 ## Working rules
 

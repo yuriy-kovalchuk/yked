@@ -17,7 +17,7 @@ TARGETS := aarch64-apple-darwin aarch64-unknown-linux-musl x86_64-unknown-linux-
 # binary on a Mac instead (RELEASE_BUILD=build), where Apple's frameworks are at hand
 RELEASE_BUILD ?= zigbuild
 
-.PHONY: all setup build lint test check check-features cover fmt run install uninstall release bloat clean
+.PHONY: all setup build lint test check check-features cover fmt run install uninstall release bloat clean tutorial tutorial-keys
 
 all: build check
 
@@ -51,6 +51,16 @@ cover:
 
 fmt:
 	$(CARGO) fmt
+
+# the key tutorial, opened in the browser; ticks are kept in tutorial/progress.json (not in
+# git); TUTORIAL_PORT picks another port
+TUTORIAL_PORT ?= 8765
+tutorial:
+	python3 tutorial/serve.py $(TUTORIAL_PORT)
+
+# writes tutorial/keys.js again from the help (src/help.rs)
+tutorial-keys:
+	YKED_WRITE_TUTORIAL=1 $(CARGO) test -q the_tutorial_lists_every_help_entry
 
 run: build
 	./$(BINARY) $(ARGS)

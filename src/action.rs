@@ -449,6 +449,12 @@ pub enum Action {
     NextHunk {
         forward: bool,
     },
+    /// `]H` / `[H`: the last or first block of lines changed since the last commit.
+    EdgeHunk {
+        last: bool,
+    },
+    /// `<Space>ghp`: the file's diff against the last commit, at the change under the cursor.
+    PreviewHunk,
     /// Keys in the Project tool window; the session carries these out.
     Project(ProjectAction),
     /// Shows and focuses the Project tool window, or hides it when it has focus.
@@ -510,6 +516,15 @@ pub enum Action {
     OpenRecentFiles,
     /// `<leader>,`: a list of the open files, the one shown before this first.
     OpenTabSwitcher,
+    /// `<Space>sw`: Find in Files for the word under the cursor (in Visual mode, the
+    /// selection).
+    SearchWordInFiles,
+    /// `<Space>sb`: Find in Files over the current file only.
+    SearchFileLines,
+    /// `<Space>sR`: the last Search Everywhere or Find in Files popup again, as it was left.
+    ResumeSearch,
+    /// `<Space>sc`: the `:` commands run before, to run one again.
+    OpenCommandHistory,
     /// `q{reg}`: the keys typed from now until `q` go into the register (the session
     /// records them).
     RecordMacro(char),
@@ -534,6 +549,14 @@ pub enum Action {
     Save,
     /// Runs the `:` command typed on the command line.
     ExecuteCommandLine,
+    /// `<Up>` / `<Down>` on the command line (`prefix`: only the commands starting with what
+    /// was typed), `Ctrl+P` / `Ctrl+N` (all of them): an earlier (`back`) or later command.
+    CommandLineHistory {
+        back: bool,
+        prefix: bool,
+    },
+    /// `<Tab>` on the command line: the next command name or file it can end in.
+    CompleteCommandLine,
     /// Shows a message in the status bar.
     Notify(&'static str),
     /// `Ctrl+O`: back to where the last jump came from.

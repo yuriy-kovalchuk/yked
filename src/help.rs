@@ -394,6 +394,8 @@ pub const SECTIONS: &[Section] = &[
         intro: &[
             "Lowercase patterns ignore case, a capital makes the search exact (\\c / \\C force it).",
             "Patterns use vim's syntax: ( + ? | { are plain text; \\< \\> mark word edges.",
+            "While typing a pattern, <Up> / <Down> bring back earlier ones starting with what you",
+            "typed (Ctrl+P / Ctrl+N: all of them). They are kept when yked quits.",
         ],
         entries: &[
             entry(
@@ -983,6 +985,14 @@ pub const SECTIONS: &[Section] = &[
                 "f(a, |c)",
             ),
             entry(
+                &["ih"],
+                "the lines changed since the last commit around the cursor (in a git project)",
+            )
+            .steps(
+                "copy, delete or select one change as a whole",
+                "on a changed block (marked in the gutter), yih copies its lines; vih selects them",
+            ),
+            entry(
                 &["if", "af"],
                 "inside a function's body / the whole function (from the syntax tree)",
             )
@@ -1086,6 +1096,11 @@ pub const SECTIONS: &[Section] = &[
                 "add 1, 2, 3 ... line by line (Ctrl+A, Ctrl+X: the same to every line)",
             )
             .text("number lines 1, 2, 3", "|0\n0\n0", "VGg<C-a>", "|1\n2\n3"),
+            entry(&["<Space>sw"], "find the selected text in every file")
+                .steps(
+                    "see where a phrase is used across the project",
+                    "select it with v, then <Space>sw: Find in Files opens with it typed in",
+                ),
             entry(&["<Esc>", "Ctrl+C"], "stop selecting")
                 .text(
                     "give up on a selection",
@@ -1302,7 +1317,7 @@ pub const SECTIONS: &[Section] = &[
                 "<Space>fr, type part of its name, <CR>",
             ),
             entry(
-                &["<Space>,"],
+                &["<Space>,", "<Space>fb"],
                 "pick one of the open files; the one shown before comes first",
             )
             .steps(
@@ -1538,6 +1553,19 @@ pub const SECTIONS: &[Section] = &[
             .steps(
                 "review what you changed in a file",
                 "]h goes to the next changed block, marked in the gutter; [h back",
+            ),
+            entry(&["]H", "[H"], "jump to the last / first changed block")
+                .steps(
+                    "start reviewing a file's changes from the top or the bottom",
+                    "[H goes to the first changed block, ]H to the last",
+                ),
+            entry(
+                &["<Space>ghp"],
+                "show the diff against the last commit, at the change under the cursor",
+            )
+            .steps(
+                "see what a changed block looked like before",
+                "on a changed block, <Space>ghp opens the diff there; q closes it",
             ),
             entry(
                 &["<Space>ghr"],
@@ -2282,6 +2310,32 @@ pub const SECTIONS: &[Section] = &[
                     "find where something is used in the project",
                     "<Space>/, type the name: every match shows with its line; <CR> opens one",
                 ),
+            entry(&["<Space>sw"], "Find in Files for the word under the cursor")
+                .steps(
+                    "find every use of a name without typing it",
+                    "on a function's name, <Space>sw lists every line that has it",
+                ),
+            entry(
+                &["<Space>sb"],
+                "Find in Files over this file only (Ctrl+D: the whole project)",
+            )
+            .steps(
+                "find a line in a long file and see the others like it",
+                "<Space>sb, type a word: each line of this file that has it shows; <CR> goes there",
+            ),
+            entry(
+                &["<Space>sR"],
+                "open the last search again (Find in Files or Search Everywhere), as you left it",
+            )
+            .steps(
+                "go back to the results you were working through",
+                "after <Esc> closed Find in Files, <Space>sR brings it back with the same text",
+            ),
+            entry(&["<Space>sc"], "the commands you ran before; <CR> runs one again")
+                .steps(
+                    "run an earlier : command without typing it again",
+                    "<Space>sc, type part of it to narrow the list, <CR> runs the one marked",
+                ),
             entry(&["<Space>sr"], "open Replace in Files")
                 .steps(
                     "rename something across the project",
@@ -2331,10 +2385,44 @@ pub const SECTIONS: &[Section] = &[
             "After the last /: g every match, i / I ignore / match case, e no error, c ask each time.",
         ],
         entries: &[
+            entry(
+                &["<Up>", "<Down>"],
+                "an earlier / later command starting with what you typed (kept across restarts)",
+            )
+            .steps(
+                "run a long command again, or fix one that went wrong",
+                ":s<Up> brings back the last :s command; edit it and press <CR>",
+            ),
+            entry(&["Ctrl+P", "Ctrl+N"], "an earlier / later command, whatever you typed")
+                .steps(
+                    "go through every command you ran, newest first",
+                    ": then Ctrl+P Ctrl+P shows the command before the last one",
+                ),
+            entry(
+                &["<Tab>"],
+                "complete the command's name, or a file after :e :w :sp :vs :sav; again: the next",
+            )
+            .steps(
+                "type less, and see which commands or files there are",
+                ":e src/m<Tab> fills in src/main.rs; the choices show above, <Tab> again for the next",
+            ),
             entry(&[":w"], "save (also :write)")
                 .steps(
                     "save the file",
                     ":w<CR> writes it and says how many lines",
+                ),
+            entry(
+                &[":w {path}"],
+                "write a copy to {path} (:w! over an existing file); a new file takes the name",
+            )
+            .steps(
+                "keep a copy before a risky change, or name a file made with :ene",
+                ":w backup.rs<CR> writes the text there; you go on editing the same file",
+            ),
+            entry(&[":sav new.rs"], "save under a new name, and keep editing it there")
+                .steps(
+                    "start a new file from an existing one",
+                    ":sav other.rs<CR> writes other.rs and the tab now edits it; the old file stays",
                 ),
             entry(&[":wa"], "save every changed file")
                 .steps(

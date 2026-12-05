@@ -13,6 +13,7 @@ use crate::action::{
     Action, CommitAction, DiffAction, GitAction, MergeAction, PopupAction, ProjectAction,
 };
 use crate::branches::{Branches, Request};
+use crate::command_picker::CommandPicker;
 use crate::commit::{self, CommitPanel};
 use crate::conflicts::Conflicts;
 use crate::diff_view::{DiffView, Right};
@@ -32,11 +33,12 @@ use crate::input::{Dispatcher, Key, Lookup};
 use crate::merge_view::MergeView;
 use crate::popup::{Everywhere, Popup, QueryInput};
 use crate::project::{FileFilter, ProjectTree};
+use crate::prompt_history::PromptHistory;
 use crate::recent::RecentFiles;
 use crate::text::Position;
 use crate::text::counted;
 use crate::vim::ex::{self, ExCommand};
-use crate::vim::{Mode, default_keymap};
+use crate::vim::{Mode, Range, TextObject, default_keymap};
 use crate::which_key::{self, Guide};
 
 /// The keys of a change, without its counts, and the count they came to (`2d3w` → `dw`, 6).
@@ -137,6 +139,8 @@ pub struct Session {
     is_project_shown: bool,
     /// The popup over everything, while one is open.
     popup: Option<Popup>,
+    /// The search popup last closed, for `<Space>sR`.
+    last_search: Option<Popup>,
     /// Where focus goes back to when the popup closes.
     focus_before_popup: Focus,
     focus: Focus,
@@ -210,6 +214,7 @@ impl Session {
             project: None,
             is_project_shown: false,
             popup: None,
+            last_search: None,
             focus_before_popup: Focus::Editor,
             focus: Focus::Editor,
             dispatcher: Dispatcher::new(default_keymap()),
@@ -247,6 +252,14 @@ impl Session {
     }
 
     /// The same session keeping its recent files in `store` between runs.
+    /// Keeps the `:` commands and the searched patterns in `folder` between runs.
+    pub fn with_prompt_history(mut self, folder: PathBuf) -> Self {
+        let history = |name| PromptHistory::load(folder.join(name));
+        self.editor.set_command_history(history("commands"));
+        self.dispatcher.set_search_history(history("searches"));
+        self
+    }
+
     pub fn with_recent_files(mut self, store: PathBuf) -> Self {
         self.recent = RecentFiles::load(store);
         self.note_recent_file();
@@ -449,6 +462,47 @@ impl Session {
             None => self
                 .editor
                 .show_message("No changes since the last commit".to_string()),
+        }
+    }
+
+    /// `]H` / `[H`: the cursor goes to the start of the last or first changed block.
+    fn edge_hunk(&mut self, last: bool) {
+        self.update_line_changes();
+        let Some(path) = self.editor.buffer().path() else {
+            return;
+        };
+        let hunks = self.line_changes.of(path);
+        let edge = if last { hunks.last() } else { hunks.first() };
+        match edge.map(|hunk| hunk.lines.start) {
+            Some(start) => self.editor.go_to(Position::new(start, 0)),
+            None => self
+                .editor
+                .show_message("No changes since the last commit".to_string()),
+        }
+    }
+
+    /// `ih` needs the current file's changed lines, which the session works out.
+    fn hand_changed_lines(&mut self) {
+        self.update_line_changes();
+        let changed = self.editor.buffer().path().map_or_else(Vec::new, |path| {
+            let hunks = self.line_changes.of(path).iter();
+            let lines = hunks.map(|hunk| hunk.lines.clone());
+            lines.filter(|lines| !lines.is_empty()).collect()
+        });
+        self.editor.set_changed_lines(changed);
+    }
+
+    /// `<Space>ghp`: the diff of the file, at the change under the cursor.
+    fn preview_hunk(&mut self) {
+        let Some((path, title, base)) = self.edited_file_at_head("Diff") else {
+            return;
+        };
+        let mut view = DiffView::new(&path, title, Right::Editor, &base, &self.edited_text());
+        if view.show_change_at(self.editor.cursor().pos.line) {
+            self.open_diff(view);
+        } else {
+            self.editor
+                .show_message("No change at the cursor".to_string());
         }
     }
 
@@ -820,9 +874,17 @@ impl Session {
                 Action::RecordMacro(register) => self.record_macro(register),
                 Action::PlayMacro { register, count } => self.play_macro(register, count),
                 Action::OpenTabSwitcher => self.open_tab_switcher(),
+                Action::SearchWordInFiles => self.search_word_in_files(),
+                Action::SearchFileLines => self.search_file_lines(),
+                Action::ResumeSearch => self.resume_search(),
+                Action::OpenCommandHistory => {
+                    let picker = CommandPicker::new(self.editor.command_history());
+                    self.open_popup(Popup::Commands(picker));
+                }
                 Action::ExecuteCommandLine
                     if ex::parse(self.editor.command_line()) == Ok(ExCommand::Help) =>
                 {
+                    self.editor.remember_command_line();
                     self.editor.apply(&Action::SetMode(Mode::Normal));
                     self.open_help();
                 }
@@ -862,6 +924,8 @@ impl Session {
                 Action::Diff(action) => self.diff_action(action),
                 Action::ToggleProject => self.toggle_project(),
                 Action::NextHunk { forward } => self.next_hunk(forward),
+                Action::EdgeHunk { last } => self.edge_hunk(last),
+                Action::PreviewHunk => self.preview_hunk(),
                 Action::FocusWindow(direction) => {
                     let is_moved = self.editor.focus_window(direction);
                     if !is_moved && direction == Direction::Left && self.is_project_shown {
@@ -877,7 +941,21 @@ impl Session {
                     self.is_repeatable = false;
                     self.editor.apply(&action);
                 }
-                action => self.editor.apply(&action),
+                action => {
+                    if matches!(
+                        action,
+                        Action::OperateTextObject {
+                            object: TextObject::Hunk,
+                            ..
+                        } | Action::SelectTextObject {
+                            object: TextObject::Hunk,
+                            ..
+                        }
+                    ) {
+                        self.hand_changed_lines();
+                    }
+                    self.editor.apply(&action);
+                }
             }
         }
         self.drop_git_panel_behind_editor();
@@ -1252,6 +1330,17 @@ impl Session {
                 _ => {}
             }
         }
+        if let (Some(Popup::Commands(picker)), PopupAction::Open) = (&self.popup, action) {
+            let chosen = picker.chosen().map(str::to_string);
+            self.close_popup();
+            if let Some(command) = chosen {
+                // as if typed, so the commands the session runs (`:help`) work too
+                self.editor.apply(&Action::SetMode(Mode::Command));
+                self.editor.apply(&Action::Paste(command));
+                self.handle_key(Key::plain(KeyCode::Enter));
+            }
+            return;
+        }
         if let Some(Popup::Branches(branches)) = &mut self.popup {
             match action {
                 PopupAction::Open => {
@@ -1398,6 +1487,58 @@ impl Session {
         self.open_popup(Popup::Text(Box::new(find)));
     }
 
+    /// `<Space>sw`: Find in Files for the word under the cursor, or the selection's first line
+    /// in Visual mode.
+    fn search_word_in_files(&mut self) {
+        let selected = self.editor.selection().and_then(|range| match range {
+            Range::Chars { start, end } => {
+                let text = self.editor.buffer().text_between(start, end);
+                text.lines().next().map(str::to_string)
+            }
+            Range::Lines { first, .. } => Some(self.editor.buffer().line(first).to_string()),
+            Range::Block { .. } => None,
+        });
+        let is_word = |c: char| c.is_alphanumeric() || c == '_';
+        let word = selected.or_else(|| self.editor.text_under_cursor(is_word));
+        let Some(word) = word.map(|word| word.trim_end_matches('\n').to_string()) else {
+            self.editor
+                .show_message("E348: No string under cursor".to_string());
+            return;
+        };
+        self.editor.apply(&Action::SetMode(Mode::Normal));
+        self.open_find_in_files(false);
+        if let Some(Popup::Text(find)) = &mut self.popup {
+            find.set_query(&word);
+        }
+    }
+
+    /// `<Space>sb`: Find in Files over the current file; `Ctrl+D` widens it to the project.
+    fn search_file_lines(&mut self) {
+        let Some(path) = self.editor.buffer().path().map(canonical) else {
+            self.editor
+                .show_message("The file has no name yet".to_string());
+            return;
+        };
+        let (root, filter) = (self.project_root(), self.file_filter());
+        let mut find = FindInFiles::open(&root, Some(path), filter);
+        find.toggle_directory();
+        find.set_open_texts(self.editor.unsaved_texts());
+        self.open_popup(Popup::Text(Box::new(find)));
+    }
+
+    /// `<Space>sR`: the last search popup again, searching anew.
+    fn resume_search(&mut self) {
+        let Some(mut popup) = self.last_search.take() else {
+            self.editor.show_message("No search to resume".to_string());
+            return;
+        };
+        if let Popup::Text(find) = &mut popup {
+            find.set_open_texts(self.editor.unsaved_texts());
+            find.refresh();
+        }
+        self.open_popup(popup);
+    }
+
     /// The active file's folder, for Find in Files' Directory scope.
     fn active_folder(&self) -> Option<PathBuf> {
         let path = self.editor.buffer().path()?;
@@ -1494,7 +1635,10 @@ impl Session {
     }
 
     fn close_popup(&mut self) {
-        self.popup = None;
+        // Search Everywhere and Find in Files are kept for `<Space>sR`
+        if let Some(popup @ (Popup::Everywhere(_) | Popup::Text(_))) = self.popup.take() {
+            self.last_search = Some(popup);
+        }
         self.focus = self.focus_before_popup;
     }
 
@@ -3554,6 +3698,41 @@ mod tests {
     }
 
     #[test]
+    fn hunk_keys_jump_to_the_ends_select_a_change_and_preview_it() {
+        let committed = "a\nb\nc\nd\ne\nf\n";
+        let dir = crate::testing::git_repository("hunk-keys", &[("f.txt", committed)]);
+        let mut session = on_repository(&dir, Buffer::open(&dir.join("f.txt")).unwrap());
+        // the second line changed, two lines added after the fourth
+        session.press("<Esc>jccB<Esc>jjoX<CR>Y<Esc>");
+        let line = |session: &Session| session.editor().cursor().pos.line;
+        session.press("gg]H");
+        assert_eq!(line(&session), 4, "]H: the last change");
+        session.press("[H");
+        assert_eq!(line(&session), 1, "[H: the first change");
+        // ih: the changed lines, whole
+        session.press("5Gdih");
+        assert_eq!(session.editor().buffer().text(), "a\nB\nc\nd\ne\nf");
+        session.press("u6Gvih");
+        assert_eq!(session.editor().mode(), Mode::VisualLine);
+        session.press("d");
+        assert_eq!(session.editor().buffer().text(), "a\nB\nc\nd\ne\nf");
+        session.press("u1Gdih");
+        assert_eq!(
+            session.editor().buffer().line_count(),
+            8,
+            "no change on the line"
+        );
+        // <Space>ghp: the diff, at the change under the cursor
+        session.press("5G ghp");
+        assert_eq!(session.input_mode(), Mode::DiffView);
+        let view = session.diff_view().unwrap();
+        assert_eq!(
+            view.current_block().map(|block| block.new.clone()),
+            Some(4..6)
+        );
+    }
+
+    #[test]
     fn the_commit_window_commits_ticked_files_with_the_typed_message() {
         let dir = crate::testing::git_repository("commit-window", &[("a.txt", "a\n")]);
         std::fs::write(dir.join("a.txt"), "a2\n").unwrap();
@@ -5415,6 +5594,85 @@ mod tests {
         assert_eq!(open_file(&session).as_deref(), Some("guide.md"));
         assert_eq!(session.editor().cursor().pos, Position::new(0, 2));
         assert!(session.editor().view().center_cursor.get());
+    }
+
+    #[test]
+    fn leader_sw_finds_the_word_under_the_cursor_or_the_selection_in_files() {
+        let (mut session, _root) = on_folder("search-word", "<Esc>  guide<CR>");
+        find_then(&mut session, "w sw", "");
+        assert_eq!(text_popup(&session).query(), "Guide");
+        assert_eq!(text_popup(&session).matches().len(), 1);
+        find_then(&mut session, "<Esc>0vl sw", "");
+        assert_eq!(text_popup(&session).query(), "# ");
+        assert_eq!(session.editor().mode(), Mode::Normal);
+    }
+
+    #[test]
+    fn leader_sb_finds_lines_in_this_file_only() {
+        let (mut session, root) = on_folder("search-buffer", "<Esc>  notes<CR>");
+        std::fs::write(root.join("docs/other.txt"), "note\n").unwrap();
+        find_then(&mut session, " sbnote", "");
+        assert_eq!(
+            text_popup(&session).directory_scope().as_deref(),
+            Some("notes.txt")
+        );
+        assert!(text_popup(&session).scope_is_file());
+        let files: Vec<_> = text_popup(&session)
+            .matches()
+            .iter()
+            .map(|found| found.relative.clone())
+            .collect();
+        assert_eq!(files, ["notes.txt"]);
+        // Ctrl+D: the whole project again
+        find_then(&mut session, "<C-d>", "");
+        assert_eq!(text_popup(&session).matches().len(), 2);
+    }
+
+    #[test]
+    fn leader_s_capital_r_brings_back_the_last_search() {
+        let (mut session, _root) = on_folder("resume", "<Esc>");
+        find_then(&mut session, " sgguide<Esc>", "");
+        assert!(session.popup().is_none());
+        find_then(&mut session, " sR", "");
+        assert_eq!(text_popup(&session).query(), "guide");
+        assert_eq!(text_popup(&session).matches().len(), 1);
+        session.press("<Esc> ff");
+        session.press("not<Esc> sR");
+        assert_eq!(files_popup(&session).query(), "not");
+        // nothing searched yet
+        let (session, _root) = on_folder("resume-none", "<Esc> sR");
+        assert!(session.popup().is_none());
+        assert_eq!(session.editor().status(), Some("No search to resume"));
+    }
+
+    #[test]
+    fn leader_sc_runs_an_earlier_command_again() {
+        let (mut session, _root) = on_folder("command-history", "<Esc>  notes<CR>");
+        session.press(":s/note/a/<CR>u:noh<CR>");
+        session.press(" sc");
+        let Some(Popup::Commands(picker)) = session.popup() else {
+            panic!("the command history is not open");
+        };
+        assert_eq!(picker.shown().collect::<Vec<_>>(), ["noh", "s/note/a/"]);
+        session.press("s/<CR>");
+        assert!(session.popup().is_none());
+        assert_eq!(session.editor().buffer().line(0).to_string(), "a");
+        assert_eq!(session.editor().mode(), Mode::Normal);
+        // the session's own commands are kept and work too
+        session.press(":help<CR><Esc> sc");
+        let Some(Popup::Commands(picker)) = session.popup() else {
+            panic!("the command history is not open");
+        };
+        assert_eq!(picker.chosen(), Some("help"));
+        session.press("<CR>");
+        assert!(matches!(session.popup(), Some(Popup::Help(_))));
+    }
+
+    #[test]
+    fn leader_fb_lists_the_open_files() {
+        let (mut session, _root) = on_folder("buffers", "<Esc>  guide<CR>  notes<CR>");
+        session.press(" fb");
+        assert_eq!(listed(&session), ["docs/guide.md", "notes.txt"]);
     }
 
     #[test]

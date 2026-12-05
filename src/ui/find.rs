@@ -111,10 +111,12 @@ fn render_header(frame: &mut Frame, find: &FindInFiles, area: Rect) {
     let directory = find.directory_scope();
     let mut scope = vec![Span::raw(" "), toggle("In Project", directory.is_none())];
     if find.has_directory() {
-        let label = directory.map_or_else(
-            || "Directory".to_string(),
-            |folder| format!("Directory: {folder}"),
-        );
+        let kind = if find.scope_is_file() {
+            "File"
+        } else {
+            "Directory"
+        };
+        let label = directory.map_or_else(|| kind.to_string(), |path| format!("{kind}: {path}"));
         let style = if find.directory_scope().is_some() {
             TOGGLE_ON_STYLE
         } else {

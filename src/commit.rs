@@ -224,7 +224,7 @@ impl CommitPanel {
             a.to_lowercase().cmp(&b.to_lowercase())
         });
         for (path, child) in folders {
-            // a folder whose only content is one subfolder merges with it, as IntelliJ does:
+            // a folder whose only content is one subfolder merges with it:
             // one title for the whole chain, at the deepest folder's path
             let mut deep = child;
             let mut last = path;

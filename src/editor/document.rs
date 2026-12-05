@@ -151,6 +151,12 @@ impl Document {
         )
     }
 
+    /// The file is saved as `path` from now on, highlighted for its new name.
+    pub(super) fn rename(&mut self, path: std::path::PathBuf) {
+        self.buffer.set_path(path);
+        self.syntax = load_syntax(&self.buffer).0;
+    }
+
     /// The lines folds can cover, outer ones first: by the syntax tree, or else by indent (a
     /// line and the more indented lines after it).
     pub(super) fn fold_ranges(&self) -> Vec<(usize, usize)> {

@@ -1,6 +1,7 @@
 //! Drawing the editor. Reads state, never changes it (apart from where the view is scrolled).
 
 mod branches;
+mod command_picker;
 mod commit;
 mod conflicts;
 mod diff;
@@ -442,6 +443,9 @@ pub fn render(frame: &mut Frame, screen: &Screen) -> ScreenLayout {
     }
 
     layout.branch = render_status(frame, editor, mode, pending, git, status_area);
+    if let Some((words, shown)) = editor.command_completions() {
+        render_completions(frame, words, shown, status_area);
+    }
     if let Some((prompt, pattern)) = search_prompt {
         render_command_line(frame, prompt, pattern, message_area);
     } else if editor.mode() == Mode::Command {
@@ -501,6 +505,7 @@ pub fn render(frame: &mut Frame, screen: &Screen) -> ScreenLayout {
         Some(Popup::Branches(list)) => Some(branches::render(frame, list, frame.area())),
         Some(Popup::Conflicts(list)) => Some(conflicts::render(frame, list, frame.area())),
         Some(Popup::File(dialog)) => Some(file_dialog::render(frame, dialog, frame.area())),
+        Some(Popup::Commands(picker)) => Some(command_picker::render(frame, picker, frame.area())),
         None => layout.popup_rows,
     };
     if let Some(view) = merge {
@@ -979,6 +984,33 @@ fn with_style_on(
         spans.push(Span::styled(" ", style));
     }
     Line::from(spans)
+}
+
+/// What `<Tab>` goes through on the command line, over the status bar as Neovim's wildmenu
+/// draws it, the one shown marked; it starts late enough to show that one.
+fn render_completions(frame: &mut Frame, words: &[String], shown: Option<usize>, area: Rect) {
+    let width = |word: &String| word.chars().map(|c| char_width(c, 0)).sum::<usize>() + 2;
+    let mut first = 0;
+    if let Some(shown) = shown {
+        while words[first..=shown].iter().map(width).sum::<usize>() > area.width.into() {
+            first += 1;
+        }
+    }
+    let spans: Vec<Span> = words
+        .iter()
+        .enumerate()
+        .skip(first)
+        .map(|(index, word)| {
+            let style = if Some(index) == shown {
+                SELECTION_STYLE
+            } else {
+                Style::new()
+            };
+            Span::styled(format!(" {word} "), style)
+        })
+        .collect();
+    frame.render_widget(Clear, area);
+    frame.render_widget(Paragraph::new(Line::from(spans)).style(STATUS_STYLE), area);
 }
 
 /// A `:` command or `/` pattern being typed, with the cursor at its end.
@@ -2527,6 +2559,20 @@ cd",
         let rows = screen(&editor, 30, 5);
         assert!(rows[4].starts_with(":wq "), "{rows:#?}");
         assert!(rows[3].contains("COMMAND"), "{rows:#?}");
+    }
+
+    #[test]
+    fn tab_on_the_command_line_lists_the_matches_over_the_status_bar() {
+        let editor = editor_after(Buffer::from_text("a"), ":q<Tab><Tab>");
+        let rows = screen(&editor, 30, 5);
+        assert_eq!(rows[3].trim_end(), " qall  quit", "{rows:#?}");
+        assert!(rows[4].starts_with(":quit "), "{rows:#?}");
+        // a long list starts late enough to show the one chosen
+        let keys = format!(":{}", "<Tab>".repeat(5));
+        let editor = editor_after(Buffer::from_text("a"), &keys);
+        let rows = screen(&editor, 20, 5);
+        assert!(rows[3].contains(" copy "), "{rows:#?}");
+        assert!(rows[4].starts_with(":copy "), "{rows:#?}");
     }
 
     #[test]

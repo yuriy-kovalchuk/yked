@@ -45,7 +45,9 @@ pub fn run(buffers: Vec<Buffer>, project: Option<ProjectTree>) -> io::Result<()>
     }
     session = session.with_git();
     if let Some(home) = crate::recent::yked_home() {
-        session = session.with_recent_files(home.join("recent"));
+        session = session
+            .with_recent_files(home.join("recent"))
+            .with_prompt_history(home.join("history"));
     }
     let mut terminal = ratatui::init();
     // yked takes the mouse, so a drag selects inside one panel instead of across the screen;

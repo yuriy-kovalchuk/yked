@@ -176,6 +176,11 @@ impl FindInFiles {
         Some(relative.to_string_lossy().replace('\\', "/"))
     }
 
+    /// Whether the scope on is one file (`<Space>sb`) rather than a folder.
+    pub fn scope_is_file(&self) -> bool {
+        self.is_in_directory && self.directory.as_ref().is_some_and(|path| path.is_file())
+    }
+
     pub fn has_directory(&self) -> bool {
         self.directory.is_some()
     }

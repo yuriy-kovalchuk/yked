@@ -119,10 +119,12 @@ jobs:
             exit 1
           fi
 
-  # Each binary built natively on its own platform, in parallel with the gate, and run once:
-  # a PR proves every target still builds and starts, so a release is never the first to know.
+  # Each binary built natively on its own platform, once the gate and the grammar check pass
+  # (no runner time on binaries of a commit that fails them), and run once: a PR proves every
+  # target still builds and starts, so a release is never the first to know.
   build:
     name: ${{ matrix.target }}
+    needs: [gate, grammars]
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
     strategy:

@@ -1,3 +1,6 @@
+//! Where the cursor is: a `Position` in chars, and the `Cursor` that remembers the column it
+//! wanted so `j` / `k` return to it.
+
 /// A place in a buffer, counted in chars (not bytes, not screen columns). Orders by line, then column.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
 pub struct Position {

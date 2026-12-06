@@ -1,3 +1,7 @@
+//! What a key can ask for. `Action` is the editor's; the windows each have their own
+//! (`ProjectAction`, `PopupAction`, `CommitAction`, `GitAction`, `MergeAction`, `DiffAction`,
+//! `PreviewAction`).
+
 use crate::editor::Direction;
 use crate::git::remote::Operation;
 use crate::input::Key;

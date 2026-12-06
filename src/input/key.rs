@@ -1,3 +1,6 @@
+//! One key press. Built from a terminal event, written back as vim notation the tests type
+//! (`<C-r>`) and `:help` shows (`Ctrl+R`).
+
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 /// The keys vim notation names (`<Esc>`) that aren't a char or a function key.

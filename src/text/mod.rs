@@ -1,3 +1,5 @@
+//! The text: `Buffer` and `Position` / `Cursor`, plus the two helpers the UI shares.
+
 mod buffer;
 mod history;
 mod position;

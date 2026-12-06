@@ -1,3 +1,6 @@
+//! Every default key binding, one `bind_*` function per area. Adding a key: bind it here, then
+//! put it in `:help` (AGENTS.md section 4).
+
 use ratatui::crossterm::event::{KeyCode, KeyModifiers};
 
 use super::{BracketKind, FindKind, Mode, Motion, Operator, QuoteKind, TextObject, WordKind};

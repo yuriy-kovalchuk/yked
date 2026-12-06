@@ -1,3 +1,6 @@
+//! Scrolling: what stays visible around the cursor (`scrolloff`), `Ctrl+D` / `Ctrl+U` and
+//! `zz`, and keeping the cursor's column when a line moves sideways.
+
 use super::{Editor, Folds};
 use crate::action::Scroll;
 

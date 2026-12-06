@@ -1,3 +1,6 @@
+//! What a key sequence means in a mode: `Keymap` holds the `Binding`s, `lookup` resolves a
+//! sequence to one (or says it is unfinished).
+
 use std::collections::{HashMap, HashSet};
 
 use super::Key;

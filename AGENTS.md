@@ -21,10 +21,8 @@ Other documents:
 | File | What it holds |
 |---|---|
 | `README.md` | Supported platforms, prerequisites, build and install. Keep it that short. |
-| `PLAN.md` | What is left: open items per milestone. Remove an item when you finish it. |
-| `COMPLETED.md` | What is built, per milestone. Describe a feature there when you finish it. |
+| `PLAN.md` | What is left: open items per milestone. Remove an item when you finish it; a finished feature needs no other record (`CHANGELOG.md` and `git log` are it). |
 | `CHANGELOG.md` | What each release changed; its section is the release's notes. |
-| `RULES.md` | The `:help` rule (summarised in section 4 below). |
 | `AGENTS.md` | This file. |
 | `tutorial/` | A page that lists every key from `:help` with a box to tick once tried (`make tutorial`). Its list, `keys.js`, is made from `src/help.rs`. |
 
@@ -82,7 +80,9 @@ same change:**
 1. Open `src/help.rs`. Find the section a user would look in (titles: "Start here", "Moving
    the cursor (motions)", "Changing text", "Files and tabs", "Split windows", "Project tool
    window", "Commands (type : first)", ...). If none fits, add a new `Section`; its `modes`
-   lists the modes its keys work in (they show as badges after its title).
+   lists the modes its keys work in (they show as badges after its title). A feature that needs
+   more than its keys explained (the operator + motion grammar, say) gets a line in the
+   section's `intro`.
 2. Add or edit an `entry(&["keys", "other keys"], "what it does")`:
    - Write Ctrl keys spelled out: `Ctrl+R`; a key after one gets a space: `Ctrl+W v`
      (`Key::sequence_notation` writes them so). Alt likewise: `Alt+X`. Other keys in vim
@@ -141,43 +141,36 @@ a new session-only action goes in that arm.
 
 ### 5.2 Files
 
+Every source file says what it holds in its `//!` header — read that first. This table lists
+where **new** code goes, and what a file's own header cannot say (what draws it, what else
+follows it).
+
 | Path | What it does |
 |---|---|
-| `src/main.rs` | Arguments (`yked [FILE | FOLDER...]`), starts `app::run`. |
-| `src/app.rs` | Terminal setup, event loop, mouse event to `MouseTarget`. |
-| `src/session.rs` | Focus (editor / tree / popup), mouse handling, popups, `.` repeat, `:help`. |
-| `src/action.rs` | `Action`, `ProjectAction`, `PopupAction`: everything a key can do. |
-| `src/input/` | `Key`, `Keymap`, `Binding`, `Dispatcher`. |
 | `src/vim/bindings.rs` | **All default key bindings.** One `bind_*` function per area. |
-| `src/vim/ex.rs` | `:` commands: `ExCommand`, `parse`, `NAMES`. |
 | `src/vim/motion/`, `text_object/` (`argument.rs`: `ia` / `aa`; `if` / `ic` come from `SyntaxObject` in `src/syntax/mod.rs`), `operator.rs`, `search.rs`, `register.rs`, `indent.rs`, `comment.rs`, `number.rs`, `format.rs` | Vim logic (`comment.rs`: `gc`'s toggle; `number.rs`: `Ctrl+A`; `format.rs`: `=` and `gq`). |
-| `src/editor.rs` | `Editor`: mode, registers, search, `apply`, `:` command arms (`fn run`). |
-| `src/editor/document.rs` | `Document` (buffer + syntax) and `View` (cursor, scroll) of one tab. |
-| `src/editor/windows.rs` | Tabs, split windows, opening/closing files, quitting. |
+| `src/editor/windows.rs` | Tabs, split windows, opening/closing files, quitting — and the only way to switch tab or window (section 5.3). |
 | `src/editor/preview.rs` | A Markdown tab's preview (`View.preview`): its cursor, selection and copying; drawn by `src/ui/mod.rs` with pages from `src/ui/markdown.rs`. |
-| `src/editor/layout.rs` | The split tree and window rectangles. |
 | `src/editor/edit.rs`, `operate.rs`, `viewport.rs` | Editing, operators, scrolling (`Ctrl+D`, `zz`). |
 | `src/editor/command.rs`, `jumps.rs` | `:` ranges, `:42` and `:s`; the jump list (`Ctrl+O` / `Ctrl+I`, one per window). |
 | `src/editor/marks.rs`, `block.rs` | Marks (`m`, `'`, following edits); Visual block mode (`Ctrl+V`). |
 | `src/editor/folds.rs` | Folds (`za`, `zc`, `zM` ...): `Folds` (a view's closed folds) maps lines to screen rows; scrolling, `j` / `k`, drawing and clicks go through `row_of` / `line_at_row`. |
 | `src/editor/pairs.rs`, `jump_labels.rs` | Auto-pairs (mini.pairs); `s` / `S` jump labels (flash): while they show, the session sends every key to them. |
 | `src/recent.rs` | Recent files (`<Space>fr`) and `yked_home()` (`$YKED_HOME` or `~/.yked`), where yked keeps things between runs. |
-| `src/text/` | `Buffer` (rope, undo history, save), `Position`. |
-| `src/syntax/` | Tree-sitter highlighting; `language.rs` is the language list. |
+| `src/syntax/language.rs` | The language list (section 6.4). |
 | `src/project.rs` | Project tree model; `FileFilter`, what the tree and searches leave out (`H` / `I`). |
 | `src/commit.rs` | Commit dialog model (ticks, message, Amend, commit); drawn as a popup by `src/ui/commit.rs`. Its message box (`src/message_box.rs`) is a small `Editor` with its own `Dispatcher`, borrowing the main editor's registers for each key. |
 | `src/branches.rs` | Git Branches popup model (list, a branch's actions, name prompt, confirmations); hands a `Request` to the session, which runs it with `src/git/branch.rs`; drawn by `src/ui/branches.rs`. |
 | `src/conflicts.rs`, `src/merge_view.rs` | Conflicts dialog and three-pane merge window models (with `src/git/merge.rs`: regions, versions, accept, resolve, continue / abort); drawn by `src/ui/conflicts.rs` and `src/ui/merge.rs`. |
 | `src/git_panel.rs` | Git panel model (Branches / Log / Files panes, filter, the selected commit's details; `reload` keeps the selection), with `src/git/log.rs` (log, a commit's files and texts) and `src/git/graph.rs` (lane graph); drawn by `src/ui/git.rs`. Open over the editor while it or what it opened (diff, Commit dialog, popup) has focus. |
 | `src/diff_view.rs` | Side-by-side diff viewer model (rows, scrolling, `]c` jumps); drawn by `src/ui/diff.rs`, which also holds `code_line` (code in syntax colours over a background) and the diff colours. |
-| `src/git/` | Git through the installed `git` command: `run`, `status.rs` (porcelain v2 parser), `diff.rs` (gutter hunks, unified and side-by-side diffs, change blocks, `apply_blocks` for partial commits, all with `similar`), `commit` (through a temporary index), `blame.rs` (git blame at the last commit, following edits with a line diff), `branch.rs` (branch operations), `remote.rs` (Update Project / Push / Fetch as a background `Task`), `GitWatch` (file watcher + worker thread). Tests use `testing::git_repository` and `testing::git_repository_with_remote` (a bare remote and a second clone). |
-| `src/search.rs`, `find_in_files.rs`, `popup.rs` | Search Everywhere, Find/Replace in Files. |
+| `src/git/` | Git through the installed `git` command: `run` (how every command is built, and why), `GitWatch` (file watcher + worker thread), one file per operation. Tests use `testing::git_repository` and `testing::git_repository_with_remote` (a bare remote and a second clone). |
+| `src/graphics/` | Showing images in the terminal (the Markdown preview's pictures, kitty graphics protocol): `payload` (an image file's size and base64, cached), `protocol` (the escape sequences — the only place they are written), and the diff-based sync; the preview's image slots come from `src/ui/markdown.rs`. |
+| `src/search.rs`, `find_in_files.rs`, `popup.rs` | Search Everywhere, Find/Replace in Files, and the popup a query is typed in. |
 | `src/prompt_history.rs`, `command_picker.rs` | The `:` line's and the search prompt's history (`<Up>` / `<Down>`), and `<Space>sc`'s list of earlier commands (drawn by `src/ui/command_picker.rs`). |
 | `src/file_dialog.rs` | The Project tree's New / Rename / Delete dialogs (a `Popup`) and carrying them out on disk; drawn by `src/ui/file_dialog.rs`. |
 | `src/which_key.rs` | The leader's guide (which-key): short names for leader keys and groups (`LABELS`, `GROUPS`; name a new leader key there), the keys that can follow; drawn by `src/ui/which_key.rs`. |
-| `src/help.rs` | `:help` content and its tests. |
-| `src/ui/` | Drawing: `mod.rs` (windows, text, status), `tabs.rs`, `project.rs`, `search.rs`, `find.rs`, `help.rs`, `theme.rs` (colours), `icons.rs`, `markdown.rs` (the Markdown preview's page, cached per text and width), `start.rs` (the keys an empty window shows; update `HINTS` and its test if those keys change). |
-| `src/clipboard.rs` | System clipboard (pbcopy / wl-copy / xclip). |
+| `src/ui/` | Drawing: `mod.rs` (windows, text, status), one file per popup, `theme.rs` (colours), `icons.rs`, `markdown.rs` (the Markdown preview's page, cached per text and width), `start.rs` (the keys an empty window shows; update `HINTS` and its test if those keys change). |
 | `src/testing.rs` | Test helpers (section 7). |
 
 ### 5.3 Editor state you must know
@@ -223,7 +216,7 @@ Do the steps in order. After the last step, run `make check`.
 3. Bind it (section 6.1, steps 2 and 3).
 4. Tests: editor behaviour in the `tests` module of the file you changed; session behaviour in
    `src/session.rs` tests.
-5. `:help` (section 4). `COMPLETED.md`: describe it under the right milestone; remove it from `PLAN.md` if listed there.
+5. `:help` (section 4). Remove it from `PLAN.md` if it is listed there.
 
 ### 6.3 Add a `:` command
 
@@ -297,7 +290,6 @@ Example: adding Lua. Replace `lua` / `Lua` with your language.
    sure what name a rule gives, print `spans` once with `dbg!` and then write the assertion.
    `every_language_parses_and_its_rules_compile` already checks that the queries compile.
 8. Run `make check` and `make check-features` (must build with only `lang-lua` too).
-9. `COMPLETED.md`: note the language.
 
 ### 6.5 Add a file icon only
 
@@ -365,7 +357,7 @@ assert_eq!(editor.layout().windows().len(), 2);
 2. If you touched languages or features: `make check-features` passes.
 3. New/changed keys and `:` commands are in `src/help.rs`; new commands in `ex::NAMES`;
    `make tutorial-keys` run, so `tutorial/keys.js` lists them.
-4. `COMPLETED.md` (and `PLAN.md`) updated if a feature was finished.
+4. `PLAN.md`: the item removed if the feature was finished.
 5. Read your own diff (`git diff`): no debug prints, no unused code, no unrelated changes.
 6. Tell the user: what changed, which keys/commands, what you tested, anything skipped or
    uncertain. **Do not commit** unless they asked.

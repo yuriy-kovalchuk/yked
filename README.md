@@ -39,7 +39,8 @@ make uninstall  # removes it again
 ```
 
 Install somewhere else with `make install PREFIX=/usr/local`. Build with only some languages
-with `FEATURES=lang-rust,lang-go make build`.
+with `FEATURES=lang-rust,lang-go make build`; that replaces the whole default set, so a build
+leaves out whatever it does not name, images included.
 
 Then run `yked` (or `yked path/to/folder`) and press `F1` for every key and command.
 

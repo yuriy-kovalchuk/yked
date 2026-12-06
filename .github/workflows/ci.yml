@@ -182,7 +182,7 @@ jobs:
           bin=$(ls dist/yked-"$TARGET"-*)
           "$bin" --version
           if [ "$RUNNER_OS" = Linux ]; then
-            file "$bin" | tee /dev/stderr | grep -q 'statically linked'
+            file "$bin" | tee /dev/stderr | grep -Eq 'statically linked|static-pie linked'
           fi
 
       - name: Keep it for a release

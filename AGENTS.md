@@ -59,7 +59,7 @@ If `cargo` is not found, run `source ~/.cargo/env` first.
 | `make deny` | cargo-deny with `deny.toml`: advisories, licences (permissive only; a reviewed exception per crate otherwise), bans, crates.io only. Run after changing dependencies; CI runs it weekly and on each change to them. |
 | `make build` | Release build into `bin/yked`. |
 | `make run ARGS=path` | Build and open yked on `path`. |
-| `make tutorial` | Open the key tutorial in the browser (`tutorial/`); ticks go to `tutorial/progress.json`. |
+| `make tutorial` | Open the key tutorial in the browser (`tutorial/`); ticks are kept in `progress.json` there (not in git). |
 | `make tutorial-keys` | Write `tutorial/keys.js` again from `src/help.rs` (after any help change). |
 | `make grammars` | Pack the grammars in `grammars/grammars.toml` into `grammars/` (`GRAMMAR=nim` for one). Only after changing the lock file; needs network, zstd 1.6.0 exactly (`pack.py` refuses another: CI checks that packing again changes nothing) and a C compiler writing ELF. |
 | `make grammars-outdated` | Show which grammars have newer versions: nvim-treesitter's current pins and each repository's newest commit. Only reports. |

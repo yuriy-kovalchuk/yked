@@ -841,7 +841,7 @@ mod tests {
     fn rust_keywords_strings_and_comments() {
         let (buffer, syntax) = rust("fn main() {\n    let s = \"hi\"; // note\n}");
         let spans = syntax.highlights(&buffer, 0..3);
-        assert_eq!(name_at(&spans, 0, 0), Some("keyword"));
+        assert_eq!(name_at(&spans, 0, 0), Some("keyword.function"));
         assert_eq!(name_at(&spans, 0, 3), Some("function"));
         assert_eq!(name_at(&spans, 1, 4), Some("keyword"));
         assert_eq!(name_at(&spans, 1, 13), Some("string"));
@@ -893,8 +893,24 @@ mod tests {
         assert_eq!(name_at(&spans, 0, 0), Some("keyword"));
         assert_eq!(name_at(&spans, 0, 13), Some("keyword"));
         // the shell inside RUN is bash, from the grammar's injections
-        assert_eq!(name_at(&spans, 1, 4), Some("function"));
+        assert_eq!(name_at(&spans, 1, 4), Some("function.call"));
         assert_eq!(name_at(&spans, 2, 4), Some("property"));
+    }
+
+    #[test]
+    #[cfg(feature = "lang-typescript")]
+    fn tsx_elements_get_their_own_colours() {
+        let (buffer, syntax) = highlighted(
+            "x.tsx",
+            "function App() {\n  return <div><foo attr=\"1\" /><Bar /></div>;\n}",
+        );
+        let spans = syntax.highlights(&buffer, 0..3);
+        // from nvim-treesitter's jsx rules, which tsx inherits
+        assert_eq!(name_at(&spans, 1, 9), Some("tag.delimiter"));
+        assert_eq!(name_at(&spans, 1, 15), Some("tag.builtin"));
+        assert_eq!(name_at(&spans, 1, 19), Some("tag.attribute"));
+        // a capitalised name matches the later @tag rule, as in Neovim
+        assert_eq!(name_at(&spans, 1, 31), Some("tag"));
     }
 
     #[test]
@@ -920,12 +936,13 @@ mod tests {
         let text = "# Title\n\nSome **bold** and `code`.\n\n```rust\nfn main() {}\n```";
         let (buffer, syntax) = highlighted("x.md", text);
         let spans = syntax.highlights(&buffer, 0..buffer.line_count());
-        assert_eq!(name_at(&spans, 0, 2), Some("text.title"));
-        assert_eq!(name_at(&spans, 2, 7), Some("text.strong"));
-        assert_eq!(name_at(&spans, 2, 19), Some("text.literal"));
-        assert_eq!(name_at(&spans, 5, 0), Some("keyword"));
+        assert_eq!(name_at(&spans, 0, 2), Some("markup.heading.1"));
+        assert_eq!(name_at(&spans, 2, 7), Some("markup.strong"));
+        assert_eq!(name_at(&spans, 2, 19), Some("markup.raw"));
+        assert_eq!(name_at(&spans, 5, 0), Some("keyword.function"));
         assert_eq!(name_at(&spans, 5, 3), Some("function"));
-        assert_eq!(name_at(&spans, 5, 2), Some("none"));
+        // the space between them keeps the fence's own colour, the rust on top of it
+        assert_eq!(name_at(&spans, 5, 2), Some("markup.raw.block"));
     }
 
     #[test]
@@ -935,7 +952,7 @@ mod tests {
         let (buffer, syntax) = highlighted("x.html", text);
         let spans = syntax.highlights(&buffer, 0..3);
         assert_eq!(name_at(&spans, 0, 1), Some("tag"));
-        assert_eq!(name_at(&spans, 0, 3), Some("attribute"));
+        assert_eq!(name_at(&spans, 0, 3), Some("tag.attribute"));
         assert_eq!(name_at(&spans, 1, 8), Some("keyword"));
         assert_eq!(name_at(&spans, 2, 11), Some("property"));
     }
@@ -1035,7 +1052,7 @@ mod tests {
     fn json_keys_are_not_plain_strings() {
         let (buffer, syntax) = highlighted("x.json", "{\"a\": \"b\"}");
         let spans = syntax.highlights(&buffer, 0..1);
-        assert_eq!(name_at(&spans, 0, 1), Some("string.special.key"));
+        assert_eq!(name_at(&spans, 0, 1), Some("property"));
         assert_eq!(name_at(&spans, 0, 7), Some("string"));
     }
 
@@ -1043,7 +1060,7 @@ mod tests {
     fn css_properties_and_at_rules() {
         let (buffer, syntax) = highlighted("x.css", "@media screen { a { color: red; } }");
         let spans = syntax.highlights(&buffer, 0..1);
-        assert_eq!(name_at(&spans, 0, 0), Some("keyword"));
+        assert_eq!(name_at(&spans, 0, 0), Some("keyword.directive"));
         assert_eq!(name_at(&spans, 0, 20), Some("property"));
     }
 
@@ -1071,7 +1088,7 @@ mod tests {
         assert!(
             lines[1]
                 .iter()
-                .any(|(cols, name)| *cols == (5..7) && name == "keyword")
+                .any(|(cols, name)| *cols == (5..7) && name == "keyword.function")
         );
         assert!(highlight_text(Path::new("notes.txt"), "fn")[0].is_empty());
     }

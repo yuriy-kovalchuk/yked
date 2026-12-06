@@ -518,6 +518,11 @@ translated to regexes when the rules load), Vim's `\c` in `#match?`, `#has-ances
 `src/syntax/mod.rs`. Left: `#set! priority` (later rules winning approximates it), `#offset!`,
 and moving the 15 older languages (Nim already uses these rules).
 
+**Done (2026-12-06):** the older languages moved to these rules (Nim already used them). No
+`#offset!` was needed: the only rules using it are commented out or on `@conceal`, which yked
+does not draw; `#set! priority` stays approximated by later rules winning, and every query
+compiles and its language's highlighting tests pass.
+
 ### Phase 4: more languages
 
 Batches from section 3's table (most used first: C, C++, C#, Java, Kotlin, Ruby, PHP, Lua, SQL,

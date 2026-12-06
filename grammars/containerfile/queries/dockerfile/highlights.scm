@@ -34,49 +34,35 @@
   (image_digest
     "@" @punctuation.special))
 
-[
-  (double_quoted_string)
-  (single_quoted_string)
-  (json_string)
-] @string
-
-(heredoc_block) @string
+(double_quoted_string) @string
 
 [
   (heredoc_marker)
   (heredoc_end)
 ] @label
 
-(escape_sequence) @string.escape
+((heredoc_block
+  (heredoc_line) @string)
+  (#set! priority 90))
 
 (expansion
   [
     "$"
     "{"
     "}"
-  ] @punctuation.special
-)
-
-(expansion_operator) @operator
+  ] @punctuation.special)
 
 ((variable) @constant
-  (#match? @constant "^[A-Z][A-Z_0-9]*$"))
+  (#lua-match? @constant "^[A-Z][A-Z_0-9]*$"))
 
-(arg_pair
-  name: (unquoted_string) @property)
+(arg_instruction
+  .
+  (unquoted_string) @property)
 
-(env_pair
-  name: (unquoted_string) @property)
+(env_instruction
+  (env_pair
+    .
+    (unquoted_string) @property))
 
-(label_pair
-  key: (_) @property)
-
-(param
-  name: (_) @property)
-
-(mount_param
-  name: (_) @property)
-
-(mount_param_param) @property
-
-(expose_port) @number
+(expose_instruction
+  (expose_port) @number)

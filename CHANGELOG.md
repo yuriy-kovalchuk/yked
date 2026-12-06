@@ -76,6 +76,13 @@ refuses a tag with no section or an empty one rather than publishing notes nobod
 - **Grammars built in compressed**: every language's grammar is built into yked with its tables
   compressed and unpacked the first time the language is used, so 58 parsers fit in 16.5 MB
   (the 15 languages before took 15.6 MB).
+- **The older languages use LazyVim's highlighting rules**: Rust, Go, Python, JavaScript,
+  TypeScript, TSX, JSON, TOML, Bash, Markdown, HTML, CSS and Dockerfile are highlighted with
+  nvim-treesitter's rules — the ones LazyVim uses — instead of tree-sitter's own. Colours change
+  in places to match LazyVim: `fn` is `keyword.function`, JSON keys `property`, Markdown
+  headings, bold and code `markup.*`, HTML attributes `tag.attribute`, a Dockerfile RUN's shell
+  commands `function.call`. Dockerfile's grammar is now the one nvim-treesitter pins, so
+  Containerfile is coloured by it too.
 - **`n` / `N`** always search down / up, even after `?` or `#`, as in LazyVim.
 - **`gc`** leaves the cursor where Neovim does (`gcc`: the line's first non-blank).
 - **Visual `s` / `S`** are flash jumps now, as in LazyVim (`c` / `C` still change).

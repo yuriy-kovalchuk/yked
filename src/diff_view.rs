@@ -251,7 +251,11 @@ mod tests {
         assert_eq!(view.rows().len(), 2);
         let old = view.old_side(0).unwrap();
         assert_eq!((old.number, old.text), (1, "fn a() {}"));
-        assert!(old.highlights.iter().any(|(_, name)| name == "keyword"));
+        assert!(
+            old.highlights
+                .iter()
+                .any(|(_, name)| name == "keyword.function")
+        );
         assert_eq!(
             (old.changed.len(), old.changed[0].clone()),
             (1, 3..4),

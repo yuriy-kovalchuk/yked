@@ -22,16 +22,19 @@ revision = "a06c2e4415e9bc0346c6b86d401879ffb44058f7"
 sha256 = "879e8951ea2cc82455407e3eda0293319657ec53e83191e0fb5a67430d10d804"
 license = "MIT"
 parsers = ["."]
-queries = ["queries/highlights.scm"]
+queries = ["nvim-treesitter:runtime/queries/bash/highlights.scm"]
 
 [containerfile]
-# its newest commit
-url = "https://github.com/wharflab/tree-sitter-containerfile"
-revision = "49ad7af2aefffc5ac226995a8bea754f06ef7901"
-sha256 = "cc35bbd1827d5986ca69888ee2875fd02bb543682e58cfb91837337d14412494"
+# the revision nvim-treesitter pins; LazyVim colours Containerfile with this grammar too
+url = "https://github.com/camdencheek/tree-sitter-dockerfile"
+revision = "971acdd908568b4531b0ba28a445bf0bb720aba5"
+sha256 = "0263fd719ce93ea663847a49b501052c2b93853e33ffc5e8ddca3a739d7db246"
 license = "MIT"
 parsers = ["."]
-queries = ["queries/highlights.scm", "queries/injections.scm"]
+queries = [
+    "nvim-treesitter:runtime/queries/dockerfile/highlights.scm",
+    "nvim-treesitter:runtime/queries/dockerfile/injections.scm",
+]
 
 [css]
 # the source of the tree-sitter-css 0.25.0 crate
@@ -40,7 +43,7 @@ revision = "dda5cfc5722c429eaba1c910ca32c2c0c5bb1a3f"
 sha256 = "c47392e483feb9137d8f0acf9ca6e916b820122c260324454a9980c75c98c3c5"
 license = "MIT"
 parsers = ["."]
-queries = ["queries/highlights.scm"]
+queries = ["nvim-treesitter:runtime/queries/css/highlights.scm"]
 
 [go]
 # the revision nvim-treesitter pins
@@ -49,7 +52,7 @@ revision = "2346a3ab1bb3857b48b29d779a1ef9799a248cd7"
 sha256 = "94d08fc0f727a8dbe03203e2aaf1c5dc33a57e496b583049324eddc79769797b"
 license = "MIT"
 parsers = ["."]
-queries = ["queries/highlights.scm"]
+queries = ["nvim-treesitter:runtime/queries/go/highlights.scm"]
 
 [html]
 # the revision nvim-treesitter pins
@@ -58,7 +61,11 @@ revision = "73a3947324f6efddf9e17c0ea58d454843590cc0"
 sha256 = "892f6b732e08bcb90918a985fdee58d6a0fd7a90326af601a2536a5d477583fa"
 license = "MIT"
 parsers = ["."]
-queries = ["queries/highlights.scm", "queries/injections.scm"]
+queries = [
+    "nvim-treesitter:runtime/queries/html_tags/highlights.scm",
+    "nvim-treesitter:runtime/queries/html/highlights.scm",
+    "queries/injections.scm",
+]
 
 [javascript]
 # the revision nvim-treesitter pins
@@ -67,7 +74,11 @@ revision = "58404d8cf191d69f2674a8fd507bd5776f46cb11"
 sha256 = "f3e51e9f7b129f62a817551ae22a878dac5c18d71c456d5ad73e9c82d687f33d"
 license = "MIT"
 parsers = ["."]
-queries = ["queries/highlights.scm", "queries/highlights-jsx.scm"]
+queries = [
+    "nvim-treesitter:runtime/queries/ecma/highlights.scm",
+    "nvim-treesitter:runtime/queries/jsx/highlights.scm",
+    "nvim-treesitter:runtime/queries/javascript/highlights.scm",
+]
 
 [json]
 # the revision nvim-treesitter pins
@@ -76,7 +87,7 @@ revision = "254c42a6476413b776221e03982ac8ae159eeb72"
 sha256 = "5735ec109268bdc25eb67875b96bc891de1f405253a1d3f9528a504249b0f832"
 license = "MIT"
 parsers = ["."]
-queries = ["queries/highlights.scm"]
+queries = ["nvim-treesitter:runtime/queries/json/highlights.scm"]
 
 [make]
 # the revision nvim-treesitter pins
@@ -94,7 +105,12 @@ revision = "41ff24a6c775492c543b09228aeb98d1cd2b3a0f"
 sha256 = "9c668799d2969350ff957fa2ed5d2dc557432863193b166c8808a87615ec5596"
 license = "MIT"
 parsers = ["tree-sitter-markdown", "tree-sitter-markdown-inline"]
-queries = ["tree-sitter-markdown/queries/highlights.scm", "tree-sitter-markdown/queries/injections.scm", "tree-sitter-markdown-inline/queries/highlights.scm", "tree-sitter-markdown-inline/queries/injections.scm"]
+queries = [
+    "nvim-treesitter:runtime/queries/markdown/highlights.scm",
+    "tree-sitter-markdown/queries/injections.scm",
+    "nvim-treesitter:runtime/queries/markdown_inline/highlights.scm",
+    "tree-sitter-markdown-inline/queries/injections.scm",
+]
 
 [python]
 # the revision nvim-treesitter pins
@@ -103,7 +119,7 @@ revision = "v0.25.0"
 sha256 = "4609a3665a620e117acf795ff01b9e965880f81745f287a16336f4ca86cf270c"
 license = "MIT"
 parsers = ["."]
-queries = ["queries/highlights.scm"]
+queries = ["nvim-treesitter:runtime/queries/python/highlights.scm"]
 
 [rust]
 # the source of the tree-sitter-rust 0.24.2 crate (its tag v0.24.2: the commit the crate
@@ -113,7 +129,7 @@ revision = "77a3747266f4d621d0757825e6b11edcbf991ca5"
 sha256 = "dee82ddfd01bfc3a8ed201cc03b56448107d3217a4b3a7a8fc7fa6bc32b2405b"
 license = "MIT"
 parsers = ["."]
-queries = ["queries/highlights.scm"]
+queries = ["nvim-treesitter:runtime/queries/rust/highlights.scm"]
 
 [toml]
 # the source of the tree-sitter-toml-ng 0.7.0 crate
@@ -122,7 +138,7 @@ revision = "64b56832c2cffe41758f28e05c756a3a98d16f41"
 sha256 = "feeb2e1cf531588cdcfb9c57292620151a08597f18a98dad26cc17fd4b544dcb"
 license = "MIT"
 parsers = ["."]
-queries = ["queries/highlights.scm"]
+queries = ["nvim-treesitter:runtime/queries/toml/highlights.scm"]
 
 [typescript]
 # the revision nvim-treesitter pins
@@ -131,7 +147,11 @@ revision = "75b3874edb2dc714fb1fd77a32013d0f8699989f"
 sha256 = "96ce4d1b513767d414bcca408efd9b49879162cceecdbed79a88e8ad2184f385"
 license = "MIT"
 parsers = ["typescript", "tsx"]
-queries = ["queries/highlights.scm"]
+queries = [
+    "nvim-treesitter:runtime/queries/ecma/highlights.scm",
+    "nvim-treesitter:runtime/queries/typescript/highlights.scm",
+    "nvim-treesitter:runtime/queries/jsx/highlights.scm",
+]
 
 [yaml]
 # the revision nvim-treesitter pins

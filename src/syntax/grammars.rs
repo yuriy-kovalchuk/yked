@@ -159,9 +159,9 @@ grammar!(
     "lang-dockerfile",
     dockerfile,
     "containerfile/src",
-    tree_sitter_containerfile,
-    yked_tables_containerfile,
-    yked_tables_containerfile_count
+    tree_sitter_dockerfile,
+    yked_tables_dockerfile,
+    yked_tables_dockerfile_count
 );
 grammar!(
     "lang-make",

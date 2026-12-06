@@ -71,9 +71,11 @@ pub fn all() -> Vec<Language> {
             extensions: &["rs"],
             names: &[],
             grammar: super::grammars::rust,
-            highlights: &[include_str!("../../grammars/rust/queries/highlights.scm")],
+            highlights: &[include_str!(
+                "../../grammars/rust/queries/rust/highlights.scm"
+            )],
             injections: "",
-            later_rules_win: false,
+            later_rules_win: true,
             comment: "// %s",
         },
         #[cfg(feature = "lang-go")]
@@ -83,9 +85,9 @@ pub fn all() -> Vec<Language> {
             extensions: &["go"],
             names: &[],
             grammar: super::grammars::go,
-            highlights: &[include_str!("../../grammars/go/queries/highlights.scm")],
+            highlights: &[include_str!("../../grammars/go/queries/go/highlights.scm")],
             injections: "",
-            later_rules_win: false,
+            later_rules_win: true,
             comment: "// %s",
         },
         #[cfg(feature = "lang-python")]
@@ -95,9 +97,11 @@ pub fn all() -> Vec<Language> {
             extensions: &["py", "pyi"],
             names: &[],
             grammar: super::grammars::python,
-            highlights: &[include_str!("../../grammars/python/queries/highlights.scm")],
+            highlights: &[include_str!(
+                "../../grammars/python/queries/python/highlights.scm"
+            )],
             injections: "",
-            later_rules_win: false,
+            later_rules_win: true,
             comment: "# %s",
         },
         #[cfg(feature = "lang-javascript")]
@@ -108,11 +112,12 @@ pub fn all() -> Vec<Language> {
             names: &[],
             grammar: super::grammars::javascript,
             highlights: &[
-                include_str!("../../grammars/javascript/queries/highlights.scm"),
-                include_str!("../../grammars/javascript/queries/highlights-jsx.scm"),
+                include_str!("../../grammars/javascript/queries/ecma/highlights.scm"),
+                include_str!("../../grammars/javascript/queries/jsx/highlights.scm"),
+                include_str!("../../grammars/javascript/queries/javascript/highlights.scm"),
             ],
             injections: "",
-            later_rules_win: false,
+            later_rules_win: true,
             comment: "// %s",
         },
         #[cfg(feature = "lang-typescript")]
@@ -123,11 +128,11 @@ pub fn all() -> Vec<Language> {
             names: &[],
             grammar: super::grammars::typescript,
             highlights: &[
-                include_str!("../../grammars/typescript/queries/highlights.scm"),
-                include_str!("../../grammars/javascript/queries/highlights.scm"),
+                include_str!("../../grammars/typescript/queries/ecma/highlights.scm"),
+                include_str!("../../grammars/typescript/queries/typescript/highlights.scm"),
             ],
             injections: "",
-            later_rules_win: false,
+            later_rules_win: true,
             comment: "// %s",
         },
         #[cfg(feature = "lang-typescript")]
@@ -138,12 +143,12 @@ pub fn all() -> Vec<Language> {
             names: &[],
             grammar: super::grammars::tsx,
             highlights: &[
-                include_str!("../../grammars/typescript/queries/highlights.scm"),
-                include_str!("../../grammars/javascript/queries/highlights.scm"),
-                include_str!("../../grammars/javascript/queries/highlights-jsx.scm"),
+                include_str!("../../grammars/typescript/queries/ecma/highlights.scm"),
+                include_str!("../../grammars/typescript/queries/typescript/highlights.scm"),
+                include_str!("../../grammars/typescript/queries/jsx/highlights.scm"),
             ],
             injections: "",
-            later_rules_win: false,
+            later_rules_win: true,
             comment: "// %s",
         },
         #[cfg(feature = "lang-json")]
@@ -153,9 +158,11 @@ pub fn all() -> Vec<Language> {
             extensions: &["json"],
             names: &[],
             grammar: super::grammars::json,
-            highlights: &[include_str!("../../grammars/json/queries/highlights.scm")],
+            highlights: &[include_str!(
+                "../../grammars/json/queries/json/highlights.scm"
+            )],
             injections: "",
-            later_rules_win: false,
+            later_rules_win: true,
             comment: "",
         },
         #[cfg(feature = "lang-toml")]
@@ -167,9 +174,11 @@ pub fn all() -> Vec<Language> {
             extensions: &["toml"],
             names: &["cargo.lock", "poetry.lock", "uv.lock"],
             grammar: super::grammars::toml,
-            highlights: &[include_str!("../../grammars/toml/queries/highlights.scm")],
+            highlights: &[include_str!(
+                "../../grammars/toml/queries/toml/highlights.scm"
+            )],
             injections: "",
-            later_rules_win: false,
+            later_rules_win: true,
             comment: "# %s",
         },
         #[cfg(feature = "lang-bash")]
@@ -180,9 +189,11 @@ pub fn all() -> Vec<Language> {
             // LazyVim colours .env files as shell too
             names: &[".env"],
             grammar: super::grammars::bash,
-            highlights: &[include_str!("../../grammars/bash/queries/highlights.scm")],
+            highlights: &[include_str!(
+                "../../grammars/bash/queries/bash/highlights.scm"
+            )],
             injections: "",
-            later_rules_win: false,
+            later_rules_win: true,
             comment: "# %s",
         },
         #[cfg(feature = "lang-yaml")]
@@ -205,12 +216,12 @@ pub fn all() -> Vec<Language> {
             names: &[],
             grammar: super::grammars::markdown,
             highlights: &[include_str!(
-                "../../grammars/markdown/tree-sitter-markdown/queries/highlights.scm"
+                "../../grammars/markdown/queries/markdown/highlights.scm"
             )],
             injections: include_str!(
                 "../../grammars/markdown/tree-sitter-markdown/queries/injections.scm"
             ),
-            later_rules_win: false,
+            later_rules_win: true,
             comment: "<!-- %s -->",
         },
         // the text inside Markdown blocks (emphasis, `code`, links); only ever injected
@@ -222,12 +233,12 @@ pub fn all() -> Vec<Language> {
             names: &[],
             grammar: super::grammars::markdown_inline,
             highlights: &[include_str!(
-                "../../grammars/markdown/tree-sitter-markdown-inline/queries/highlights.scm"
+                "../../grammars/markdown/queries/markdown_inline/highlights.scm"
             )],
             injections: include_str!(
                 "../../grammars/markdown/tree-sitter-markdown-inline/queries/injections.scm"
             ),
-            later_rules_win: false,
+            later_rules_win: true,
             comment: "",
         },
         #[cfg(feature = "lang-html")]
@@ -237,9 +248,12 @@ pub fn all() -> Vec<Language> {
             extensions: &["html", "htm"],
             names: &[],
             grammar: super::grammars::html,
-            highlights: &[include_str!("../../grammars/html/queries/highlights.scm")],
+            highlights: &[
+                include_str!("../../grammars/html/queries/html_tags/highlights.scm"),
+                include_str!("../../grammars/html/queries/html/highlights.scm"),
+            ],
             injections: include_str!("../../grammars/html/queries/injections.scm"),
-            later_rules_win: false,
+            later_rules_win: true,
             comment: "<!-- %s -->",
         },
         #[cfg(feature = "lang-css")]
@@ -249,9 +263,11 @@ pub fn all() -> Vec<Language> {
             extensions: &["css"],
             names: &[],
             grammar: super::grammars::css,
-            highlights: &[include_str!("../../grammars/css/queries/highlights.scm")],
+            highlights: &[include_str!(
+                "../../grammars/css/queries/css/highlights.scm"
+            )],
             injections: "",
-            later_rules_win: false,
+            later_rules_win: true,
             comment: "/* %s */",
         },
         // Containerfile is Dockerfile's other name; one grammar covers both
@@ -263,10 +279,12 @@ pub fn all() -> Vec<Language> {
             names: &["dockerfile", "containerfile"],
             grammar: super::grammars::dockerfile,
             highlights: &[include_str!(
-                "../../grammars/containerfile/queries/highlights.scm"
+                "../../grammars/containerfile/queries/dockerfile/highlights.scm"
             )],
-            injections: include_str!("../../grammars/containerfile/queries/injections.scm"),
-            later_rules_win: false,
+            injections: include_str!(
+                "../../grammars/containerfile/queries/dockerfile/injections.scm"
+            ),
+            later_rules_win: true,
             comment: "# %s",
         },
         #[cfg(feature = "lang-make")]

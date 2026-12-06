@@ -9,9 +9,11 @@ licence, copied next to it.
 
 ## bash, containerfile, css, go, html, javascript, json, make, markdown, python, rust, toml, typescript, yaml
 
-MIT, each folder's `LICENSE` (containerfile also `LICENSE-MIT-CamdenCheek`), for the grammar and
-its own queries. The revisions are the ones the crates yked used before published
-(`grammars.toml` says which).
+MIT, each folder's `LICENSE`, for the grammar (containerfile's is Camden Cheek's, at the revision
+nvim-treesitter pins; the others are the ones the crates yked used before published —
+`grammars.toml` says which). Their highlight rules are nvim-treesitter's, unchanged, in
+`queries/<language>/`, under the Apache License 2.0: each folder's `queries/nvim-treesitter.LICENSE`
+— except make's and yaml's, which are the grammar repository's own.
 
 ## The languages added with nvim-treesitter's rules
 

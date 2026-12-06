@@ -5,9 +5,6 @@ start the next one until `make check` is green.
 
 ## M3: Syntax highlighting
 
-- More languages, compressed into the one binary: designed and measured in
-  `docs/compressed-grammars.md` (58 parsers packed; resume at its section 9, phase 3: LazyVim's highlight rules for the 15
-  older languages).
 - SQL highlighted inside strings (injections the grammars don't ship).
 
 ## M4: IDE shell
@@ -15,7 +12,6 @@ start the next one until `make check` is green.
 - Markdown preview: Mermaid blocks drawn as text behind a `mermaid` feature (a new dependency
   such as `mermansi` or `meraid`: ask first; not the AGPL `graphs-tui`), or our own renderer,
   sequence diagrams first.
-- `.` repeating a terminal paste (bracketed paste is not a recorded key).
 - → verify: a manual pass in Ghostty and one other terminal.
 
 ## M7: Git
@@ -40,15 +36,6 @@ start the next one until `make check` is green.
 
 - Settings and persistence for toggles and decisions.
 - Theme support.
-
-## Security and robustness
-
-- Ask before a link opens the browser (a click, `gx`, `<CR>` in the preview).
-- Trusted folders: git actions still run the repository's hooks, `.gitattributes` filters
-  and `core.sshCommand`; ask once per folder, or warn when the local config sets them.
-- The git watcher: skip ignored folders (`target/`) instead of watching everything, and
-  measure on a big repository.
-- Crash recovery: keep a recovery file per changed buffer and offer it on the next start.
 
 ## Blocked
 

@@ -60,6 +60,8 @@ refuses a tag with no section or an empty one rather than publishing notes nobod
   section.
 - **Git change keys**: `]H` / `[H` (the last / first change), `ih` (a change's lines, after an
   operator or in Visual mode), `<Space>ghp` (the diff at the change under the cursor).
+- **`.` repeats a terminal paste**: a pasted text has no keys to record, so `.` replays the
+  text itself, as it does the keys of a typed change.
 
 ### Changed
 

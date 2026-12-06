@@ -42,10 +42,12 @@ use crate::vim::{Mode, Range, TextObject, default_keymap};
 use crate::which_key::{self, Guide};
 
 /// The keys of a change, without its counts, and the count they came to (`2d3w` → `dw`, 6).
+/// A terminal paste has no keys: `pasted` holds its text, and `.` replays that instead.
 #[derive(Debug, Default, Clone, PartialEq)]
 struct Change {
     keys: Vec<Key>,
     count: Option<usize>,
+    pasted: Option<String>,
 }
 
 /// The rows a turn of the mouse wheel moves: up is back; None for other mouse events.
@@ -824,7 +826,20 @@ impl Session {
             | Mode::Visual
             | Mode::VisualLine
             | Mode::VisualBlock
-            | Mode::Command => self.editor.apply(&Action::Paste(text)),
+            | Mode::Command => {
+                let revision = self.editor.buffer().revision();
+                self.editor.apply(&Action::Paste(text.to_string()));
+                if self.editor.buffer().revision() != revision {
+                    self.last_change = Change {
+                        keys: Vec::new(),
+                        count: None,
+                        pasted: Some(text.to_string()),
+                    };
+                    // keys typed around the paste must not record a change over it
+                    self.recording.clear();
+                    self.recording_revision = self.editor.buffer().revision();
+                }
+            }
             Mode::CommitMessage => self.commit.message_box_mut().paste(&text),
             Mode::Popup => {
                 if let Some(popup) = &mut self.popup {
@@ -2915,6 +2930,10 @@ impl Session {
 
     /// Replays the last change; a count given to `.` replaces the change's own.
     fn repeat_change(&mut self, count: Option<usize>) {
+        if let Some(pasted) = &self.last_change.pasted {
+            self.editor.apply(&Action::Paste(pasted.clone()));
+            return;
+        }
         let count = count.or(self.last_change.count);
         let digits = count.map(|count| count.to_string()).unwrap_or_default();
         let keys: Vec<Key> = digits
@@ -3173,6 +3192,24 @@ mod tests {
         session.handle_key(Key::char(':'));
         session.paste("e x\n");
         assert_eq!(session.editor().command_line(), "e x");
+    }
+
+    #[test]
+    fn dot_repeats_a_terminal_paste() {
+        // the paste has no keys to record, so `.` replays its text instead
+        assert_eq!(
+            after_paste("|ab", "", "x", "."),
+            ("ax|xb".to_string(), Mode::Normal)
+        );
+        assert_eq!(
+            after_paste("|", "i", "ab", "<Esc>."),
+            ("aba|b".to_string(), Mode::Normal)
+        );
+        // a command line paste changes no buffer, so `.` has nothing to repeat
+        assert_eq!(
+            after_paste("|a", ":", "e w", "<Esc>."),
+            ("|a".to_string(), Mode::Normal)
+        );
     }
 
     #[test]
@@ -5851,21 +5888,24 @@ mod tests {
             split_counts(&record("2d3w", &[true, false, true, false])),
             Change {
                 keys: keys("dw"),
-                count: Some(6)
+                count: Some(6),
+                ..Change::default()
             }
         );
         assert_eq!(
             split_counts(&record("\"a12x", &[false, false, true, true, false])),
             Change {
                 keys: keys("\"ax"),
-                count: Some(12)
+                count: Some(12),
+                ..Change::default()
             }
         );
         assert_eq!(
             split_counts(&record("x", &[false])),
             Change {
                 keys: keys("x"),
-                count: None
+                count: None,
+                ..Change::default()
             }
         );
     }

@@ -25,7 +25,7 @@ const TAG: Color = Color::Rgb(0xe8, 0xbf, 0x6a);
 
 /// Highlight names (or their prefixes) and their style; the longest matching prefix wins,
 /// so `function.method` falls back to `function`.
-const STYLES: [(&str, Style); 24] = [
+const STYLES: [(&str, Style); 33] = [
     ("keyword", Style::new().fg(KEYWORD)),
     ("string", Style::new().fg(STRING)),
     ("string.special.key", Style::new().fg(FIELD)),
@@ -62,6 +62,23 @@ const STYLES: [(&str, Style); 24] = [
         Style::new().fg(NUMBER).add_modifier(Modifier::UNDERLINED),
     ),
     ("text.reference", Style::new().fg(FIELD)),
+    // the same, as nvim-treesitter's rules name them (commit messages, gitcommit, ...)
+    (
+        "markup.heading",
+        Style::new().fg(KEYWORD).add_modifier(Modifier::BOLD),
+    ),
+    ("markup.raw", Style::new().fg(STRING)),
+    ("markup.strong", Style::new().add_modifier(Modifier::BOLD)),
+    ("markup.italic", Style::new().add_modifier(Modifier::ITALIC)),
+    (
+        "markup.link.url",
+        Style::new().fg(NUMBER).add_modifier(Modifier::UNDERLINED),
+    ),
+    ("markup.link", Style::new().fg(FIELD)),
+    // diffs: the colours of git's added, deleted and changed files
+    ("diff.plus", Style::new().fg(Color::Rgb(0x62, 0x97, 0x55))),
+    ("diff.minus", Style::new().fg(Color::Rgb(0xd1, 0x67, 0x5a))),
+    ("diff.delta", Style::new().fg(NUMBER)),
     // plain text again inside something coloured (a code block's content)
     ("none", Style::reset()),
 ];

@@ -17,7 +17,7 @@ TARGETS := aarch64-apple-darwin aarch64-unknown-linux-musl x86_64-unknown-linux-
 # binary on a Mac instead (RELEASE_BUILD=build), where Apple's frameworks are at hand
 RELEASE_BUILD ?= zigbuild
 
-.PHONY: all setup build lint test check check-features cover fmt run install uninstall release bloat clean tutorial tutorial-keys
+.PHONY: all setup build lint test check check-features cover fmt run install uninstall release bloat clean tutorial tutorial-keys grammars grammars-test grammars-outdated grammars-bump
 
 all: build check
 
@@ -51,6 +51,25 @@ cover:
 
 fmt:
 	$(CARGO) fmt
+
+# packs the grammars in grammars/grammars.toml into grammars/ (docs/compressed-grammars.md);
+# GRAMMAR=nim packs one. Only after changing the lock file: builds use what is committed.
+GRAMMAR ?=
+grammars: grammars-test
+	python3 -I -B tools/grammars/pack.py $(GRAMMAR)
+
+grammars-test:
+	python3 -I -B -m unittest discover -s tools/grammars
+
+# which grammars have newer versions: nvim-treesitter's pins (what LazyVim uses) and each
+# repository's newest commit; only reports (network and git)
+grammars-outdated:
+	python3 -I -B tools/grammars/outdated.py
+
+# moves the grammars (GRAMMAR=nim: one) to nvim-treesitter's pins in the lock file; then
+# `make grammars` and `make check`
+grammars-bump:
+	python3 -I -B tools/grammars/outdated.py --bump $(GRAMMAR)
 
 # the key tutorial, opened in the browser; ticks are kept in tutorial/progress.json (not in
 # git); TUTORIAL_PORT picks another port

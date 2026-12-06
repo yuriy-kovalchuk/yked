@@ -2,6 +2,63 @@
 //! again incrementally; only the visible lines are queried for highlights. Parts written in
 //! another language (Markdown code fences, HTML `<script>`) are parsed on demand and drawn on top.
 
+#[cfg(any(
+    feature = "lang-rust",
+    feature = "lang-go",
+    feature = "lang-python",
+    feature = "lang-javascript",
+    feature = "lang-typescript",
+    feature = "lang-json",
+    feature = "lang-toml",
+    feature = "lang-bash",
+    feature = "lang-yaml",
+    feature = "lang-markdown",
+    feature = "lang-html",
+    feature = "lang-css",
+    feature = "lang-dockerfile",
+    feature = "lang-make",
+    feature = "lang-nim",
+    feature = "lang-c",
+    feature = "lang-cpp",
+    feature = "lang-csharp",
+    feature = "lang-java",
+    feature = "lang-kotlin",
+    feature = "lang-php",
+    feature = "lang-ruby",
+    feature = "lang-lua",
+    feature = "lang-scss",
+    feature = "lang-sql",
+    feature = "lang-cmake",
+    feature = "lang-zig",
+    feature = "lang-elixir",
+    feature = "lang-haskell",
+    feature = "lang-scala",
+    feature = "lang-dart",
+    feature = "lang-r",
+    feature = "lang-vue",
+    feature = "lang-svelte",
+    feature = "lang-graphql",
+    feature = "lang-terraform",
+    feature = "lang-nix",
+    feature = "lang-xml",
+    feature = "lang-diff",
+    feature = "lang-protobuf",
+    feature = "lang-gotmpl",
+    feature = "lang-jinja",
+    feature = "lang-ini",
+    feature = "lang-properties",
+    feature = "lang-sshconfig",
+    feature = "lang-git",
+    feature = "lang-nginx",
+    feature = "lang-starlark",
+    feature = "lang-just",
+    feature = "lang-hyprlang",
+    feature = "lang-editorconfig",
+    feature = "lang-jsonnet",
+    feature = "lang-json5",
+    feature = "lang-requirements",
+))]
+mod grammars;
 mod language;
 
 pub use language::Language;
@@ -13,7 +70,9 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use streaming_iterator::StreamingIterator;
-use tree_sitter::{InputEdit, Node, Parser, Point, Query, QueryCursor, Tree};
+use tree_sitter::{
+    InputEdit, Node, Parser, Point, Query, QueryCursor, QueryMatch, QueryPredicateArg, Tree,
+};
 
 use crate::text::{Buffer, Position, TextChange};
 
@@ -95,7 +154,7 @@ impl Grammar {
     fn new(language: Language) -> Result<Self, String> {
         let grammar = (language.grammar)();
         let compile = |rules: &str, what: &str| {
-            Query::new(&grammar, rules)
+            Query::new(&grammar, &lua_matches_as_regex(rules))
                 .map_err(|error| format!("{} {what}: {error}", language.name))
         };
         let highlights = compile(&language.highlights.concat(), "highlight rules")?;
@@ -110,6 +169,167 @@ impl Grammar {
             injections,
         })
     }
+}
+
+/// `rules` as tree-sitter checks them, for rules written for Neovim (nvim-treesitter's):
+/// `#lua-match?` / `#not-lua-match?` become `#match?` / `#not-match?`, their Lua patterns
+/// written as regexes, and a `#match?` in Vim's dialect (`\c`: ignore case) is written in the
+/// regex one. Other patterns are left as they are. A `#set!` on a capture (`@url url @url`,
+/// metadata for links), which tree-sitter refuses, is dropped.
+fn lua_matches_as_regex(rules: &str) -> String {
+    static SET_ON_CAPTURE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"\(#set!\s+@[^)]*\)").expect("a valid regex")
+    });
+    let rules = SET_ON_CAPTURE.replace_all(rules, "");
+    static PREDICATE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r#"#(not-)?(lua-)?match\?(\s+@[\w.]+\s+)"((?:[^"\\]|\\.)*)""#)
+            .expect("a valid regex")
+    });
+    PREDICATE
+        .replace_all(&rules, |found: &regex::Captures| {
+            let pattern = unescape(&found[4]);
+            let regex = if found.get(2).is_some() {
+                lua_pattern_as_regex(&pattern)
+            } else if pattern.contains("\\c") {
+                format!("(?i){}", pattern.replace("\\c", ""))
+            } else {
+                return found[0].to_string();
+            };
+            let regex = regex.replace('\\', "\\\\").replace('"', "\\\"");
+            let not = found.get(1).map_or("", |not| not.as_str());
+            format!("#{not}match?{}\"{regex}\"", &found[3])
+        })
+        .into_owned()
+}
+
+/// A query string's text: `\"` and `\\` become what they stand for.
+fn unescape(text: &str) -> String {
+    let mut out = String::new();
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        out.push(if c == '\\' {
+            chars.next().unwrap_or('\\')
+        } else {
+            c
+        });
+    }
+    out
+}
+
+/// A Lua pattern as the regex that matches the same: `%d` and the other classes become POSIX
+/// classes, `-` (the shortest repeat) `*?`, and `%` before anything else escapes it.
+fn lua_pattern_as_regex(pattern: &str) -> String {
+    let class = |letter: char| {
+        let name = match letter.to_ascii_lowercase() {
+            'a' => "alpha",
+            'c' => "cntrl",
+            'd' => "digit",
+            'g' => "graph",
+            'l' => "lower",
+            'p' => "punct",
+            's' => "space",
+            'u' => "upper",
+            'w' => "alnum",
+            'x' => "xdigit",
+            _ => return None,
+        };
+        let not = if letter.is_ascii_uppercase() { "^" } else { "" };
+        Some(format!("[:{not}{name}:]"))
+    };
+    let literal = |c: char| regex::escape(&c.to_string());
+    let mut out = String::new();
+    let mut chars = pattern.chars().peekable();
+    let mut in_set = false;
+    let mut first = true;
+    while let Some(c) = chars.next() {
+        match c {
+            '%' => {
+                let Some(next) = chars.next() else { break };
+                match class(next) {
+                    Some(class) if in_set => out.push_str(&class),
+                    Some(class) => out.push_str(&format!("[{class}]")),
+                    None => out.push_str(&literal(next)),
+                }
+            }
+            '[' if !in_set => {
+                in_set = true;
+                out.push('[');
+                if chars.peek() == Some(&'^') {
+                    chars.next();
+                    out.push('^');
+                }
+                // a `]` first in a set is the character itself
+                if chars.peek() == Some(&']') {
+                    chars.next();
+                    out.push_str("\\]");
+                }
+            }
+            ']' if in_set => {
+                in_set = false;
+                out.push(']');
+            }
+            // in a set, characters a regex reads as more than themselves
+            '\\' | '[' | '&' | '~' | '^' if in_set => out.push_str(&literal(c)),
+            _ if in_set => out.push(c),
+            '-' => out.push_str("*?"),
+            '^' if first => out.push('^'),
+            '$' if chars.peek().is_none() => out.push('$'),
+            '.' | '*' | '+' | '?' | '(' | ')' => out.push(c),
+            _ => out.push_str(&literal(c)),
+        }
+        first = false;
+    }
+    out
+}
+
+/// Whether `found` passes the checks on nodes nvim-treesitter's rules use and tree-sitter leaves
+/// to its caller: `#has-ancestor?` and `#has-parent?` (`@capture "kind" ...`), and their `not-`
+/// forms. Other checks it does not know let the match through.
+fn holds(query: &Query, found: &QueryMatch<'_, '_>) -> bool {
+    query
+        .general_predicates(found.pattern_index)
+        .iter()
+        .all(|predicate| {
+            let (negated, operator) = match predicate.operator.strip_prefix("not-") {
+                Some(operator) => (true, operator),
+                None => (false, &*predicate.operator),
+            };
+            let parent_only = match operator {
+                "has-ancestor?" => false,
+                "has-parent?" => true,
+                _ => return true,
+            };
+            let [QueryPredicateArg::Capture(index), kinds @ ..] = &*predicate.args else {
+                return true;
+            };
+            let is_one = |node: Node| {
+                kinds.iter().any(|kind| {
+                    matches!(kind, QueryPredicateArg::String(kind) if **kind == *node.kind())
+                })
+            };
+            found
+                .captures()
+                .iter()
+                .filter(|capture| capture.index == *index)
+                .all(|capture| {
+                    let mut above = capture.node.parent();
+                    let mut has = false;
+                    while let Some(node) = above {
+                        if is_one(node) {
+                            has = true;
+                            break;
+                        }
+                        above = if parent_only { None } else { node.parent() };
+                    }
+                    has != negated
+                })
+        })
+}
+
+/// Whether a capture is a colour: Neovim's rules also mark text for its spell checker
+/// (`@spell`, `@nospell`, `@conceal`) and name parts a rule only checks (`@_name`).
+fn draws(name: &str) -> bool {
+    !(name.starts_with('_') || matches!(name, "spell" | "nospell" | "conceal"))
 }
 
 /// A capture found while highlighting, before it becomes a span.
@@ -426,7 +646,14 @@ impl Syntax {
         let names = grammar.highlights.capture_names();
         let mut matches = cursor.matches(&grammar.highlights, root, text);
         while let Some(found_match) = matches.next() {
+            if !holds(&grammar.highlights, found_match) {
+                continue;
+            }
             for capture in found_match.captures() {
+                let name = names[capture.index as usize];
+                if !draws(name) {
+                    continue;
+                }
                 // sorting puts lower pattern numbers on top, so flip them when later rules win
                 let pattern = if grammar.language.later_rules_win {
                     usize::MAX - found_match.pattern_index
@@ -437,7 +664,7 @@ impl Syntax {
                     bytes: capture.node.byte_range(),
                     depth,
                     pattern,
-                    name: names[capture.index as usize],
+                    name,
                 });
             }
         }
@@ -498,6 +725,9 @@ fn injections(
     let mut matches = cursor.matches(query, root, text);
     let mut parts = Vec::new();
     while let Some(found_match) = matches.next() {
+        if !holds(query, found_match) {
+            continue;
+        }
         let named = |index| {
             found_match
                 .captures()
@@ -673,7 +903,15 @@ mod tests {
             let (buffer, syntax) = highlighted(file, "# a note\nCC = gcc\n");
             let spans = syntax.highlights(&buffer, 0..2);
             assert_eq!(name_at(&spans, 0, 0), Some("comment"), "{file}");
-            assert_eq!(name_at(&spans, 1, 5), Some("string"), "{file}");
+            // as LazyVim colours it since the grammar's rules moved to nvim-treesitter's style:
+            // the variable's name, not its value
+            assert_eq!(
+                name_at(&spans, 1, 0),
+                Some("string.special.symbol"),
+                "{file}"
+            );
+            assert_eq!(name_at(&spans, 1, 3), Some("operator"), "{file}");
+            assert_eq!(name_at(&spans, 1, 5), None, "{file}");
         }
     }
 
@@ -700,6 +938,87 @@ mod tests {
         assert_eq!(name_at(&spans, 0, 3), Some("attribute"));
         assert_eq!(name_at(&spans, 1, 8), Some("keyword"));
         assert_eq!(name_at(&spans, 2, 11), Some("property"));
+    }
+
+    #[test]
+    fn lua_patterns_become_the_regexes_that_match_the_same() {
+        let cases = [
+            ("^[A-Z][A-Z_0-9]*$", "^[A-Z][A-Z_0-9]*$"),
+            ("^%u", "^[[:upper:]]"),
+            ("^_?[%u][%u%d_]+$", "^_?[[:upper:]][[:upper:][:digit:]_]+$"),
+            ("^[-]?%d*%.%d*$", "^[-]?[[:digit:]]*\\.[[:digit:]]*$"),
+            ("%S+", "[[:^space:]]+"),
+            ("^a-b", "^a*?b"),
+            ("^[.]?[.]?[/]", "^[.]?[.]?[/]"),
+            ("{%%}|", "\\{%\\}\\|"),
+        ];
+        for (lua, regex) in cases {
+            assert_eq!(lua_pattern_as_regex(lua), regex, "{lua}");
+            regex::Regex::new(regex).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_lua_match_in_rules_becomes_a_match_tree_sitter_checks() {
+        let rules = r#"((identifier) @constant (#lua-match? @constant "^%u%.x"))
+((identifier) @variable (#not-lua-match? @variable "^\"q"))
+((identifier) @keyword (#match? @keyword "\\c^set$"))
+((identifier) @tag (#match? @tag "^\\.[a-z]"))
+((url) @link (#set! @link url @link))"#;
+        assert_eq!(
+            lua_matches_as_regex(rules),
+            r#"((identifier) @constant (#match? @constant "^[[:upper:]]\\.x"))
+((identifier) @variable (#not-match? @variable "^\"q"))
+((identifier) @keyword (#match? @keyword "(?i)^set$"))
+((identifier) @tag (#match? @tag "^\\.[a-z]"))
+((url) @link )"#
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "lang-rust")]
+    fn ancestor_and_parent_checks_keep_only_the_matches_they_describe() {
+        let mut parser = Parser::new();
+        let language = grammars::rust();
+        parser.set_language(&language).unwrap();
+        let source = "fn f() { let a = 1; }\nconst B: u8 = 2;\n";
+        let tree = parser.parse(source, None).unwrap();
+        let names = |check: &str| {
+            let rules = format!("((identifier) @x ({check} @x \"function_item\" \"block\"))");
+            let query = Query::new(&language, &rules).unwrap();
+            let mut cursor = QueryCursor::new();
+            let mut matches = cursor.matches(&query, tree.root_node(), source.as_bytes());
+            let mut names = Vec::new();
+            while let Some(found) = matches.next() {
+                if holds(&query, found) {
+                    names.extend(
+                        found
+                            .captures()
+                            .iter()
+                            .map(|c| &source[c.node.byte_range()]),
+                    );
+                }
+            }
+            names
+        };
+        // `f`'s parent is the function itself; `a`'s is a let, inside the function's block
+        assert_eq!(names("#has-ancestor?"), ["f", "a"]);
+        assert_eq!(names("#not-has-ancestor?"), ["B"]);
+        assert_eq!(names("#has-parent?"), ["f"]);
+        assert_eq!(names("#not-has-parent?"), ["a", "B"]);
+    }
+
+    #[test]
+    #[cfg(feature = "lang-nim")]
+    fn nim_keywords_strings_and_comments() {
+        let text = "proc greet(name: string) =\n  if name.len > 0: echo \"hi\" # say it";
+        let (buffer, syntax) = highlighted("x.nim", text);
+        let spans = syntax.highlights(&buffer, 0..2);
+        assert_eq!(name_at(&spans, 0, 0), Some("keyword.function"));
+        assert_eq!(name_at(&spans, 0, 5), Some("function"));
+        assert_eq!(name_at(&spans, 1, 2), Some("keyword.conditional"));
+        assert_eq!(name_at(&spans, 1, 24), Some("string"));
+        assert_eq!(name_at(&spans, 1, 29), Some("comment"));
     }
 
     #[test]
@@ -760,7 +1079,218 @@ mod tests {
     #[test]
     fn unknown_extensions_have_no_language() {
         assert!(Language::for_path(std::path::Path::new("notes.txt")).is_none());
-        assert!(Language::for_path(std::path::Path::new("Rakefile")).is_none());
+        assert!(Language::for_path(std::path::Path::new("Procfile")).is_none());
         assert!(Language::for_path(std::path::Path::new("notes")).is_none());
+    }
+
+    #[test]
+    fn the_languages_with_neovims_rules_colour_their_keywords_strings_and_comments() {
+        // (file, first line, column, name it gets): nvim-treesitter's rules, as LazyVim shows
+        let cases: &[(&str, &str, usize, &str)] = &[
+            #[cfg(feature = "lang-c")]
+            (
+                "x.c",
+                "int main(void) { return 0; } // hi",
+                17,
+                "keyword.return",
+            ),
+            #[cfg(feature = "lang-c")]
+            ("x.c", "int main(void) { return 0; } // hi", 29, "comment"),
+            #[cfg(feature = "lang-cpp")]
+            (
+                "x.cpp",
+                "class A { public: int x; }; // hi",
+                0,
+                "keyword.type",
+            ),
+            #[cfg(feature = "lang-cpp")]
+            ("x.cpp", "class A { public: int x; }; // hi", 28, "comment"),
+            #[cfg(feature = "lang-csharp")]
+            (
+                "x.cs",
+                "public class A { string s = \"hi\"; }",
+                28,
+                "string",
+            ),
+            #[cfg(feature = "lang-java")]
+            (
+                "x.java",
+                "public class A { String s = \"hi\"; }",
+                0,
+                "keyword.modifier",
+            ),
+            #[cfg(feature = "lang-kotlin")]
+            (
+                "x.kt",
+                "fun main() { val s = \"hi\" } // c",
+                0,
+                "keyword.function",
+            ),
+            #[cfg(feature = "lang-kotlin")]
+            ("x.kt", "fun main() { val s = \"hi\" } // c", 30, "comment"),
+            #[cfg(feature = "lang-php")]
+            (
+                "x.php",
+                "<?php function f() { return \"hi\"; }",
+                6,
+                "keyword.function",
+            ),
+            #[cfg(feature = "lang-ruby")]
+            ("x.rb", "def f; return \"hi\"; end # c", 14, "string"),
+            #[cfg(feature = "lang-ruby")]
+            ("Gemfile", "gem \"rails\" # c", 14, "comment"),
+            #[cfg(feature = "lang-lua")]
+            (
+                "x.lua",
+                "local function f() return \"hi\" end -- c",
+                6,
+                "keyword.function",
+            ),
+            #[cfg(feature = "lang-scss")]
+            ("x.scss", "$c: #fff; .a { color: $c; } // c", 0, "variable"),
+            #[cfg(feature = "lang-sql")]
+            (
+                "x.sql",
+                "SELECT name FROM users WHERE id = 1; -- c",
+                0,
+                "keyword",
+            ),
+            #[cfg(feature = "lang-cmake")]
+            ("CMakeLists.txt", "set(A \"hi\") # c", 0, "function.builtin"),
+            #[cfg(feature = "lang-cmake")]
+            ("CMakeLists.txt", "set(A \"hi\") # c", 12, "comment"),
+            #[cfg(feature = "lang-zig")]
+            (
+                "x.zig",
+                "const std = @import(\"std\"); // c",
+                12,
+                "keyword.import",
+            ),
+            #[cfg(feature = "lang-elixir")]
+            ("x.ex", "def f, do: \"hi\" # c", 0, "keyword.function"),
+            #[cfg(feature = "lang-haskell")]
+            ("x.hs", "main = putStrLn \"hi\" -- c", 21, "comment"),
+            #[cfg(feature = "lang-scala")]
+            ("x.scala", "object A { val s = \"hi\" }", 19, "string"),
+            #[cfg(feature = "lang-dart")]
+            ("x.dart", "void main() { var s = \"hi\"; }", 22, "string"),
+            #[cfg(feature = "lang-r")]
+            (
+                "x.R",
+                "f <- function(x) { \"hi\" } # c",
+                5,
+                "keyword.function",
+            ),
+            #[cfg(feature = "lang-vue")]
+            (
+                "x.vue",
+                "<template><div class=\"a\">hi</div></template>",
+                15,
+                "tag.attribute",
+            ),
+            // its <script> is JavaScript
+            #[cfg(all(feature = "lang-svelte", feature = "lang-javascript"))]
+            (
+                "x.svelte",
+                "<script>let a = 1;</script><p>{a}</p>",
+                8,
+                "keyword",
+            ),
+            #[cfg(feature = "lang-graphql")]
+            (
+                "x.graphql",
+                "query Q { user(id: \"1\") { name } }",
+                0,
+                "keyword",
+            ),
+            #[cfg(feature = "lang-terraform")]
+            (
+                "x.tf",
+                "resource \"aws_s3_bucket\" \"b\" { bucket = \"hi\" }",
+                0,
+                "keyword",
+            ),
+            #[cfg(feature = "lang-terraform")]
+            ("x.hcl", "a = \"hi\" # c", 4, "string"),
+            #[cfg(feature = "lang-nix")]
+            ("x.nix", "{ a = \"hi\"; } # c", 6, "string"),
+            #[cfg(feature = "lang-xml")]
+            ("x.xml", "<a href=\"hi\">t</a>", 3, "tag.attribute"),
+            #[cfg(feature = "lang-diff")]
+            ("x.diff", "+added", 1, "diff.plus"),
+            #[cfg(feature = "lang-protobuf")]
+            (
+                "x.proto",
+                "syntax = \"proto3\"; message A {}",
+                19,
+                "keyword.type",
+            ),
+            #[cfg(feature = "lang-gotmpl")]
+            ("x.tmpl", "{{ if .A }}hi{{ end }}", 3, "keyword.conditional"),
+            #[cfg(feature = "lang-jinja")]
+            (
+                "x.j2",
+                "{% if a %}{{ b }}{% endif %}",
+                3,
+                "keyword.conditional",
+            ),
+            #[cfg(feature = "lang-ini")]
+            ("x.ini", "[section]", 1, "markup.heading"),
+            #[cfg(feature = "lang-properties")]
+            ("x.properties", "a = hi", 0, "property"),
+            #[cfg(feature = "lang-sshconfig")]
+            ("ssh_config", "Host example", 0, "keyword"),
+            #[cfg(feature = "lang-git")]
+            (".gitconfig", "[user]", 1, "markup.heading"),
+            #[cfg(feature = "lang-git")]
+            ("COMMIT_EDITMSG", "fix: a thing", 5, "markup.heading"),
+            #[cfg(feature = "lang-git")]
+            (".gitignore", "*.o", 1, "string.special.path"),
+            #[cfg(feature = "lang-git")]
+            (".gitattributes", "*.png binary", 6, "variable.builtin"),
+            #[cfg(feature = "lang-git")]
+            ("git-rebase-todo", "pick abc123 msg", 0, "keyword"),
+            #[cfg(feature = "lang-nginx")]
+            ("nginx.conf", "server {\n    listen 80;\n}\n", 0, "keyword"),
+            #[cfg(feature = "lang-starlark")]
+            ("BUILD.bazel", "load(\"//a:b.bzl\", \"c\") # c", 5, "string"),
+            #[cfg(feature = "lang-just")]
+            ("justfile", "build: # c", 0, "function"),
+            #[cfg(feature = "lang-hyprlang")]
+            (
+                "hyprland.conf",
+                "monitor = DP-1, 1920x1080, 0x0, 1",
+                0,
+                "keyword",
+            ),
+            #[cfg(feature = "lang-editorconfig")]
+            (".editorconfig", "root = true", 0, "property"),
+            #[cfg(feature = "lang-jsonnet")]
+            ("x.jsonnet", "local a = \"hi\"; a // c", 0, "keyword"),
+            #[cfg(feature = "lang-json5")]
+            ("x.json5", "{ a: \"hi\" } // c", 12, "comment"),
+            #[cfg(feature = "lang-requirements")]
+            ("requirements.txt", "requests==2.31.0 # c", 17, "comment"),
+            #[cfg(feature = "lang-bash")]
+            (".env", "A=hi # c", 5, "comment"),
+        ];
+        for &(file, text, column, name) in cases {
+            let (buffer, syntax) = highlighted(file, text);
+            let spans = syntax.highlights(&buffer, 0..1);
+            assert_eq!(
+                name_at(&spans, 0, column),
+                Some(name),
+                "{file}: {text:?} at {column}"
+            );
+        }
+    }
+
+    #[test]
+    fn neovims_spell_and_private_captures_are_not_colours() {
+        assert!(!draws("spell"));
+        assert!(!draws("nospell"));
+        assert!(!draws("_function"));
+        assert!(draws("comment"));
+        assert!(draws("keyword.function"));
     }
 }

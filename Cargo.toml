@@ -15,55 +15,97 @@ pulldown-cmark = { version = "0.13.6", default-features = false }
 ratatui = "0.30.2"
 regex = "1.13.1"
 resvg = { version = "0.50.0", default-features = false, features = ["text", "system-fonts", "raster-images"], optional = true }
+# unpacks the zstd-compressed tables of the grammars in grammars/ (docs/compressed-grammars.md)
+ruzstd = { version = "0.9.1", default-features = false, features = ["std"], optional = true }
 # only \n breaks lines (no lone \r or unicode separators), matching vim and git
 ropey = { version = "1.6.1", default-features = false, features = ["simd"] }
 similar = "3.2.1"
 streaming-iterator = "0.1.9"
 tree-sitter = "0.27.2"
-tree-sitter-bash = { version = "0.25.1", optional = true }
-# Dockerfile and Containerfile are one grammar
-tree-sitter-containerfile = { version = "0.9.2", optional = true }
-tree-sitter-css = { version = "0.25.0", optional = true }
-tree-sitter-go = { version = "0.25.0", optional = true }
-tree-sitter-html = { version = "0.23.2", optional = true }
-tree-sitter-javascript = { version = "0.25.0", optional = true }
-tree-sitter-json = { version = "0.24.8", optional = true }
-tree-sitter-make = { version = "1.1.1", optional = true }
-tree-sitter-md = { version = "0.5.4", optional = true }
-tree-sitter-python = { version = "0.25.0", optional = true }
-tree-sitter-rust = { version = "0.24.2", optional = true }
-tree-sitter-toml-ng = { version = "0.7.0", optional = true }
-tree-sitter-typescript = { version = "0.23.2", optional = true }
-tree-sitter-yaml = { version = "0.7.2", optional = true }
+# turns the entry point of a grammar compiled from grammars/ into a tree_sitter::Language
+tree-sitter-language = "0.1.9"
 unicode-width = "0.2.3"
 
 [features]
 default = [
     "lang-rust", "lang-go", "lang-python", "lang-javascript", "lang-typescript", "lang-json",
     "lang-toml", "lang-bash", "lang-yaml", "lang-markdown", "lang-html", "lang-css",
-    "lang-dockerfile", "lang-make", "images", "svg",
+    "lang-dockerfile", "lang-make", "lang-nim",
+    "lang-c", "lang-cpp", "lang-csharp", "lang-java", "lang-kotlin", "lang-php",
+    "lang-ruby", "lang-lua", "lang-scss", "lang-sql", "lang-cmake", "lang-zig",
+    "lang-elixir", "lang-haskell", "lang-scala", "lang-dart", "lang-r", "lang-vue",
+    "lang-svelte", "lang-graphql", "lang-terraform", "lang-nix", "lang-xml", "lang-diff",
+    "lang-protobuf", "lang-gotmpl", "lang-jinja", "lang-ini", "lang-properties", "lang-sshconfig",
+    "lang-git", "lang-nginx", "lang-starlark", "lang-just", "lang-hyprlang", "lang-editorconfig",
+    "lang-jsonnet", "lang-json5", "lang-requirements",
+    "images", "svg",
 ]
-# one feature per language grammar; leave some out for a smaller binary
-lang-rust = ["dep:tree-sitter-rust"]
-lang-go = ["dep:tree-sitter-go"]
-lang-python = ["dep:tree-sitter-python"]
-lang-javascript = ["dep:tree-sitter-javascript"]
-# TypeScript highlighting builds on the JavaScript rules
-lang-typescript = ["dep:tree-sitter-typescript", "dep:tree-sitter-javascript"]
-lang-json = ["dep:tree-sitter-json"]
-lang-toml = ["dep:tree-sitter-toml-ng"]
-lang-bash = ["dep:tree-sitter-bash"]
-lang-yaml = ["dep:tree-sitter-yaml"]
-lang-markdown = ["dep:tree-sitter-md"]
-lang-html = ["dep:tree-sitter-html"]
-lang-css = ["dep:tree-sitter-css"]
-lang-dockerfile = ["dep:tree-sitter-containerfile"]
-lang-make = ["dep:tree-sitter-make"]
+# one feature per language: build.rs compiles its grammar from grammars/, whose tables are
+# unpacked with ruzstd; leave some out for a smaller binary
+lang-rust = ["dep:ruzstd"]
+lang-go = ["dep:ruzstd"]
+lang-python = ["dep:ruzstd"]
+lang-javascript = ["dep:ruzstd"]
+# TypeScript highlighting builds on the JavaScript rules (their query files are always there)
+lang-typescript = ["dep:ruzstd"]
+lang-json = ["dep:ruzstd"]
+lang-toml = ["dep:ruzstd"]
+lang-bash = ["dep:ruzstd"]
+lang-yaml = ["dep:ruzstd"]
+lang-markdown = ["dep:ruzstd"]
+lang-html = ["dep:ruzstd"]
+lang-css = ["dep:ruzstd"]
+lang-dockerfile = ["dep:ruzstd"]
+lang-make = ["dep:ruzstd"]
+lang-nim = ["dep:ruzstd"]
+lang-c = ["dep:ruzstd"]
+lang-cpp = ["dep:ruzstd"]
+lang-csharp = ["dep:ruzstd"]
+lang-java = ["dep:ruzstd"]
+lang-kotlin = ["dep:ruzstd"]
+lang-php = ["dep:ruzstd"]
+lang-ruby = ["dep:ruzstd"]
+lang-lua = ["dep:ruzstd"]
+lang-scss = ["dep:ruzstd"]
+lang-sql = ["dep:ruzstd"]
+lang-cmake = ["dep:ruzstd"]
+lang-zig = ["dep:ruzstd"]
+lang-elixir = ["dep:ruzstd"]
+lang-haskell = ["dep:ruzstd"]
+lang-scala = ["dep:ruzstd"]
+lang-dart = ["dep:ruzstd"]
+lang-r = ["dep:ruzstd"]
+lang-vue = ["dep:ruzstd"]
+lang-svelte = ["dep:ruzstd"]
+lang-graphql = ["dep:ruzstd"]
+lang-terraform = ["dep:ruzstd"]
+lang-nix = ["dep:ruzstd"]
+lang-xml = ["dep:ruzstd"]
+lang-diff = ["dep:ruzstd"]
+lang-protobuf = ["dep:ruzstd"]
+lang-gotmpl = ["dep:ruzstd"]
+lang-jinja = ["dep:ruzstd"]
+lang-ini = ["dep:ruzstd"]
+lang-properties = ["dep:ruzstd"]
+lang-sshconfig = ["dep:ruzstd"]
+lang-git = ["dep:ruzstd"]
+lang-nginx = ["dep:ruzstd"]
+lang-starlark = ["dep:ruzstd"]
+lang-just = ["dep:ruzstd"]
+lang-hyprlang = ["dep:ruzstd"]
+lang-editorconfig = ["dep:ruzstd"]
+lang-jsonnet = ["dep:ruzstd"]
+lang-json5 = ["dep:ruzstd"]
+lang-requirements = ["dep:ruzstd"]
 # showing files the terminal cannot decode itself (the kitty protocol carries PNG alone)
 images = ["dep:image"]
 # SVG, which is vector and so is rendered at the size it is shown; its <image> elements are
 # decoded by image
 svg = ["images", "dep:resvg"]
+
+[build-dependencies]
+# compiles the grammars in grammars/
+cc = "1.11.2"
 
 [profile.release]
 opt-level = 3

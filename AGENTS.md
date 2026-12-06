@@ -40,8 +40,8 @@ Other documents:
    `cargo clippy -D warnings` and all tests.
 6. **Minimal changes.** Only touch what the task needs. Do not reformat or "improve" other
    code. Do not add options nobody asked for. Remove code your change made unused.
-7. **No new dependencies** unless the user agrees. Exception: a `tree-sitter-*` grammar crate
-   when adding a language (section 6.4).
+7. **No new dependencies** unless the user agrees. Exception: a grammar added to
+   `grammars/grammars.toml` when adding a language (section 6.4).
 8. **Never touch the user's real clipboard, files or Neovim data** in experiments. Tests use
    `FakeClipboard` and temp folders (`std::env::temp_dir()`), and delete those folders at the end.
 
@@ -59,6 +59,9 @@ If `cargo` is not found, run `source ~/.cargo/env` first.
 | `make run ARGS=path` | Build and open yked on `path`. |
 | `make tutorial` | Open the key tutorial in the browser (`tutorial/`); ticks go to `tutorial/progress.json`. |
 | `make tutorial-keys` | Write `tutorial/keys.js` again from `src/help.rs` (after any help change). |
+| `make grammars` | Pack the grammars in `grammars/grammars.toml` into `grammars/` (`GRAMMAR=nim` for one). Only after changing the lock file; needs network, `zstd` and a C compiler writing ELF. |
+| `make grammars-outdated` | Show which grammars have newer versions: nvim-treesitter's current pins and each repository's newest commit. Only reports. |
+| `make grammars-bump` | Move the grammars (`GRAMMAR=go` for one) to nvim-treesitter's pins in `grammars/grammars.toml`; then `make grammars` and `make check` (section 6.8). |
 | `FEATURES=lang-rust,lang-go make build` | Build with only some languages. |
 
 ### Releasing
@@ -158,6 +161,7 @@ follows it).
 | `src/editor/pairs.rs`, `jump_labels.rs` | Auto-pairs (mini.pairs); `s` / `S` jump labels (flash): while they show, the session sends every key to them. |
 | `src/recent.rs` | Recent files (`<Space>fr`) and `yked_home()` (`$YKED_HOME` or `~/.yked`), where yked keeps things between runs. |
 | `src/syntax/language.rs` | The language list (section 6.4). |
+| `grammars/`, `tools/grammars/` | Grammars yked compiles itself, their tables compressed (`docs/compressed-grammars.md`); `build.rs` compiles them, `src/syntax/grammars.rs` unpacks them. Never edit them by hand: change `grammars/grammars.toml` and run `make grammars`. |
 | `src/project.rs` | Project tree model; `FileFilter`, what the tree and searches leave out (`H` / `I`). |
 | `src/commit.rs` | Commit dialog model (ticks, message, Amend, commit); drawn as a popup by `src/ui/commit.rs`. Its message box (`src/message_box.rs`) is a small `Editor` with its own `Dispatcher`, borrowing the main editor's registers for each key. |
 | `src/branches.rs` | Git Branches popup model (list, a branch's actions, name prompt, confirmations); hands a `Request` to the session, which runs it with `src/git/branch.rs`; drawn by `src/ui/branches.rs`. |
@@ -233,52 +237,73 @@ Do the steps in order. After the last step, run `make check`.
 
 ### 6.4 Add syntax highlighting for a language
 
-Example: adding Lua. Replace `lua` / `Lua` with your language.
+Example: adding Lua. Replace `lua` / `Lua` with your language. Grammars are not crates: they
+are packed into `grammars/` with their tables compressed (`docs/compressed-grammars.md`), so a
+language costs a tenth of what its crate would. yked stays one binary: never load a grammar at
+runtime.
 
-1. Find the grammar crate on crates.io: usually `tree-sitter-lua`. It must work with the
-   `tree-sitter` version in `Cargo.toml` (0.27). Check its dependencies on crates.io.
-2. `Cargo.toml`:
-   - In `[dependencies]` (keep alphabetical order):
-     `tree-sitter-lua = { version = "X.Y.Z", optional = true }`
-   - In `[features]`: `lang-lua = ["dep:tree-sitter-lua"]`
-   - Add `"lang-lua"` to the `default` list.
-3. Run `cargo build`. Then find the names the crate exports:
-   `grep -n "pub const" ~/.cargo/registry/src/*/tree-sitter-lua-*/bindings/rust/lib.rs`
-   You need the language (usually `LANGUAGE`) and the highlight query (usually
-   `HIGHLIGHTS_QUERY`, sometimes `HIGHLIGHT_QUERY`). Note an injections query if there is one.
-4. `src/syntax/language.rs`, in `all()`, add (alphabetical order is not required; put it at
-   the end):
+1. Find the grammar nvim-treesitter uses (LazyVim's): its entry in
+   `lua/nvim-treesitter/parsers.lua` gives `url`, `revision` and `location`. If it says
+   `generate = true` (the repository has no generated `parser.c`), stop and ask the user. Its queries
+   are in nvim-treesitter's `runtime/queries/lua/`.
+2. `grammars/grammars.toml`: add an entry (the file's header explains the fields), with
+   `sha256 = ""`:
+   ```toml
+   [lua]
+   url = "https://github.com/tree-sitter-grammars/tree-sitter-lua"
+   revision = "<from parsers.lua>"
+   sha256 = ""
+   license = "MIT"
+   parsers = ["."]
+   queries = ["nvim-treesitter:runtime/queries/lua/highlights.scm"]
+   ```
+   Run `make grammars GRAMMAR=lua`; it refuses and prints the archive's sha256: put it in, and
+   run it again. It writes `grammars/lua/`. If it refuses for another reason, stop and ask.
+   Add the grammar's licence to `grammars/LICENSES.md`.
+3. `Cargo.toml`, `[features]`: `lang-lua = ["dep:ruzstd"]`, and `"lang-lua"` in `default`.
+4. `build.rs`: `("lua", "lua/src")` in `GRAMMARS` (the folder holding `parser.c`), and increase
+   the array length. `src/syntax/grammars.rs`: a line like the others; the names come from
+   `grammars/lua/src/parser.c` (`tree_sitter_lua`, `yked_tables_lua`):
+   ```rust
+   grammar!("lang-lua", lua, "lua/src", tree_sitter_lua, yked_tables_lua, yked_tables_lua_count);
+   ```
+   Add the feature to the `any(...)` before `mod grammars;` in `src/syntax/mod.rs`.
+5. `src/syntax/language.rs`, in `all()`, add (put it at the end):
    ```rust
    #[cfg(feature = "lang-lua")]
    Language {
        name: "Lua",
        aliases: &[],
        extensions: &["lua"],
-       grammar: || tree_sitter_lua::LANGUAGE.into(),
-       highlights: &[tree_sitter_lua::HIGHLIGHTS_QUERY],
+       names: &[],
+       grammar: super::grammars::lua,
+       highlights: &[include_str!("../../grammars/lua/queries/highlights.scm")],
        injections: "",
-       later_rules_win: false,
+       later_rules_win: true,
        comment: "-- %s",
    },
    ```
    - `aliases`: other names used after a Markdown code fence (```` ```sh ````).
-   - `injections`: the crate's injections query, or `""`.
+   - `names`: whole file names (`Makefile`), lowercase.
+   - `injections`: an injections query file, or `""`.
    - `comment`: how `gc` comments a line, as Neovim's `commentstring` for the language
      (`-- %s`, `<!-- %s -->`); `""` if it has no comments.
-   - `later_rules_win`: `true` only if the crate's queries were written for Neovim
-     (nvim-treesitter style, where the last matching rule wins). If highlighting looks wrong
-     (e.g. everything is one colour), try flipping it.
-   - If the crate has no highlight query, stop and ask the user.
-5. Highlight names: `src/ui/theme.rs` `STYLES` maps names (`keyword`, `string`, `function`,
+   - `later_rules_win`: `true` for nvim-treesitter's queries (the last matching rule wins;
+     yked translates their `#lua-match?` and Vim `\c` regexes and checks `#has-ancestor?` /
+     `#has-parent?`, see `src/syntax/mod.rs`);
+     `false` for a grammar's own queries written for tree-sitter's highlighter. If
+     highlighting looks wrong (e.g. everything is one colour), try flipping it.
+6. Highlight names: `src/ui/theme.rs` `STYLES` maps names (`keyword`, `string`, `function`,
    `property`, ...) to colours; the longest prefix wins. Only add a new name there if the
    language uses a name that is not covered and the user wants it coloured. Increase the array
    length if you do.
-6. Icon: `src/ui/icons.rs`, add `("lua", Icon("\u{e620}", Color::Rgb(0x51, 0xa0, 0xcf)))` to
+7. Icon: `src/ui/icons.rs`, add `("lua", Icon("\u{e620}", Color::Rgb(0x51, 0xa0, 0xcf)))` to
    `BY_EXTENSION` (Nerd Font glyph code, colour of the language logo) and increase the array
    length.
-7. Test in `src/syntax/mod.rs` tests, like `yaml_keys_are_properties_and_values_strings`:
+8. Test in `src/syntax/mod.rs` tests, like `nim_keywords_strings_and_comments`:
    ```rust
    #[test]
+   #[cfg(feature = "lang-lua")]
    fn lua_keywords_and_strings() {
        let (buffer, syntax) = highlighted("x.lua", "local s = \"hi\"");
        let spans = syntax.highlights(&buffer, 0..1);
@@ -289,7 +314,7 @@ Example: adding Lua. Replace `lua` / `Lua` with your language.
    `name_at(&spans, line, col)` gives the highlight name at a char (0-based). If you are not
    sure what name a rule gives, print `spans` once with `dbg!` and then write the assertion.
    `every_language_parses_and_its_rules_compile` already checks that the queries compile.
-8. Run `make check` and `make check-features` (must build with only `lang-lua` too).
+9. Run `make check` and `make check-features` (must build with only `lang-lua` too).
 
 ### 6.5 Add a file icon only
 
@@ -321,6 +346,33 @@ Example: adding Lua. Replace `lua` / `Lua` with your language.
   `MouseTarget`. If you draw something clickable, record it there.
 - Test drawing with ratatui's `TestBackend`: see `screen()` and `layout_of()` in
   `src/ui/mod.rs` tests.
+
+### 6.8 Check grammars for updates and bump them
+
+Grammars are not crates, so nothing warns when one moves on: check now and then, and before a
+release. yked follows nvim-treesitter's pins (what LazyVim uses).
+
+1. **Check:** `make grammars-outdated`. One row per grammar: `pinned` (the lock file),
+   `nvim-treesitter` (what it pins today), `newest` (the repository's newest commit); `=` means
+   the pinned one. It changes nothing.
+2. **Bump:** `make grammars-bump` (all) or `make grammars-bump GRAMMAR=go` (one). It rewrites
+   each moved entry of `grammars/grammars.toml` (revision, sha256; the repository too when
+   nvim-treesitter moved the grammar) and prints where each went and why:
+   - nvim-treesitter pins it: to that pin;
+   - nvim-treesitter uses another grammar for the language or does not have it: to the newest
+     commit;
+   - nvim-treesitter's rules (`[query-sources.nvim-treesitter]`): to its newest commit.
+3. **Pack:** `make grammars`. If it refuses one, read why; never edit `grammars/` by hand.
+4. **Test:** `make check`.
+   - A rule naming a node the grammar no longer has fails
+     `every_language_parses_and_its_rules_compile`.
+   - A highlighting test that fails means the colours changed: check the new ones against
+     LazyVim before changing the test, and tell the user.
+   - A repository that rewrote its own rules in nvim-treesitter's style (`@spell`,
+     `@keyword.function`) needs `later_rules_win: true` in `src/syntax/language.rs`.
+5. **Look:** open a file of each bumped language (`make run ARGS=file`).
+6. **Record:** a line in `CHANGELOG.md` (`### Changed`) naming the bumped languages, and the
+   licences in `grammars/LICENSES.md` if a repository changed.
 
 ## 7. Writing tests
 

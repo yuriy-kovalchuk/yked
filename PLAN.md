@@ -5,7 +5,9 @@ start the next one until `make check` is green.
 
 ## M3: Syntax highlighting
 
-- More languages.
+- More languages, compressed into the one binary: designed and measured in
+  `docs/compressed-grammars.md` (58 parsers packed; resume at its section 9, phase 3: LazyVim's highlight rules for the 15
+  older languages).
 - SQL highlighted inside strings (injections the grammars don't ship).
 
 ## M4: IDE shell

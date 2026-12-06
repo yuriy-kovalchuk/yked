@@ -16,6 +16,14 @@ refuses a tag with no section or an empty one rather than publishing notes nobod
   `ZZ` `ZQ`, `Ctrl+^`, `gf`, `gx`.
 - **Window keys**: `Ctrl+W x`, `Ctrl+W r` / `R`, `Ctrl+W H J K L`, `Ctrl+W _` / `|`.
 - **Show whitespace**: `<Space>uW` draws spaces as faint `·` and tabs as `→`; again hides them.
+- **Nim highlighting** (`.nim`, `.nims`, `.nimble`), with LazyVim's rules.
+- **40 more languages highlighted, with LazyVim's rules**: C, C++, C#, Java, Kotlin, PHP, Ruby,
+  Lua, SQL, Dart, Scala, Zig, Elixir, Haskell, R, SCSS, Vue, Svelte, XML, GraphQL, HCL,
+  Terraform, Protobuf, CMake, Nix, diffs, Go templates, Jinja, INI, `.properties`, SSH config,
+  git's config, commit message, ignore, attributes and rebase files, nginx, Starlark (Bazel),
+  `justfile`, Hyprland's config, `.editorconfig`, Jsonnet, JSON5, `requirements.txt`; `.env`
+  files as shell.
+
 - **Macros**: `q{reg}` records, `@{reg}` plays (with a count), `@@` plays the last one again.
 - **Flash jumps**: `s` labels matches of what you type, `S` labels the code around the cursor.
 - **Insert-mode keys**: `Ctrl+W`, `Ctrl+U`, `Ctrl+R {reg}`, `Ctrl+O {command}`.
@@ -55,6 +63,14 @@ refuses a tag with no section or an empty one rather than publishing notes nobod
 
 ### Changed
 
+- **Grammars bumped to nvim-treesitter's pins** (`make grammars-outdated`, `make grammars-bump`):
+  Go, HTML, JavaScript, JSON, Make, Python, TypeScript, YAML, Dockerfile, and the newly added C,
+  C#, Kotlin, PHP, SQL, CMake, Elixir, Scala, Dart, Nix, Protobuf, Jinja, `.gitattributes` and
+  Starlark, with nvim-treesitter's newest rules. Make now colours a variable's name rather than
+  its value, as LazyVim does.
+- **Grammars built in compressed**: every language's grammar is built into yked with its tables
+  compressed and unpacked the first time the language is used, so 58 parsers fit in 16.5 MB
+  (the 15 languages before took 15.6 MB).
 - **`n` / `N`** always search down / up, even after `?` or `#`, as in LazyVim.
 - **`gc`** leaves the cursor where Neovim does (`gcc`: the line's first non-blank).
 - **Visual `s` / `S`** are flash jumps now, as in LazyVim (`c` / `C` still change).

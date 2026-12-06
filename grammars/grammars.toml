@@ -1,0 +1,615 @@
+# Where every grammar in this folder comes from. `make grammars` (tools/grammars/pack.py)
+# downloads each one at its revision, checks the archive's sha256, and packs it into
+# grammars/<name>/ (docs/compressed-grammars.md). Leave sha256 empty for a new entry: the tool
+# prints the archive's.
+#
+#   url, revision, sha256   the repository and the commit; GitHub's archive of it
+#   license                 the grammar's licence (grammars/LICENSES.md)
+#   parsers                 the folders holding src/parser.c ("." for the top)
+#   queries                 files to copy: a path in the repository, or "source:path" for one
+#                           in [query-sources.source], copied to queries/<its folder>/<file>
+#                           (nvim-treesitter's: queries/<language>/highlights.scm)
+
+[query-sources.nvim-treesitter]
+url = "https://github.com/nvim-treesitter/nvim-treesitter"
+revision = "5cd21b87616e532f40c0dea11ec35b42e3301d17"
+sha256 = "59e7199093e46ba283cfabc53551c9235c77a3028faecd24226c41e18c18ff52"
+
+[bash]
+# the source of the tree-sitter-bash 0.25.1 crate
+url = "https://github.com/tree-sitter/tree-sitter-bash"
+revision = "a06c2e4415e9bc0346c6b86d401879ffb44058f7"
+sha256 = "879e8951ea2cc82455407e3eda0293319657ec53e83191e0fb5a67430d10d804"
+license = "MIT"
+parsers = ["."]
+queries = ["queries/highlights.scm"]
+
+[containerfile]
+# its newest commit
+url = "https://github.com/wharflab/tree-sitter-containerfile"
+revision = "49ad7af2aefffc5ac226995a8bea754f06ef7901"
+sha256 = "cc35bbd1827d5986ca69888ee2875fd02bb543682e58cfb91837337d14412494"
+license = "MIT"
+parsers = ["."]
+queries = ["queries/highlights.scm", "queries/injections.scm"]
+
+[css]
+# the source of the tree-sitter-css 0.25.0 crate
+url = "https://github.com/tree-sitter/tree-sitter-css"
+revision = "dda5cfc5722c429eaba1c910ca32c2c0c5bb1a3f"
+sha256 = "c47392e483feb9137d8f0acf9ca6e916b820122c260324454a9980c75c98c3c5"
+license = "MIT"
+parsers = ["."]
+queries = ["queries/highlights.scm"]
+
+[go]
+# the revision nvim-treesitter pins
+url = "https://github.com/tree-sitter/tree-sitter-go"
+revision = "2346a3ab1bb3857b48b29d779a1ef9799a248cd7"
+sha256 = "94d08fc0f727a8dbe03203e2aaf1c5dc33a57e496b583049324eddc79769797b"
+license = "MIT"
+parsers = ["."]
+queries = ["queries/highlights.scm"]
+
+[html]
+# the revision nvim-treesitter pins
+url = "https://github.com/tree-sitter/tree-sitter-html"
+revision = "73a3947324f6efddf9e17c0ea58d454843590cc0"
+sha256 = "892f6b732e08bcb90918a985fdee58d6a0fd7a90326af601a2536a5d477583fa"
+license = "MIT"
+parsers = ["."]
+queries = ["queries/highlights.scm", "queries/injections.scm"]
+
+[javascript]
+# the revision nvim-treesitter pins
+url = "https://github.com/tree-sitter/tree-sitter-javascript"
+revision = "58404d8cf191d69f2674a8fd507bd5776f46cb11"
+sha256 = "f3e51e9f7b129f62a817551ae22a878dac5c18d71c456d5ad73e9c82d687f33d"
+license = "MIT"
+parsers = ["."]
+queries = ["queries/highlights.scm", "queries/highlights-jsx.scm"]
+
+[json]
+# the revision nvim-treesitter pins
+url = "https://github.com/tree-sitter/tree-sitter-json"
+revision = "254c42a6476413b776221e03982ac8ae159eeb72"
+sha256 = "5735ec109268bdc25eb67875b96bc891de1f405253a1d3f9528a504249b0f832"
+license = "MIT"
+parsers = ["."]
+queries = ["queries/highlights.scm"]
+
+[make]
+# the revision nvim-treesitter pins
+url = "https://github.com/tree-sitter-grammars/tree-sitter-make"
+revision = "70613f3d812cbabbd7f38d104d60a409c4008b43"
+sha256 = "bd60f6d2950086ba5d1d81e0890fc3e4e71e4d276b58b8cc1e1e95c9609ce331"
+license = "MIT"
+parsers = ["."]
+queries = ["queries/highlights.scm"]
+
+[markdown]
+# the source of the tree-sitter-md 0.5.4 crate
+url = "https://github.com/tree-sitter-grammars/tree-sitter-markdown"
+revision = "41ff24a6c775492c543b09228aeb98d1cd2b3a0f"
+sha256 = "9c668799d2969350ff957fa2ed5d2dc557432863193b166c8808a87615ec5596"
+license = "MIT"
+parsers = ["tree-sitter-markdown", "tree-sitter-markdown-inline"]
+queries = ["tree-sitter-markdown/queries/highlights.scm", "tree-sitter-markdown/queries/injections.scm", "tree-sitter-markdown-inline/queries/highlights.scm", "tree-sitter-markdown-inline/queries/injections.scm"]
+
+[python]
+# the revision nvim-treesitter pins
+url = "https://github.com/tree-sitter/tree-sitter-python"
+revision = "v0.25.0"
+sha256 = "4609a3665a620e117acf795ff01b9e965880f81745f287a16336f4ca86cf270c"
+license = "MIT"
+parsers = ["."]
+queries = ["queries/highlights.scm"]
+
+[rust]
+# the source of the tree-sitter-rust 0.24.2 crate (its tag v0.24.2: the commit the crate
+# records is not on GitHub)
+url = "https://github.com/tree-sitter/tree-sitter-rust"
+revision = "77a3747266f4d621d0757825e6b11edcbf991ca5"
+sha256 = "dee82ddfd01bfc3a8ed201cc03b56448107d3217a4b3a7a8fc7fa6bc32b2405b"
+license = "MIT"
+parsers = ["."]
+queries = ["queries/highlights.scm"]
+
+[toml]
+# the source of the tree-sitter-toml-ng 0.7.0 crate
+url = "https://github.com/tree-sitter-grammars/tree-sitter-toml"
+revision = "64b56832c2cffe41758f28e05c756a3a98d16f41"
+sha256 = "feeb2e1cf531588cdcfb9c57292620151a08597f18a98dad26cc17fd4b544dcb"
+license = "MIT"
+parsers = ["."]
+queries = ["queries/highlights.scm"]
+
+[typescript]
+# the revision nvim-treesitter pins
+url = "https://github.com/tree-sitter/tree-sitter-typescript"
+revision = "75b3874edb2dc714fb1fd77a32013d0f8699989f"
+sha256 = "96ce4d1b513767d414bcca408efd9b49879162cceecdbed79a88e8ad2184f385"
+license = "MIT"
+parsers = ["typescript", "tsx"]
+queries = ["queries/highlights.scm"]
+
+[yaml]
+# the revision nvim-treesitter pins
+url = "https://github.com/tree-sitter-grammars/tree-sitter-yaml"
+revision = "a1c4812a73ec5e089de8e441fdea3a921e8d5079"
+sha256 = "6548cd059983e8073dfa39f102641f71d045b37f3a05b7ebd799ad17df8471d1"
+license = "MIT"
+parsers = ["."]
+queries = ["queries/highlights.scm"]
+
+[nim]
+# the revision nvim-treesitter pins; its rules are the ones LazyVim shows
+url = "https://github.com/alaviss/tree-sitter-nim"
+revision = "ac72ba30d16edf0be021588a9301ede4accd6cf4"
+sha256 = "1655d76ede042037340cec9c2d39ddb6c9fb0f1b52019e02b785ad541af72926"
+license = "MPL-2.0"
+parsers = ["."]
+queries = ["nvim-treesitter:runtime/queries/nim/highlights.scm"]
+
+[c]
+# the revision nvim-treesitter pins
+url = "https://github.com/tree-sitter-grammars/tree-sitter-c"
+revision = "f3202ac4f1041e0b0a2b908147d5dd0e951da7b1"
+sha256 = "c7a0d2fa561da7c9ae7a4d8b705a059ed0c855eccddef3badcabb9004b094380"
+license = "MIT"
+parsers = ["."]
+queries = [
+    "nvim-treesitter:runtime/queries/c/highlights.scm",
+]
+[cpp]
+# the revision nvim-treesitter pins
+url = "https://github.com/tree-sitter/tree-sitter-cpp"
+revision = "c009222808634c1014f82438d4883753516a2c24"
+sha256 = "6c6efaf024f5c02fee0403e4e2373346eeadc40828587bcfad9351df2f0a7986"
+license = "MIT"
+parsers = ["."]
+queries = [
+    "nvim-treesitter:runtime/queries/c/highlights.scm",
+    "nvim-treesitter:runtime/queries/cpp/highlights.scm",
+]
+[c_sharp]
+# the revision nvim-treesitter pins
+url = "https://github.com/tree-sitter/tree-sitter-c-sharp"
+revision = "v0.24.0"
+sha256 = "207d4fa4132dcb4503ba9efce808d3c42d60126910ef092a68eb41291fc1c9b2"
+license = "MIT"
+parsers = ["."]
+queries = [
+    "nvim-treesitter:runtime/queries/c_sharp/highlights.scm",
+]
+[java]
+# the revision nvim-treesitter pins
+url = "https://github.com/tree-sitter/tree-sitter-java"
+revision = "e10607b45ff745f5f876bfa3e94fbcc6b44bdc11"
+sha256 = "95a46b6b7b545b48cd6c3a0d5b1014fed271a63a71164cdc4382d9d441e3609f"
+license = "MIT"
+parsers = ["."]
+queries = [
+    "nvim-treesitter:runtime/queries/java/highlights.scm",
+]
+[kotlin]
+# the revision nvim-treesitter pins
+url = "https://github.com/fwcd/tree-sitter-kotlin"
+revision = "d6af96d2e23ef0a8ff5ab512864378cf08fba311"
+sha256 = "8be2036317c39784f3a93a62c79be76f21b9f5222deeb1a498896d2a75702939"
+license = "MIT"
+parsers = ["."]
+queries = [
+    "nvim-treesitter:runtime/queries/kotlin/highlights.scm",
+]
+[php]
+# the revision nvim-treesitter pins
+url = "https://github.com/tree-sitter/tree-sitter-php"
+revision = "c1e13490bd656b8869cd47e6f74997ed46750a08"
+sha256 = "86ac20308ba775d977494b9546a74f991a1821f10946643efc820702bb2313d3"
+license = "MIT"
+parsers = ["php"]
+queries = [
+    "nvim-treesitter:runtime/queries/php_only/highlights.scm",
+    "nvim-treesitter:runtime/queries/php/highlights.scm",
+]
+[ruby]
+# the revision nvim-treesitter pins
+url = "https://github.com/tree-sitter/tree-sitter-ruby"
+revision = "ad907a69da0c8a4f7a943a7fe012712208da6dee"
+sha256 = "f7aa2408f1b39922f85add38cacd60b59828a8222c609a240f08779d46d079d9"
+license = "MIT"
+parsers = ["."]
+queries = [
+    "nvim-treesitter:runtime/queries/ruby/highlights.scm",
+]
+[lua]
+# the revision nvim-treesitter pins
+url = "https://github.com/tree-sitter-grammars/tree-sitter-lua"
+revision = "10fe0054734eec83049514ea2e718b2a56acd0c9"
+sha256 = "82c3ca5808de02addd9c7fb5275d89260c6557019aa6e40ca52c0595bf1d33cd"
+license = "MIT"
+parsers = ["."]
+queries = [
+    "nvim-treesitter:runtime/queries/lua/highlights.scm",
+]
+[scss]
+# the revision nvim-treesitter pins
+url = "https://github.com/serenadeai/tree-sitter-scss"
+revision = "c478c6868648eff49eb04a4df90d703dc45b312a"
+sha256 = "d2178b5ba07e1fea9be0dd2d2c4c083805cc19678362e619144505e14f61dfa2"
+license = "MIT"
+parsers = ["."]
+queries = [
+    "nvim-treesitter:runtime/queries/css/highlights.scm",
+    "nvim-treesitter:runtime/queries/scss/highlights.scm",
+]
+[sql]
+# the revision nvim-treesitter pins
+url = "https://github.com/derekstride/tree-sitter-sql"
+revision = "2d088525f3f986108d969dab526a0d7129281e24"
+sha256 = "83eda1513d7568d6ea301af98150646b80eca47f79811cef6c4b909c80ddec66"
+license = "MIT"
+parsers = ["."]
+queries = [
+    "nvim-treesitter:runtime/queries/sql/highlights.scm",
+]
+[cmake]
+# the revision nvim-treesitter pins
+url = "https://github.com/uyha/tree-sitter-cmake"
+revision = "a3ec2b2144daf7132e7ee824d8cab9610523d10f"
+sha256 = "06abc122b27af1a04fc4269705ec9c296c0457a796ecd7177f66deff5574432e"
+license = "MIT"
+parsers = ["."]
+queries = [
+    "nvim-treesitter:runtime/queries/cmake/highlights.scm",
+]
+[zig]
+# the revision nvim-treesitter pins
+url = "https://github.com/tree-sitter-grammars/tree-sitter-zig"
+revision = "6479aa13f32f701c383083d8b28360ebd682fb7d"
+sha256 = "34b338658c7548ea7e723b9a74a18bba76d16bf453bc4a9deb13f2f507f4e725"
+license = "MIT"
+parsers = ["."]
+queries = [
+    "nvim-treesitter:runtime/queries/zig/highlights.scm",
+]
+[elixir]
+# the revision nvim-treesitter pins
+url = "https://github.com/elixir-lang/tree-sitter-elixir"
+revision = "549a016863d32733e3ec0e6d47a05d8f8076d2d6"
+sha256 = "cd8a376b79178f70b653e28b72d32a5edf3e74eddcd2e873075164ed6aadc6f9"
+license = "Apache-2.0"
+parsers = ["."]
+queries = [
+    "nvim-treesitter:runtime/queries/elixir/highlights.scm",
+]
+[haskell]
+# the revision nvim-treesitter pins
+url = "https://github.com/tree-sitter-grammars/tree-sitter-haskell"
+revision = "98aedbd2d6947a168ba3ba3755d70b0cb6b78395"
+sha256 = "9ec2e94f66cf6923cfe07b55eef534b22f55f9fa2e8284e699dbc564949ccde2"
+license = "MIT"
+parsers = ["."]
+queries = [
+    "nvim-treesitter:runtime/queries/haskell/highlights.scm",
+]
+[scala]
+# the revision nvim-treesitter pins
+url = "https://github.com/tree-sitter/tree-sitter-scala"
+revision = "5bcbc364dd22214a2b7266da7fb9f8150846845a"
+sha256 = "3c730f33c92928f0c0a9f031123a311aa1b10131c46ab1170da746b7fac523e0"
+license = "MIT"
+parsers = ["."]
+queries = [
+    "nvim-treesitter:runtime/queries/scala/highlights.scm",
+]
+[dart]
+# the revision nvim-treesitter pins
+url = "https://github.com/UserNobody14/tree-sitter-dart"
+revision = "0038280b774b65c1b89ba7fec50624d8baed9fe1"
+sha256 = "7d9f51b4ff20756a21935ce69a2386e6db1e2fda325835d41790e745270e0db8"
+license = "MIT"
+parsers = ["."]
+queries = [
+    "nvim-treesitter:runtime/queries/dart/highlights.scm",
+]
+[r]
+# the revision nvim-treesitter pins
+url = "https://github.com/r-lib/tree-sitter-r"
+revision = "58a22794466c0fc15b0d3b40531db751593721e8"
+sha256 = "642b13978f724c78f067e6b17edd8ffff223c48e8ea09776324e1f4e8e75ca1c"
+license = "MIT"
+parsers = ["."]
+queries = [
+    "nvim-treesitter:runtime/queries/r/highlights.scm",
+]
+[vue]
+# the revision nvim-treesitter pins
+url = "https://github.com/tree-sitter-grammars/tree-sitter-vue"
+revision = "ce8011a414fdf8091f4e4071752efc376f4afb08"
+sha256 = "e62913c5709ed1e68616bb85aedb2641a0c35c6b6709986ab71487d54b16ad0d"
+license = "MIT"
+parsers = ["."]
+queries = [
+    "nvim-treesitter:runtime/queries/html_tags/highlights.scm",
+    "nvim-treesitter:runtime/queries/vue/highlights.scm",
+    "nvim-treesitter:runtime/queries/html_tags/injections.scm",
+    "nvim-treesitter:runtime/queries/vue/injections.scm",
+]
+[svelte]
+# the revision nvim-treesitter pins
+url = "https://github.com/tree-sitter-grammars/tree-sitter-svelte"
+revision = "ae5199db47757f785e43a14b332118a5474de1a2"
+sha256 = "67e2a0009296351fe8ded076ecaed386ddd1d6d91e30689a2db17fd90dbe11a9"
+license = "MIT"
+parsers = ["."]
+queries = [
+    "nvim-treesitter:runtime/queries/html_tags/highlights.scm",
+    "nvim-treesitter:runtime/queries/html/highlights.scm",
+    "nvim-treesitter:runtime/queries/svelte/highlights.scm",
+    "nvim-treesitter:runtime/queries/html_tags/injections.scm",
+    "nvim-treesitter:runtime/queries/svelte/injections.scm",
+]
+[graphql]
+# the revision nvim-treesitter pins
+url = "https://github.com/bkegley/tree-sitter-graphql"
+revision = "5e66e961eee421786bdda8495ed1db045e06b5fe"
+sha256 = "ff542fddb51b1f1c110bb36fa16703d2212eeae0c0d12a2e1bf813c5f5db9507"
+license = "MIT"
+parsers = ["."]
+queries = [
+    "nvim-treesitter:runtime/queries/graphql/highlights.scm",
+]
+[hcl]
+# the revision nvim-treesitter pins
+url = "https://github.com/tree-sitter-grammars/tree-sitter-hcl"
+revision = "64ad62785d442eb4d45df3a1764962dafd5bc98b"
+sha256 = "b71a0efe45b2aef5e91410d8d4ce15d107be47bc1f729752efae53c60d2d1158"
+license = "Apache-2.0"
+parsers = [".", "dialects/terraform"]
+queries = [
+    "nvim-treesitter:runtime/queries/hcl/highlights.scm",
+    "nvim-treesitter:runtime/queries/terraform/highlights.scm",
+]
+[nix]
+# the revision nvim-treesitter pins
+url = "https://github.com/nix-community/tree-sitter-nix"
+revision = "5c5a01a977ff641f8a239fa543a0e1ef2b0c5511"
+sha256 = "960d1159178771e2646a155e8af684e563e27b817dbca06795a51220b9d21e0a"
+license = "MIT"
+parsers = ["."]
+queries = [
+    "nvim-treesitter:runtime/queries/nix/highlights.scm",
+]
+[xml]
+# the revision nvim-treesitter pins
+url = "https://github.com/tree-sitter-grammars/tree-sitter-xml"
+revision = "5000ae8f22d11fbe93939b05c1e37cf21117162d"
+sha256 = "1b7611ba3f2af55768acfbfbaf2fd2eb404ba61b14a85056d4f8d8326fc55146"
+license = "MIT"
+parsers = ["xml"]
+queries = [
+    "nvim-treesitter:runtime/queries/xml/highlights.scm",
+]
+[diff]
+# the revision nvim-treesitter pins
+url = "https://github.com/tree-sitter-grammars/tree-sitter-diff"
+revision = "ada384ac7bfc1307f32de474620120add29998fb"
+sha256 = "e11ccb2f6a5bd966170ccba7d160d832e002e64006a101d7339137795158e73b"
+license = "MIT"
+parsers = ["."]
+queries = [
+    "nvim-treesitter:runtime/queries/diff/highlights.scm",
+]
+[proto]
+# the revision nvim-treesitter pins
+url = "https://github.com/coder3101/tree-sitter-proto"
+revision = "68a898a1715f1b0fce0d21ae6d1f4e24c60fcb2c"
+sha256 = "75aa3942dcb27b17a5eeba0e580a39f5057bcc803e9d6f51ff304d48d6e9e6c8"
+license = "MIT"
+parsers = ["."]
+queries = [
+    "nvim-treesitter:runtime/queries/proto/highlights.scm",
+]
+
+[gotmpl]
+# the revision nvim-treesitter pins (its dialects/helm is left out until yked can tell a Helm
+# chart's templates by their folder)
+url = "https://github.com/ngalaiko/tree-sitter-go-template"
+revision = "06b2fd2ac32a7be71cdcf925eeeb868a68e2acde"
+sha256 = "aa5091511e7f01851d6ac0bd1521b36bb02d322e4ff5bf300999c0cb96a83280"
+license = "MIT"
+parsers = ["."]
+queries = [
+    "nvim-treesitter:runtime/queries/gotmpl/highlights.scm",
+]
+
+[jinja]
+# the revision nvim-treesitter pins
+url = "https://github.com/cathaysia/tree-sitter-jinja"
+revision = "v0.13.1"
+sha256 = "3f74ade8eb9dfa6750938abdc8f532913479da107085ef6f1ca946711c428314"
+license = "Apache-2.0"
+parsers = ["tree-sitter-jinja", "tree-sitter-jinja_inline"]
+queries = [
+    "nvim-treesitter:runtime/queries/jinja_inline/highlights.scm",
+    "nvim-treesitter:runtime/queries/jinja/highlights.scm",
+    "nvim-treesitter:runtime/queries/jinja/injections.scm",
+]
+
+[ini]
+# the revision nvim-treesitter pins
+url = "https://github.com/justinmk/tree-sitter-ini"
+revision = "e4018b5176132b4f3c5d6e61cea383f42288d0f5"
+sha256 = "f444e80e285393763a22931b192d4f883088c0f9c20561e8a77e2149bfc66bc9"
+license = "Apache-2.0"
+parsers = ["."]
+queries = [
+    "nvim-treesitter:runtime/queries/ini/highlights.scm",
+]
+
+[properties]
+# the revision nvim-treesitter pins
+url = "https://github.com/tree-sitter-grammars/tree-sitter-properties"
+revision = "6310671b24d4e04b803577b1c675d765cbd5773b"
+sha256 = "d95556047ca25bb3c6a468c323c81348782270bd569271a4cbc717174651f479"
+license = "MIT"
+parsers = ["."]
+queries = [
+    "nvim-treesitter:runtime/queries/properties/highlights.scm",
+]
+
+[ssh_config]
+# the revision nvim-treesitter pins
+url = "https://github.com/tree-sitter-grammars/tree-sitter-ssh-config"
+revision = "0c35b243392268f48fd096607da192d76c843398"
+sha256 = "05f60234387ab79944fa37371ace10af1cccd9d21875a0b07740d0468a0bb876"
+license = "MIT"
+parsers = ["."]
+queries = [
+    "nvim-treesitter:runtime/queries/ssh_config/highlights.scm",
+]
+
+[git_config]
+# the revision nvim-treesitter pins
+url = "https://github.com/the-mikedavis/tree-sitter-git-config"
+revision = "3a61756a81a86291a0f48e3eeeaa0692b9981aa9"
+sha256 = "0cd5e0379abb8085e7457352ae0f8be19e34b71d81b20928b6350045620d8fba"
+license = "MIT"
+parsers = ["."]
+queries = [
+    "nvim-treesitter:runtime/queries/git_config/highlights.scm",
+]
+
+[gitcommit]
+# the revision nvim-treesitter pins
+url = "https://github.com/gbprod/tree-sitter-gitcommit"
+revision = "55a265cf763ec15d6e2d96bb206e3f5e30d82bae"
+sha256 = "ccf8c3aaf5d6d9885433e4f3bc34c80d39cc40894c24b44b5a712ee50cf92e0b"
+license = "MIT"
+parsers = ["."]
+queries = [
+    "nvim-treesitter:runtime/queries/gitcommit/highlights.scm",
+]
+
+[gitignore]
+# the revision nvim-treesitter pins
+url = "https://github.com/shunsambongi/tree-sitter-gitignore"
+revision = "f4685bf11ac466dd278449bcfe5fd014e94aa504"
+sha256 = "15727772801cf49bd85b147dc7f77f6c3ddabbdb3b3d55c6580e7dd8f7aa559c"
+license = "MIT"
+parsers = ["."]
+queries = [
+    "nvim-treesitter:runtime/queries/gitignore/highlights.scm",
+]
+
+[gitattributes]
+# the revision nvim-treesitter pins
+url = "https://github.com/tree-sitter-grammars/tree-sitter-gitattributes"
+revision = "8aa2846322d8d4f0711156418a51edcb149ff66a"
+sha256 = "241ed97dd77d4f1cae94e638af5e89751f2702cf68edc9cda13f31ab96717d31"
+license = "MIT"
+parsers = ["."]
+queries = [
+    "nvim-treesitter:runtime/queries/gitattributes/highlights.scm",
+]
+
+[git_rebase]
+# the revision nvim-treesitter pins
+url = "https://github.com/the-mikedavis/tree-sitter-git-rebase"
+revision = "32686d6b72980b36f876ae2d07719c9c3ed154e2"
+sha256 = "951d33ba305003ad3444ea89cb878d63fdee03c376f2f43efb389a0cccd4efea"
+license = "MIT"
+parsers = ["."]
+queries = [
+    "nvim-treesitter:runtime/queries/git_rebase/highlights.scm",
+]
+
+[nginx]
+# the revision nvim-treesitter pins
+url = "https://github.com/opa-oz/tree-sitter-nginx"
+revision = "7cdf006ed1addef698fc680ae31721950f85e5e9"
+sha256 = "e38c06b06f44b25915c3a18cf6198a216a41c4bd2c2087c167660b4be51daa89"
+license = "MIT"
+parsers = ["."]
+queries = [
+    "nvim-treesitter:runtime/queries/nginx/highlights.scm",
+]
+
+[starlark]
+# the revision nvim-treesitter pins
+url = "https://github.com/tree-sitter-grammars/tree-sitter-starlark"
+revision = "5654e4512e83f3a3f7dfab3de80715c1e2eea4a4"
+sha256 = "3b89d5ce086ea44a03c8019b07b06a7b9d1a7f4c623ceccef5d2c981ed4fada9"
+license = "MIT"
+parsers = ["."]
+queries = [
+    "nvim-treesitter:runtime/queries/starlark/highlights.scm",
+]
+
+[just]
+# the revision nvim-treesitter pins
+url = "https://github.com/IndianBoy42/tree-sitter-just"
+revision = "5685543a6e64f66335e25518c9ae8ffa1dae3d01"
+sha256 = "80796f469a8456e75e11f430bbfe1299caaea92bce9784b4b6b6f2165b8b9a36"
+license = "Apache-2.0"
+parsers = ["."]
+queries = [
+    "nvim-treesitter:runtime/queries/just/highlights.scm",
+]
+
+[hyprlang]
+# the revision nvim-treesitter pins
+url = "https://github.com/tree-sitter-grammars/tree-sitter-hyprlang"
+revision = "cecd6b748107d9da1f7b4ca03ef95f1f71d93b8f"
+sha256 = "22f189439705d32ab813c946d32c943d95255331a99b0b57798fdf20abf7dbaf"
+license = "MIT"
+parsers = ["."]
+queries = [
+    "nvim-treesitter:runtime/queries/hyprlang/highlights.scm",
+]
+
+[editorconfig]
+# the revision nvim-treesitter pins
+url = "https://github.com/ValdezFOmar/tree-sitter-editorconfig"
+revision = "v2.0.0"
+sha256 = "621952718fa2958d84e158cdb4539f86076e68e6c00f07c5b69497fceae83919"
+license = "MIT"
+parsers = ["."]
+queries = [
+    "nvim-treesitter:runtime/queries/editorconfig/highlights.scm",
+]
+
+[jsonnet]
+# the revision nvim-treesitter pins
+url = "https://github.com/sourcegraph/tree-sitter-jsonnet"
+revision = "ddd075f1939aed8147b7aa67f042eda3fce22790"
+sha256 = "0d68bc9b85db3986284668eec6d9bb1a50c75e33b376cdbc8cce46cdb4af80b2"
+license = "MIT"
+parsers = ["."]
+queries = [
+    "nvim-treesitter:runtime/queries/jsonnet/highlights.scm",
+]
+
+[json5]
+# the revision nvim-treesitter pins
+url = "https://github.com/Joakker/tree-sitter-json5"
+revision = "248b8564567087d7866be76569b182f6dd7e14e9"
+sha256 = "1f7da6fb6352740980ca02453b471e54af5fc9a300add57f86c169ec2051bafc"
+license = "MIT"
+parsers = ["."]
+queries = [
+    "nvim-treesitter:runtime/queries/json5/highlights.scm",
+]
+
+[requirements]
+# the revision nvim-treesitter pins
+url = "https://github.com/tree-sitter-grammars/tree-sitter-requirements"
+revision = "2c3bb291f497258ba417d052faa14a2dfee6d401"
+sha256 = "b8b628127c377903dcf679afad810aaac7e5838712dd8488b11be6c3428bd742"
+license = "MIT"
+parsers = ["."]
+queries = [
+    "nvim-treesitter:runtime/queries/requirements/highlights.scm",
+]

@@ -1,6 +1,6 @@
 # Weekly grouped bumps for crates and Actions; prefixes match the commit types in AGENTS.md.
 # What Dependabot does not move: the pinned tool versions in .github/workflows/ci.yml (Rust,
-# zig and its sha256, cargo-zigbuild, cargo-hack); those go in a commit of their own.
+# cargo-hack); those go in a commit of their own.
 version: 2
 updates:
   - package-ecosystem: cargo

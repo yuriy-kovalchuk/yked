@@ -154,6 +154,15 @@ class Fetching(Folder):
             pack.fetch('x', url, 'abc', '', os.path.join(self.folder, 'cache'))
 
 
+class ZstdVersion(unittest.TestCase):
+    def test_the_version_is_read_from_the_banner(self):
+        banner = '*** Zstandard CLI (64-bit) v1.6.0, by Yann Collet ***'
+        self.assertEqual(pack.zstd_version(banner), '1.6.0')
+        self.assertEqual(pack.zstd_version('*** zstd command line interface 64-bits v1.5.5, by '
+                                           'Yann Collet ***'), '1.5.5')
+        self.assertIsNone(pack.zstd_version('no version here'))
+
+
 class CopyingSources(Folder):
     def test_files_an_include_reaches_outside_src_come_along_at_their_path(self):
         self.write('repo/tsx/src/parser.c', '')

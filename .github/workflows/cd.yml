@@ -24,10 +24,13 @@ jobs:
     timeout-minutes: 15
     permissions:
       contents: write # the only job that writes: it creates the GitHub Release
-      id-token: write # keyless cosign signing: the signature names this workflow, no key to store
+      id-token: write # keyless cosign signing and the attestation: they name this workflow, no key to store
+      attestations: write # the build provenance, kept by GitHub next to the repository
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0 # the previous tag, for the notes' "full changelog" link
 
       # First, before anything is published: the tag must be semver, and CHANGELOG.md must
       # already carry this release. Its section is the release notes, so a forgotten
@@ -44,12 +47,66 @@ jobs:
             on && /^## \[/ { exit }
             on && /^\[[^]]+\]: / { exit }
             on { print }
-          ' CHANGELOG.md > "$RUNNER_TEMP/notes.md"
-          if ! grep -q '[^[:space:]]' "$RUNNER_TEMP/notes.md"; then
+          ' CHANGELOG.md > "$RUNNER_TEMP/changes.md"
+          if ! grep -q '[^[:space:]]' "$RUNNER_TEMP/changes.md"; then
             echo "::error::CHANGELOG.md has no '## [$ver]' section; move the [Unreleased] entries" \
               "under it, with today's date, before tagging"
             exit 1
           fi
+          cat "$RUNNER_TEMP/changes.md"
+
+      # The CHANGELOG section, then what a reader needs next: which file to take, how to
+      # install it, how to check it is the one this workflow built, and everything since the
+      # last release.
+      - name: Write the release notes
+        env:
+          REPO: ${{ github.repository }}
+          SERVER: ${{ github.server_url }}
+        run: |
+          tag="$GITHUB_REF_NAME"
+          previous=$(git describe --tags --abbrev=0 --match 'v*' "$tag^" 2>/dev/null || true)
+          url="$SERVER/$REPO/releases/download/$tag"
+          {
+            echo "## What's changed"
+            cat "$RUNNER_TEMP/changes.md"
+            echo
+            echo "## Download"
+            echo
+            echo "| Platform | File |"
+            echo "|---|---|"
+            echo "| macOS, Apple Silicon | [\`yked-aarch64-apple-darwin-$tag\`]($url/yked-aarch64-apple-darwin-$tag) |"
+            echo "| Linux x86_64 (static) | [\`yked-x86_64-unknown-linux-musl-$tag\`]($url/yked-x86_64-unknown-linux-musl-$tag) |"
+            echo "| Linux arm64 (static) | [\`yked-aarch64-unknown-linux-musl-$tag\`]($url/yked-aarch64-unknown-linux-musl-$tag) |"
+            echo
+            echo "One self-contained binary: nothing else to install. For example, on Linux x86_64:"
+            echo
+            echo '```sh'
+            echo "curl -fLo yked $url/yked-x86_64-unknown-linux-musl-$tag"
+            echo "chmod +x yked && mv yked ~/.local/bin/"
+            echo '```'
+            echo
+            echo "## Verify"
+            echo
+            echo "Each file has a checksum in \`SHA256SUMS\` and a keyless [cosign](https://docs.sigstore.dev) signature (\`.sigstore.json\`) that names this repository's release workflow:"
+            echo
+            echo '```sh'
+            echo "sha256sum --check --ignore-missing SHA256SUMS   # macOS: shasum -a 256 --check --ignore-missing SHA256SUMS"
+            echo "cosign verify-blob yked-x86_64-unknown-linux-musl-$tag \\"
+            echo "  --bundle yked-x86_64-unknown-linux-musl-$tag.sigstore.json \\"
+            echo "  --certificate-identity $SERVER/$REPO/.github/workflows/cd.yml@refs/tags/$tag \\"
+            echo "  --certificate-oidc-issuer https://token.actions.githubusercontent.com"
+            echo '```'
+            echo
+            echo "Each also has a [build provenance attestation]($SERVER/$REPO/attestations): which workflow built it, from which commit:"
+            echo
+            echo '```sh'
+            echo "gh attestation verify yked-x86_64-unknown-linux-musl-$tag --repo $REPO"
+            echo '```'
+            if [ -n "$previous" ]; then
+              echo
+              echo "**Full changelog**: $SERVER/$REPO/compare/$previous...$tag"
+            fi
+          } > "$RUNNER_TEMP/notes.md"
           cat "$RUNNER_TEMP/notes.md"
 
       - name: Collect the binaries CI built
@@ -69,6 +126,13 @@ jobs:
               exit 1
             }
           done
+
+      # SLSA build provenance for each binary: which workflow built it, from which commit, with
+      # what inputs. Like the signing, before the Release exists; `gh attestation verify` checks it.
+      - name: Attest the build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: dist/yked-*
 
       - name: Install cosign
         uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4

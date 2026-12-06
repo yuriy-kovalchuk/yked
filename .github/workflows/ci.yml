@@ -4,6 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
   # cd.yml calls this before releasing, so a tag on a red commit never ships.
   workflow_call:
 
@@ -17,20 +18,126 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
-  # Tools are pinned (and zig by sha256, from ziglang.org's index), so a run means the same
-  # thing next month; dependabot does not move these, a commit of its own does.
+  # Tools are pinned, so a run means the same thing next month; dependabot does not move
+  # these, a commit of its own does. Rust's minor version is Cargo.toml's rust-version.
   RUST_VERSION: "1.100.0"
-  ZIG_VERSION: "0.17.1"
-  ZIG_SHA256: 3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a
-  CARGO_ZIGBUILD_VERSION: "0.24.1"
   CARGO_HACK_VERSION: "0.6.46"
+  # the zstd that packed grammars/ (tools/grammars/pack.py refuses any other), from its source
+  # release, checked against the sha256 zstd publishes with it
+  ZSTD_VERSION: "1.6.0"
+  ZSTD_SHA256: 2ba599ae2a257976278e7e71e998433a387bfd18aa7b78678229fd5d84f5e9b8
   CARGO_TERM_COLOR: always
 
 jobs:
-  linux:
-    name: Gate, features, Linux binaries
+  gate:
+    name: Gate
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Rust
+        run: |
+          command -v rustup >/dev/null || {
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain none
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"; export PATH="$HOME/.cargo/bin:$PATH"; }
+          rustup toolchain install "$RUST_VERSION" --profile minimal -c clippy,rustfmt
+          rustup default "$RUST_VERSION"
+
+      # The workspace crate too: its build script compiles the grammars, most of a cold build.
+      # Only main saves; a PR starts from main's cache.
+      - name: Cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-workspace-crates: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Install cargo-hack
+        uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
+        with:
+          tool: cargo-hack@${{ env.CARGO_HACK_VERSION }}
+
+      # The Rust CI builds with is the oldest one Cargo.toml declares (rust-version), so the
+      # declared minimum is always the tested one.
+      - name: The declared Rust version is the tested one
+        run: |
+          declared=$(sed -n 's/^rust-version = "\(.*\)"/\1/p' Cargo.toml)
+          if [ "$declared" != "${RUST_VERSION%.*}" ]; then
+            echo "::error::Cargo.toml declares rust-version $declared, CI builds with $RUST_VERSION"
+            exit 1
+          fi
+
+      # make check is the project's gate: fmt, clippy -D warnings, every test.
+      - name: The gate
+        run: make check
+
+      # Each lang-* feature alone, so a build with fewer languages never rots.
+      - name: Every feature on its own
+        run: make check-features
+
+      # The grammar packer's own tests (Python, offline).
+      - name: Grammar tooling
+        run: make grammars-test
+
+  # grammars/ is what grammars/grammars.toml says: packing every grammar again, with the zstd
+  # that packed them, changes nothing. So nothing in grammars/ is ever edited by hand.
+  grammars:
+    name: Grammars match the lock file
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # The grammars' source archives (each checked by pack.py against the lock file's sha256).
+      - name: Cache the grammar sources
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: target/grammar-sources
+          key: grammar-sources-${{ hashFiles('grammars/grammars.toml') }}
+          restore-keys: grammar-sources-
+
+      - name: Install zstd ${{ env.ZSTD_VERSION }}
+        run: |
+          f="zstd-${ZSTD_VERSION}.tar.gz"
+          curl -fsSLo "$RUNNER_TEMP/$f" "https://github.com/facebook/zstd/releases/download/v${ZSTD_VERSION}/$f"
+          echo "${ZSTD_SHA256}  $RUNNER_TEMP/$f" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/$f" -C "$RUNNER_TEMP"
+          make -s -j"$(nproc)" -C "$RUNNER_TEMP/zstd-${ZSTD_VERSION}/programs" zstd
+          echo "$RUNNER_TEMP/zstd-${ZSTD_VERSION}/programs" >> "$GITHUB_PATH"
+
+      - name: Pack every grammar again
+        run: make grammars
+
+      - name: Nothing changed
+        run: |
+          changed=$(git status --porcelain -- grammars/)
+          if [ -n "$changed" ]; then
+            echo "$changed"
+            echo "::error::grammars/ differs from what grammars/grammars.toml packs to; run make grammars and commit the result"
+            exit 1
+          fi
+
+  # Each binary built natively on its own platform, in parallel with the gate, and run once:
+  # a PR proves every target still builds and starts, so a release is never the first to know.
+  build:
+    name: ${{ matrix.target }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+            runner: ubuntu-latest
+          - target: aarch64-unknown-linux-musl
+            runner: ubuntu-24.04-arm
+          # arm64 macOS, where Apple's frameworks (CoreServices, for file watching) are at hand
+          - target: aarch64-apple-darwin
+            runner: macos-latest
+    env:
+      TARGET: ${{ matrix.target }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -39,72 +146,47 @@ jobs:
 
       - name: Install Rust
         run: |
-          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y \
-            --profile minimal --default-toolchain "$RUST_VERSION" -c clippy,rustfmt
-          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          command -v rustup >/dev/null || {
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain none
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"; export PATH="$HOME/.cargo/bin:$PATH"; }
+          rustup toolchain install "$RUST_VERSION" --profile minimal -t "$TARGET"
+          rustup default "$RUST_VERSION"
 
-      # make check is the project's gate: fmt, clippy -D warnings, every test.
-      - name: The gate
-        run: make check
-
-      # Each lang-* feature alone, so a build with fewer languages never rots.
-      - name: Every feature on its own
+      # Fully static: the grammars' C compiled against musl, for this target only.
+      - name: Install musl
+        if: runner.os == 'Linux'
         run: |
-          cargo install --locked cargo-hack --version "$CARGO_HACK_VERSION"
-          make check-features
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends musl-tools
+          echo "CC_${TARGET//-/_}=musl-gcc" >> "$GITHUB_ENV"
 
-      - name: Install zig and cargo-zigbuild
-        run: |
-          f="zig-x86_64-linux-${ZIG_VERSION}"
-          curl -fsSLo "$RUNNER_TEMP/$f.tar.xz" "https://ziglang.org/download/${ZIG_VERSION}/$f.tar.xz"
-          echo "${ZIG_SHA256}  $RUNNER_TEMP/$f.tar.xz" | sha256sum -c -
-          tar -xJf "$RUNNER_TEMP/$f.tar.xz" -C "$RUNNER_TEMP"
-          echo "$RUNNER_TEMP/$f" >> "$GITHUB_PATH"
-          cargo install --locked cargo-zigbuild --version "$CARGO_ZIGBUILD_VERSION"
-          rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl
-
-      # Fully static musl binaries, linked by zig. A PR proves they still build, so a release
-      # is never the first to find a broken target.
-      - name: Build the Linux binaries
-        run: make release TARGETS="x86_64-unknown-linux-musl aarch64-unknown-linux-musl"
-
-      - name: Keep them for a release
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      - name: Cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          name: yked-linux
-          path: dist/yked-*
-          if-no-files-found: error
-          retention-days: 7
+          key: ${{ matrix.target }}
+          cache-workspace-crates: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
-  macos:
-    name: Gate and macOS binary
-    # arm64: the macOS binary is built natively, where Apple's frameworks (CoreServices, for
-    # file watching) are at hand
-    runs-on: macos-latest
-    timeout-minutes: 30
-    steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 0
+      # The tests on the platform most people run it on, too (the gate runs them on Linux).
+      - name: Tests
+        if: runner.os == 'macOS'
+        run: make test
 
-      - name: Install Rust
+      - name: Build
+        run: make release TARGETS="$TARGET" RELEASE_BUILD=build
+
+      - name: Smoke test
         run: |
-          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y \
-            --profile minimal --default-toolchain "$RUST_VERSION" -c clippy,rustfmt
-          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
-
-      # The tests on the platform most people run it on, too.
-      - name: The gate
-        run: make check
-
-      - name: Build the macOS binary
-        run: make release TARGETS=aarch64-apple-darwin RELEASE_BUILD=build
+          bin=$(ls dist/yked-"$TARGET"-*)
+          "$bin" --version
+          if [ "$RUNNER_OS" = Linux ]; then
+            file "$bin" | tee /dev/stderr | grep -q 'statically linked'
+          fi
 
       - name: Keep it for a release
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: yked-macos
+          name: yked-${{ matrix.target }}
           path: dist/yked-*
           if-no-files-found: error
           retention-days: 7

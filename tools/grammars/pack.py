@@ -8,7 +8,7 @@ compiled, and the tables are read out of the object file.
 
 usage: python3 -I tools/grammars/pack.py [--out DIR] [NAME ...]    (make grammars)
 needs: Python 3.11+, a C compiler that writes ELF objects ($CC, default cc; on macOS
-       CC="zig cc -target aarch64-linux-musl"), zstd
+       CC="zig cc -target aarch64-linux-musl"), zstd at exactly ZSTD_VERSION
 """
 
 import argparse
@@ -39,6 +39,9 @@ THRESHOLD = 4096
 ABI = range(13, 16)
 FLAGS = ['-O2', '-std=c11', '-fdata-sections', '-ffunction-sections', '-w']
 LICENCE = re.compile(r'(LICEN[CS]E|COPYING)([.-].*)?', re.I)
+# the zstd that packed grammars/: another version may compress the same tables to other
+# bytes, and CI checks that packing again changes nothing (.github/workflows/ci.yml pins it too)
+ZSTD_VERSION = '1.6.0'
 
 
 def read(path, mode='rb'):
@@ -348,6 +351,24 @@ def pack(name, entry, lock, out_root, cache):
         shutil.rmtree(out, ignore_errors=True)
 
 
+def zstd_version(banner):
+    """The version `zstd --version` names in `banner`, or None."""
+    found = re.search(r'\bv(\d+\.\d+\.\d+)\b', banner)
+    return found and found.group(1)
+
+
+def check_zstd():
+    """Refuses to pack with any zstd but ZSTD_VERSION."""
+    try:
+        banner = subprocess.run(['zstd', '--version'], capture_output=True, text=True).stdout
+    except FileNotFoundError:
+        sys.exit(f'zstd is not installed; packing needs zstd {ZSTD_VERSION}')
+    if zstd_version(banner) != ZSTD_VERSION:
+        sys.exit(f'packing needs zstd {ZSTD_VERSION} (the version that packed grammars/), '
+                 f'not {zstd_version(banner) or banner.strip()!r}: another one may write '
+                 'different bytes')
+
+
 def main(argv):
     parser = argparse.ArgumentParser(description=__doc__.split('\n')[0])
     parser.add_argument('names', nargs='*', help='grammars to pack (default: all)')
@@ -360,6 +381,7 @@ def main(argv):
     for name in args.names:
         if name not in grammars:
             sys.exit(f'{name}: not in {args.lock}')
+    check_zstd()
     failed = False
     for name in args.names or grammars:
         try:

@@ -13,11 +13,11 @@ VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
 export YKED_VERSION := $(VERSION)
 
 TARGETS := aarch64-apple-darwin aarch64-unknown-linux-musl x86_64-unknown-linux-musl
-# how `make release` builds: zig links every target from one machine; CI builds the macOS
-# binary on a Mac instead (RELEASE_BUILD=build), where Apple's frameworks are at hand
+# how `make release` builds: zig links every target from one machine; CI builds each binary
+# natively on its own platform instead (RELEASE_BUILD=build)
 RELEASE_BUILD ?= zigbuild
 
-.PHONY: all setup build lint test check check-features cover fmt run install uninstall release bloat clean tutorial tutorial-keys grammars grammars-test grammars-outdated grammars-bump
+.PHONY: all setup build lint test check check-features scan deny cover fmt run install uninstall release bloat clean tutorial tutorial-keys grammars grammars-test grammars-outdated grammars-bump
 
 all: build check
 
@@ -26,7 +26,7 @@ setup:
 	rustup component add clippy rustfmt
 	rustup target add $(TARGETS)
 	command -v zig >/dev/null || brew install zig
-	$(CARGO) install --locked cargo-zigbuild cargo-hack cargo-bloat cargo-llvm-cov
+	$(CARGO) install --locked cargo-zigbuild cargo-hack cargo-bloat cargo-llvm-cov cargo-deny
 
 build:
 	$(CARGO) build --release $(FEATURE_FLAGS)
@@ -45,6 +45,20 @@ check: lint test
 # every feature on its own, so feature-off builds never rot
 check-features:
 	$(CARGO) hack check --each-feature --no-dev-deps
+
+# known vulnerabilities in the dependencies (Cargo.lock), with trivy (https://trivy.dev) run
+# in Docker at a pinned version; its vulnerability database is kept in a Docker volume between
+# runs. Fails on any it finds; SEVERITY=HIGH,CRITICAL narrows it.
+TRIVY_IMAGE ?= aquasec/trivy:0.77.0
+SEVERITY ?= UNKNOWN,LOW,MEDIUM,HIGH,CRITICAL
+scan:
+	docker run --rm -v "$(CURDIR):/src:ro" -v yked-trivy-cache:/root/.cache/trivy $(TRIVY_IMAGE) \
+		fs --scanners vuln --severity $(SEVERITY) --exit-code 1 --skip-dirs target,grammars,dist,bin /src
+
+# what the dependencies may be (deny.toml): no known advisories, permissive licences, crates.io
+# only; CI runs it weekly and on every change to them
+deny:
+	$(CARGO) deny check
 
 cover:
 	$(CARGO) llvm-cov --summary-only
@@ -95,7 +109,7 @@ uninstall:
 	@if [ -n "$(PURGE)" ]; then rm -rf "$${YKED_HOME:-$(HOME)/.yked}"; echo "removed $(INSTALL_DIR)/yked and ~/.yked"; else echo "removed $(INSTALL_DIR)/yked; settings and logs kept"; fi
 
 # release cross-builds the binaries one tagged version ships as; zig links every target,
-# so it runs the same on a Mac and on a Linux CI runner
+# so it runs the same on a Mac and on Linux
 release:
 	@mkdir -p dist
 	@for target in $(TARGETS); do \

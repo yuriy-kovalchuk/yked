@@ -20,7 +20,7 @@ Other documents:
 
 | File | What it holds |
 |---|---|
-| `README.md` | Supported platforms, prerequisites, build and install. Keep it that short. |
+| `README.md` | For people finding the project: what yked is, its main features, platforms, install (a release or from source), contributing. Keep it to that. |
 | `PLAN.md` | What is left: open items per milestone. Remove an item when you finish it; a finished feature needs no other record (`CHANGELOG.md` and `git log` are it). |
 | `CHANGELOG.md` | What each release changed; its section is the release's notes. |
 | `AGENTS.md` | This file. |
@@ -40,7 +40,7 @@ Other documents:
    `cargo clippy -D warnings` and all tests.
 6. **Minimal changes.** Only touch what the task needs. Do not reformat or "improve" other
    code. Do not add options nobody asked for. Remove code your change made unused.
-7. **No new dependencies** unless the user agrees. Exception: a grammar added to
+7. **No new dependencies** unless the user agrees; a new one must pass `make deny`. Exception: a grammar added to
    `grammars/grammars.toml` when adding a language (section 6.4).
 8. **Never touch the user's real clipboard, files or Neovim data** in experiments. Tests use
    `FakeClipboard` and temp folders (`std::env::temp_dir()`), and delete those folders at the end.
@@ -55,22 +55,27 @@ If `cargo` is not found, run `source ~/.cargo/env` first.
 | `cargo fmt` | Fix formatting (then run `make check` again). |
 | `cargo test NAME` | Run tests whose name contains `NAME`. |
 | `make check-features` | Build each `lang-*` feature alone. Run after touching languages or `#[cfg(feature)]`. |
+| `make scan` | Check `Cargo.lock` for known vulnerabilities with trivy (in Docker, pinned). Run after changing dependencies. |
+| `make deny` | cargo-deny with `deny.toml`: advisories, licences (permissive only; a reviewed exception per crate otherwise), bans, crates.io only. Run after changing dependencies; CI runs it weekly and on each change to them. |
 | `make build` | Release build into `bin/yked`. |
 | `make run ARGS=path` | Build and open yked on `path`. |
 | `make tutorial` | Open the key tutorial in the browser (`tutorial/`); ticks go to `tutorial/progress.json`. |
 | `make tutorial-keys` | Write `tutorial/keys.js` again from `src/help.rs` (after any help change). |
-| `make grammars` | Pack the grammars in `grammars/grammars.toml` into `grammars/` (`GRAMMAR=nim` for one). Only after changing the lock file; needs network, `zstd` and a C compiler writing ELF. |
+| `make grammars` | Pack the grammars in `grammars/grammars.toml` into `grammars/` (`GRAMMAR=nim` for one). Only after changing the lock file; needs network, zstd 1.6.0 exactly (`pack.py` refuses another: CI checks that packing again changes nothing) and a C compiler writing ELF. |
 | `make grammars-outdated` | Show which grammars have newer versions: nvim-treesitter's current pins and each repository's newest commit. Only reports. |
 | `make grammars-bump` | Move the grammars (`GRAMMAR=go` for one) to nvim-treesitter's pins in `grammars/grammars.toml`; then `make grammars` and `make check` (section 6.8). |
 | `FEATURES=lang-rust,lang-go make build` | Build with only some languages. |
 
 ### Releasing
 
-CI (`.github/workflows/ci.yml`) runs `make check`, `make check-features` and builds the three
-binaries on every push to `main` and every PR. A `vX.Y.Z` tag (`v0.1.0-alpha.1` for a
-pre-release) runs `cd.yml`: the same checks, then a signed GitHub Release. Before tagging, move
-`CHANGELOG.md`'s `[Unreleased]` entries under `## [X.Y.Z] - YYYY-MM-DD`: that section is the
-release notes, and a tag without one fails. Only tag or push when the user asks.
+CI (`.github/workflows/ci.yml`) runs `make check` and `make check-features`, checks that
+`grammars/` is what `grammars/grammars.toml` packs to, and builds and starts the three binaries
+(each on its own platform) on every push to `main` and every PR. A `vX.Y.Z` tag (`v0.1.0-alpha.1` for a
+pre-release) runs `cd.yml`: the same checks, then a GitHub Release whose binaries are signed
+(cosign) and carry build provenance. Before tagging, move
+`CHANGELOG.md`'s `[Unreleased]` entries under `## [X.Y.Z] - YYYY-MM-DD`: that section opens the
+release notes (CD adds the downloads, install and verify steps, and a link to everything since
+the last tag), and a tag without one fails. Only tag or push when the user asks.
 
 ## 4. Keep `:help` up to date (most important rule)
 

@@ -2,6 +2,8 @@
 name = "yked"
 version = "0.1.0"
 edition = "2024"
+# the oldest Rust that builds yked: the version CI builds and tests with (its gate checks they match)
+rust-version = "1.100"
 license = "MIT"
 
 [dependencies]

@@ -1,0 +1,23 @@
+# Tokyo Night: https://github.com/folke/tokyonight.nvim
+
+[colors]
+background = "#1a1b26"
+foreground = "#c0caf5"
+accent = "#7aa2f7"
+info = "#7dcfff"
+success = "#9ece6a"
+warning = "#e0af68"
+error = "#f7768e"
+highlight = "#bb9af7"
+muted = "#565f89"
+border = "#414868"
+
+[syntax]
+keyword = "#bb9af7"
+string = "#9ece6a"
+number = "#ff9e64"
+comment = "#565f89"
+function = "#7aa2f7"
+field = "#7dcfff"
+attribute = "#e0af68"
+tag = "#f7768e"

@@ -3,5 +3,6 @@
 /dist
 .DS_Store
 .ykode/
+.yked/
 .verify-shots/
 /tutorial/progress.json

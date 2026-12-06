@@ -550,6 +550,22 @@ mod tests {
     }
 
     #[test]
+    fn the_settings_folder_is_a_plain_hidden_folder() {
+        let root = sample("yked-folder");
+        std::fs::create_dir_all(root.join(".yked")).unwrap();
+        let mut tree = ProjectTree::open(&root).unwrap();
+        // left out like any dot-folder, and shown by H like one: the commit dialog shows it
+        // as an untracked file, so the tree must not hide it for good
+        assert!(!rows(&tree).contains(&".yked".to_string()));
+        tree.set_filter(FileFilter {
+            shows_hidden: true,
+            shows_ignored: false,
+        })
+        .unwrap();
+        assert!(rows(&tree).contains(&".yked".to_string()));
+    }
+
+    #[test]
     fn hidden_and_ignored_files_are_left_out_until_the_filter_lets_them_in() {
         let root = sample("filter");
         std::fs::write(root.join(".env"), "").unwrap();

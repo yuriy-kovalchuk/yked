@@ -447,7 +447,10 @@ pub const SECTIONS: &[Section] = &[
     },
     Section {
         title: "Toggles (<Space>u)",
-        modes: &[Mode::Normal],
+        modes: &[
+            Mode::Normal,
+            Mode::ProjectTree,
+        ],
         intro: &["<Space>u and a pause lists these toggles; each applies to every window."],
         entries: &[
             entry(
@@ -474,6 +477,19 @@ pub const SECTIONS: &[Section] = &[
                 "spot trailing spaces, or tabs mixed with spaces in an indent",
                 "<Space>uW: every space shows as · and every tab as →; <Space>uW again hides them",
             ),
+            entry(
+                &["<Space>us"],
+                "the panel of these toggles, the tree's and the theme, in one place; the project keeps them",
+            )
+            .steps(
+                "set the toggles and the theme once, and have them kept for this project",
+                "<Space>us opens the panel; <CR> flips a toggle or opens the theme picker, kept in the project's .yked folder",
+            ),
+            entry(&["j", "k"], "in the settings panel: move down / up the rows")
+                .steps(
+                    "reach a toggle without leaving the home row",
+                    "<Space>us opens the panel; j and k move, <CR> flips the row",
+                ),
         ],
     },
     Section {
@@ -2602,6 +2618,11 @@ pub const SECTIONS: &[Section] = &[
                     "a\n|b\nc",
                 ),
             entry(&[":help", ":h"], "this help").steps("look up keys", ":h<CR> opens this help"),
+            entry(&[":settings"], "the panel of this project's toggles and theme")
+                .steps(
+                    "set the toggles once, kept for this project",
+                    ":settings<CR> opens the panel; <CR> flips a toggle or opens the theme picker",
+                ),
             entry(
                 &[":sus", ":st"],
                 "pause yked like Ctrl+Z (also :suspend, :stop)",

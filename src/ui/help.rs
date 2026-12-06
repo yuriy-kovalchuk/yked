@@ -9,54 +9,82 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
-use super::theme::{BORDER_STYLE, DIM_HINT_STYLE as HINT_STYLE};
+use super::theme;
+use super::theme::{border_style, dim_hint_style as hint_style};
 use crate::help::{self, Example, Help, Row};
 use crate::popup::QueryInput;
 use crate::vim::Mode;
 
-const TITLE_STYLE: Style = Style::new()
-    .fg(Color::Rgb(0xcc, 0x78, 0x32))
-    .add_modifier(Modifier::BOLD);
-const TEXT_STYLE: Style = Style::new().fg(Color::Rgb(0x9a, 0x9e, 0xa6));
+fn title_style() -> Style {
+    Style::new()
+        .fg(theme::active().keyword)
+        .add_modifier(Modifier::BOLD)
+}
+fn text_style() -> Style {
+    Style::new().fg(theme::active().text_dim)
+}
 /// Plain keys (`dd`, `<Esc>`).
-const KEYS_STYLE: Style = Style::new()
-    .fg(Color::Rgb(0xff, 0xc6, 0x6d))
-    .add_modifier(Modifier::BOLD);
+fn keys_style() -> Style {
+    Style::new()
+        .fg(theme::active().function)
+        .add_modifier(Modifier::BOLD)
+}
 /// Leader keys (`<Space>e`).
-const LEADER_STYLE: Style = Style::new()
-    .fg(Color::Rgb(0xc7, 0x7d, 0xbb))
-    .add_modifier(Modifier::BOLD);
+fn leader_style() -> Style {
+    Style::new()
+        .fg(theme::active().leader)
+        .add_modifier(Modifier::BOLD)
+}
 /// Keys held with Ctrl or Alt.
-const MODIFIER_STYLE: Style = Style::new()
-    .fg(Color::Rgb(0x68, 0x97, 0xbb))
-    .add_modifier(Modifier::BOLD);
+fn modifier_style() -> Style {
+    Style::new()
+        .fg(theme::active().number)
+        .add_modifier(Modifier::BOLD)
+}
 /// `:` commands.
-const COMMAND_STYLE: Style = Style::new()
-    .fg(Color::Rgb(0x6a, 0xab, 0x73))
-    .add_modifier(Modifier::BOLD);
-/// What the filter matched, as Darcula's search results.
-const MATCH_STYLE: Style = Style::new()
-    .bg(Color::Rgb(0x32, 0x59, 0x3d))
-    .fg(Color::Rgb(0xff, 0xff, 0xff));
-const LIST_STYLE: Style = Style::new().fg(Color::Rgb(0xa9, 0xb7, 0xc6));
-const CURRENT_STYLE: Style = Style::new()
-    .fg(Color::Rgb(0xff, 0xff, 0xff))
-    .bg(Color::Rgb(0x2f, 0x65, 0xca))
-    .add_modifier(Modifier::BOLD);
-const COUNT_STYLE: Style = Style::new().fg(Color::Rgb(0x6f, 0x73, 0x7a));
-const BADGE_TEXT: Color = Color::Rgb(0x1e, 0x1f, 0x22);
-const EXAMPLE_BAR_STYLE: Style = Style::new().fg(Color::Rgb(0x51, 0x51, 0x51));
-const WHY_STYLE: Style = Style::new()
-    .fg(Color::Rgb(0x9a, 0x9e, 0xa6))
-    .add_modifier(Modifier::ITALIC);
-const LABEL_STYLE: Style = Style::new().fg(Color::Rgb(0x6f, 0x73, 0x7a));
-const EXAMPLE_TEXT_STYLE: Style = Style::new()
-    .fg(Color::Rgb(0xa9, 0xb7, 0xc6))
-    .bg(Color::Rgb(0x23, 0x24, 0x26));
+fn command_style() -> Style {
+    Style::new()
+        .fg(theme::active().command)
+        .add_modifier(Modifier::BOLD)
+}
+/// What the filter matched, as the search results draw it.
+fn match_style() -> Style {
+    let p = theme::active();
+    Style::new().bg(p.search_match_background).fg(p.on_accent)
+}
+fn list_style() -> Style {
+    Style::new().fg(theme::active().foreground)
+}
+fn current_style() -> Style {
+    let p = theme::active();
+    Style::new()
+        .fg(p.on_accent)
+        .bg(p.list_selected_background)
+        .add_modifier(Modifier::BOLD)
+}
+fn count_style() -> Style {
+    Style::new().fg(theme::active().muted_dim)
+}
+fn example_bar_style() -> Style {
+    Style::new().fg(theme::active().border)
+}
+fn why_style() -> Style {
+    Style::new()
+        .fg(theme::active().text_dim)
+        .add_modifier(Modifier::ITALIC)
+}
+fn label_style() -> Style {
+    Style::new().fg(theme::active().muted_dim)
+}
+fn example_text_style() -> Style {
+    let p = theme::active();
+    Style::new().fg(p.foreground).bg(p.example_background)
+}
 /// The cursor in an example's text.
-const CURSOR_STYLE: Style = Style::new()
-    .fg(Color::Rgb(0x1e, 0x1f, 0x22))
-    .bg(Color::Rgb(0xbb, 0xbb, 0xbb));
+fn cursor_style() -> Style {
+    let p = theme::active();
+    Style::new().fg(p.on_badge).bg(p.cursor_background)
+}
 
 /// Columns the keys take before their description; longer keys go on more lines.
 const KEYS_WIDTH: usize = 24;
@@ -93,11 +121,11 @@ pub fn render(frame: &mut Frame, help: &Help, screen: Rect) -> (Rect, usize) {
             ruled.replace_range(byte..byte + c.len_utf8(), "┬");
         }
     }
-    frame.render_widget(Paragraph::new(ruled).style(BORDER_STYLE), rule);
+    frame.render_widget(Paragraph::new(ruled).style(border_style()), rule);
     if has_list {
         frame.render_widget(Paragraph::new(list_lines(help, list.height)), list);
         let bar = vec![Line::raw("│"); divider.height.into()];
-        frame.render_widget(Paragraph::new(bar).style(BORDER_STYLE), divider);
+        frame.render_widget(Paragraph::new(bar).style(border_style()), divider);
     }
     let lines = content_lines(help, rows.width.into(), rows.height.into());
     frame.render_widget(Paragraph::new(lines), rows);
@@ -108,7 +136,7 @@ pub fn render(frame: &mut Frame, help: &Help, screen: Rect) -> (Rect, usize) {
     };
     let keys =
         format!(" <Tab> next section   ↑↓ scroll   {examples}   type to filter   <Esc> close");
-    frame.render_widget(Paragraph::new(Span::styled(keys, HINT_STYLE)), hint);
+    frame.render_widget(Paragraph::new(Span::styled(keys, hint_style())), hint);
     (rows, help.top())
 }
 
@@ -122,13 +150,13 @@ fn render_input(frame: &mut Frame, help: &Help, input: Rect) {
         help.cursor(),
     );
     let mut spans = vec![
-        Span::styled(shown_prompt, HINT_STYLE),
+        Span::styled(shown_prompt, hint_style()),
         Span::raw(shown_text),
     ];
     if help.query().is_empty() {
         spans.push(Span::styled(
             "filter: a key like Ctrl+R, or a word like delete",
-            HINT_STYLE,
+            hint_style(),
         ));
     }
     frame.render_widget(Paragraph::new(Line::from(spans)), input);
@@ -144,7 +172,7 @@ fn render_input(frame: &mut Frame, help: &Help, input: Rect) {
         format!("{shown} of {all} keys ")
     };
     frame.render_widget(
-        Paragraph::new(Line::styled(count, HINT_STYLE).right_aligned()),
+        Paragraph::new(Line::styled(count, hint_style()).right_aligned()),
         input,
     );
 }
@@ -180,12 +208,12 @@ fn list_lines(help: &Help, height: u16) -> Vec<Line<'static>> {
             if index == current {
                 Line::from(vec![Span::styled(
                     format!(" ▸ {title}{} {count} ", " ".repeat(gap)),
-                    CURRENT_STYLE,
+                    current_style(),
                 )])
             } else {
                 Line::from(vec![
-                    Span::styled(format!("   {title}{} ", " ".repeat(gap)), LIST_STYLE),
-                    Span::styled(format!("{count} "), COUNT_STYLE),
+                    Span::styled(format!("   {title}{} ", " ".repeat(gap)), list_style()),
+                    Span::styled(format!("{count} "), count_style()),
                 ])
             }
         })
@@ -241,7 +269,7 @@ fn is_prose(text: &str) -> bool {
 fn text_lines(text: &str, width: usize) -> Vec<Line<'static>> {
     wrapped(text, width.saturating_sub(INDENT.len()).max(10))
         .into_iter()
-        .map(|line| Line::styled(format!("{INDENT}{line}"), TEXT_STYLE))
+        .map(|line| Line::styled(format!("{INDENT}{line}"), text_style()))
         .collect()
 }
 
@@ -265,7 +293,7 @@ fn example_lines(example: &Example, width: usize) -> Vec<Line<'static>> {
     let mut push = |spans: Vec<Span<'static>>| {
         let mut line = vec![
             Span::raw(margin.clone()),
-            Span::styled("▏ ", EXAMPLE_BAR_STYLE),
+            Span::styled("▏ ", example_bar_style()),
         ];
         line.extend(spans);
         lines.push(Line::from(line));
@@ -274,7 +302,7 @@ fn example_lines(example: &Example, width: usize) -> Vec<Line<'static>> {
         Example::Text { why, .. } | Example::Steps { why, .. } => why,
     };
     for line in wrapped(why, room) {
-        push(vec![Span::styled(line, WHY_STYLE)]);
+        push(vec![Span::styled(line, why_style())]);
     }
     match example {
         Example::Text {
@@ -285,8 +313,8 @@ fn example_lines(example: &Example, width: usize) -> Vec<Line<'static>> {
         } => {
             push_text(&mut push, "before", before);
             push(vec![
-                Span::styled(format!("{:<LABEL_WIDTH$}", "type"), LABEL_STYLE),
-                Span::styled(shown_keys(keys), KEYS_STYLE),
+                Span::styled(format!("{:<LABEL_WIDTH$}", "type"), label_style()),
+                Span::styled(shown_keys(keys), keys_style()),
             ]);
             push_text(&mut push, "after", after);
         }
@@ -309,7 +337,10 @@ fn push_text(push: &mut impl FnMut(Vec<Span<'static>>), label: &str, marked: &st
     let mut offset = 0;
     for (index, line) in text.split('\n').enumerate() {
         let label = if index == 0 { label } else { "" };
-        let mut spans = vec![Span::styled(format!("{label:<LABEL_WIDTH$}"), LABEL_STYLE)];
+        let mut spans = vec![Span::styled(
+            format!("{label:<LABEL_WIDTH$}"),
+            label_style(),
+        )];
         let at = cursor
             .filter(|&at| at >= offset && at <= offset + line.len())
             .map(|at| at - offset);
@@ -321,11 +352,11 @@ fn push_text(push: &mut impl FnMut(Vec<Span<'static>>), label: &str, marked: &st
                     Some(c) => (c.to_string(), &rest[c.len_utf8()..]),
                     None => (" ".to_string(), ""),
                 };
-                spans.push(Span::styled(line[..at].to_string(), EXAMPLE_TEXT_STYLE));
-                spans.push(Span::styled(under, CURSOR_STYLE));
-                spans.push(Span::styled(after.to_string(), EXAMPLE_TEXT_STYLE));
+                spans.push(Span::styled(line[..at].to_string(), example_text_style()));
+                spans.push(Span::styled(under, cursor_style()));
+                spans.push(Span::styled(after.to_string(), example_text_style()));
             }
-            None => spans.push(Span::styled(line.to_string(), EXAMPLE_TEXT_STYLE)),
+            None => spans.push(Span::styled(line.to_string(), example_text_style())),
         }
         push(spans);
         offset += line.len() + 1;
@@ -364,7 +395,7 @@ fn shown_keys(keys: &str) -> String {
 
 /// A section's title, with the modes its keys work in on the right.
 fn title_line(title: &'static str, width: usize) -> Line<'static> {
-    let mut spans = vec![Span::styled(format!(" {title}"), TITLE_STYLE)];
+    let mut spans = vec![Span::styled(format!(" {title}"), title_style())];
     let badges = help::section(title).map_or_else(Vec::new, |section| badges(section.modes));
     let badges_width: usize = badges.iter().map(|(label, _)| label.len() + 3).sum();
     let gap = width.saturating_sub(title.chars().count() + 1 + badges_width + 1);
@@ -374,7 +405,7 @@ fn title_line(title: &'static str, width: usize) -> Line<'static> {
         spans.push(Span::styled(
             format!(" {label} "),
             Style::new()
-                .fg(BADGE_TEXT)
+                .fg(theme::active().on_badge)
                 .bg(color)
                 .add_modifier(Modifier::BOLD),
         ));
@@ -442,13 +473,13 @@ fn entry_lines(
 /// How a key is coloured: by what starts it.
 fn key_style(keys: &str) -> Style {
     if keys.starts_with("<Space>") {
-        LEADER_STYLE
+        leader_style()
     } else if keys.starts_with(':') {
-        COMMAND_STYLE
+        command_style()
     } else if keys.contains("Ctrl+") || keys.contains("Alt+") {
-        MODIFIER_STYLE
+        modifier_style()
     } else {
-        KEYS_STYLE
+        keys_style()
     }
 }
 
@@ -525,7 +556,7 @@ fn highlighted(text: &str, style: Style, pattern: &str) -> Vec<Span<'static>> {
         }
         spans.push(Span::styled(
             text[start..end].to_string(),
-            style.patch(MATCH_STYLE),
+            style.patch(match_style()),
         ));
         from = end;
     }
@@ -553,7 +584,7 @@ mod tests {
         let start = |lines: &[Line]| text(&lines[0]).find(|c: char| c.is_lowercase() && c != 'u');
         assert_eq!(text(&short[0]).find("undo"), text(&long[0]).find("tree"));
         assert!(start(&short).is_some());
-        assert_eq!(short[0].spans[1].style, KEYS_STYLE);
+        assert_eq!(short[0].spans[1].style, keys_style());
     }
 
     #[test]
@@ -590,13 +621,13 @@ mod tests {
 
     #[test]
     fn keys_are_coloured_by_kind_and_matches_highlighted() {
-        assert_eq!(key_style("<Space>e"), LEADER_STYLE);
-        assert_eq!(key_style("Ctrl+R"), MODIFIER_STYLE);
-        assert_eq!(key_style(":w<CR>"), COMMAND_STYLE);
-        assert_eq!(key_style("dd"), KEYS_STYLE);
+        assert_eq!(key_style("<Space>e"), leader_style());
+        assert_eq!(key_style("Ctrl+R"), modifier_style());
+        assert_eq!(key_style(":w<CR>"), command_style());
+        assert_eq!(key_style("dd"), keys_style());
         let spans = highlighted("Redo the change", Style::new(), "redo");
         assert_eq!(spans[0].content, "Redo");
-        assert_eq!(spans[0].style, MATCH_STYLE);
+        assert_eq!(spans[0].style, match_style());
         assert_eq!(spans[1].content, " the change");
     }
 

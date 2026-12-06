@@ -65,6 +65,23 @@ refuses a tag with no section or an empty one rather than publishing notes nobod
 - **Crash recovery**: the text of every changed file is kept under `~/.yked/recovery` (at
   most once a second), and offered when the file is opened again: `y` loads it as one change
   (`u` takes it back), `n` or `<Esc>` drops it. Saving or undoing back drops the kept text.
+- **Settings panel**: `<Space>us` or `:settings` lists the toggles — relative line numbers,
+  whitespace, auto-pairs, the tree's hidden and ignored files — plus the theme, and `<CR>`
+  flips a toggle or opens the theme picker. The toggles come in groups (Editor, Project tree,
+  Appearance), each with a switch, and the theme's row shows its colours; the box is as wide
+  as the longest theme's name. Each project keeps its choices in
+  `<project>/.yked/settings`, applied when it opens; a project with no file yet keeps the
+  defaults. Both read a global `~/.yked/settings` (or `$YKED_HOME`) under the project's own,
+  key by key.
+- **Themes**: the settings panel's theme row opens a picker — type to narrow the list, `<CR>`
+  takes the theme, drawn at once — or set `theme = {name}` in a settings file. Thirteen
+  themes: Darcula — yked's own look, and the default — classic (Darcula's colours on the
+  terminal's own background and text, as yked looked before themes), dracula, nord,
+  solarized-dark and -light, gruvbox-dark and -light, catppuccin-mocha and -latte,
+  tokyo-night, one-dark and monokai. The whole screen follows the theme: syntax colours, git status, diffs, the tree,
+  tabs, popups, and the background under the text and the tree, so a light theme reads in a
+  dark terminal. Each theme is a file in `themes/` built into the binary: a new one is a
+  dozen colours (`themes/README.md`), the rest of the screen mixed from them.
 
 ### Changed
 

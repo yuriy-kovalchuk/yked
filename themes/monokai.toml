@@ -1,0 +1,23 @@
+# Monokai: https://monokai.pro
+
+[colors]
+background = "#272822"
+foreground = "#f8f8f2"
+accent = "#ae81ff"
+info = "#66d9ef"
+success = "#a6e22e"
+warning = "#fd971f"
+error = "#f92672"
+highlight = "#f92672"
+muted = "#75715e"
+border = "#49483e"
+
+[syntax]
+keyword = "#f92672"
+string = "#e6db74"
+number = "#ae81ff"
+comment = "#75715e"
+function = "#a6e22e"
+field = "#66d9ef"
+attribute = "#fd971f"
+tag = "#f92672"

@@ -1,0 +1,23 @@
+# Catppuccin Latte: https://catppuccin.com
+
+[colors]
+background = "#eff1f5"
+foreground = "#4c4f69"
+accent = "#8839ef"
+info = "#04a5e5"
+success = "#40a02b"
+warning = "#df8e1d"
+error = "#d20f39"
+highlight = "#ea76cb"
+muted = "#8c8fa1"
+border = "#bcc0cc"
+
+[syntax]
+keyword = "#8839ef"
+string = "#40a02b"
+number = "#fe640b"
+comment = "#9ca0b0"
+function = "#1e66f5"
+field = "#ea76cb"
+attribute = "#df8e1d"
+tag = "#d20f39"

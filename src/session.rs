@@ -35,8 +35,12 @@ use crate::popup::{Everywhere, Popup, QueryInput};
 use crate::project::{FileFilter, ProjectTree};
 use crate::prompt_history::PromptHistory;
 use crate::recent::RecentFiles;
+use crate::settings::{Setting, Settings};
+use crate::settings_panel::SettingsPanel;
 use crate::text::Position;
 use crate::text::counted;
+use crate::theme_picker::ThemePicker;
+use crate::ui::theme;
 use crate::vim::ex::{self, ExCommand};
 use crate::vim::{Mode, Range, TextObject, default_keymap};
 use crate::which_key::{self, Guide};
@@ -139,6 +143,10 @@ pub struct Session {
     /// Kept while hidden, so it opens again as it was left.
     project: Option<ProjectTree>,
     is_project_shown: bool,
+    /// The project's settings: the view toggles, kept in the project's `.yked` folder.
+    settings: Settings,
+    /// The global settings file (`~/.yked/settings`), read under the project's own.
+    global_store: Option<PathBuf>,
     /// The popup over everything, while one is open.
     popup: Option<Popup>,
     /// The search popup last closed, for `<Space>sR`.
@@ -218,6 +226,8 @@ impl Session {
             editor,
             project: None,
             is_project_shown: false,
+            settings: Settings::new(None),
+            global_store: None,
             popup: None,
             last_search: None,
             focus_before_popup: Focus::Editor,
@@ -520,11 +530,36 @@ impl Session {
         self.project = Some(tree);
         self.is_project_shown = true;
         self.focus = Focus::Project;
+        let root = self.project_root();
+        self.settings = Settings::for_root(&root, self.global_store.as_deref());
+        self.editor.apply_settings(&self.settings);
+        let wanted = FileFilter {
+            shows_hidden: self.settings.get(Setting::ShowsHidden),
+            shows_ignored: self.settings.get(Setting::ShowsIgnored),
+        };
+        if let Some(tree) = self.project.as_mut()
+            && tree.filter() != wanted
+            && let Err(error) = tree.set_filter(wanted)
+        {
+            self.editor.show_message(format!("project: {error}"));
+        }
+        self
+    }
+
+    /// The global settings file: its keys apply everywhere, a project's file over them.
+    pub fn with_global_settings(mut self, store: PathBuf) -> Self {
+        self.settings = Settings::new(Some(&store));
+        self.global_store = Some(store);
         self
     }
 
     pub fn editor(&self) -> &Editor {
         &self.editor
+    }
+
+    /// The settings in force: the toggles and the theme, global under the project's.
+    pub fn settings(&self) -> &Settings {
+        &self.settings
     }
 
     /// The Project tool window, while it is shown.
@@ -917,6 +952,7 @@ impl Session {
                 }
                 Action::OpenHelp => self.open_help(),
                 Action::OpenRecentFiles => self.open_recent_files(),
+                Action::OpenSettings => self.open_settings(),
                 Action::RecordMacro(register) => self.record_macro(register),
                 Action::PlayMacro { register, count } => self.play_macro(register, count),
                 Action::OpenTabSwitcher => self.open_tab_switcher(),
@@ -934,6 +970,13 @@ impl Session {
                     self.editor.apply(&Action::SetMode(Mode::Normal));
                     self.open_help();
                 }
+                Action::ExecuteCommandLine
+                    if ex::parse(self.editor.command_line()) == Ok(ExCommand::Settings) =>
+                {
+                    self.editor.remember_command_line();
+                    self.editor.apply(&Action::SetMode(Mode::Normal));
+                    self.open_settings();
+                }
                 Action::OpenFindInFiles => self.open_find_in_files(false),
                 Action::OpenReplaceInFiles => self.open_find_in_files(true),
                 Action::Popup(action) => self.popup_action(action),
@@ -942,6 +985,15 @@ impl Session {
                         && self.focus == Focus::Popup =>
                 {
                     self.conflicts_key(c)
+                }
+                // the settings panel has no typed text: j and k move in it
+                Action::InsertChar(c @ ('j' | 'k'))
+                    if matches!(self.popup, Some(Popup::Settings(_)))
+                        && self.focus == Focus::Popup =>
+                {
+                    if let Some(popup) = &mut self.popup {
+                        popup.move_by(if c == 'j' { 1 } else { -1 });
+                    }
                 }
                 Action::InsertChar(c) if self.focus == Focus::Popup => {
                     if let Some(popup) = &mut self.popup {
@@ -986,6 +1038,15 @@ impl Session {
                 Action::Undo | Action::Redo => {
                     self.is_repeatable = false;
                     self.editor.apply(&action);
+                }
+                Action::ToggleWhitespace => {
+                    self.toggle_view(action, Setting::Whitespace, Editor::shows_whitespace);
+                }
+                Action::ToggleRelativeNumbers => {
+                    self.toggle_view(action, Setting::RelativeNumbers, Editor::relative_numbers);
+                }
+                Action::ToggleAutoPairs => {
+                    self.toggle_view(action, Setting::AutoPairs, Editor::auto_pairs);
                 }
                 action => {
                     if matches!(
@@ -1325,6 +1386,62 @@ impl Session {
             .map_or_else(FileFilter::default, ProjectTree::filter)
     }
 
+    /// An editor view toggle (`<Space>uW`, `<Space>uL`, `<Space>up`): the editor flips it,
+    /// the project's settings keep it.
+    fn toggle_view(&mut self, action: Action, setting: Setting, is_on: fn(&Editor) -> bool) {
+        self.editor.apply(&action);
+        self.settings.set(setting, is_on(&self.editor));
+    }
+
+    /// The tree's `H` / `I` filter, kept in the project's settings.
+    fn remember_tree_filter(&mut self) {
+        let Some(tree) = self.project.as_ref() else {
+            return;
+        };
+        let filter = tree.filter();
+        self.settings.set(Setting::ShowsHidden, filter.shows_hidden);
+        self.settings
+            .set(Setting::ShowsIgnored, filter.shows_ignored);
+    }
+
+    /// `<Space>us` / `:settings`: the panel of the project's toggles.
+    fn open_settings(&mut self) {
+        self.open_popup(Popup::Settings(SettingsPanel::new(&self.settings)));
+    }
+
+    /// The theme's row's `<CR>`: every theme as a list to take from.
+    fn open_theme_picker(&mut self) {
+        self.open_popup(Popup::Theme(ThemePicker::new()));
+    }
+
+    /// Flips one setting from the panel: the editor or the tree takes it, the project keeps it.
+    fn toggle_setting(&mut self, setting: Setting) {
+        match setting {
+            Setting::RelativeNumbers => self.toggle_view(
+                Action::ToggleRelativeNumbers,
+                setting,
+                Editor::relative_numbers,
+            ),
+            Setting::Whitespace => {
+                self.toggle_view(Action::ToggleWhitespace, setting, Editor::shows_whitespace)
+            }
+            Setting::AutoPairs => {
+                self.toggle_view(Action::ToggleAutoPairs, setting, Editor::auto_pairs)
+            }
+            Setting::ShowsHidden | Setting::ShowsIgnored => {
+                let is_hidden = setting == Setting::ShowsHidden;
+                if let Some(tree) = self.project.as_mut() {
+                    let message = toggle_filter(tree, is_hidden);
+                    self.editor.show_message(message);
+                }
+                self.remember_tree_filter();
+            }
+        }
+        if let Some(Popup::Settings(panel)) = &mut self.popup {
+            panel.refresh(&self.settings);
+        }
+    }
+
     fn open_popup(&mut self, popup: Popup) {
         self.popup = Some(popup);
         if self.focus != Focus::Popup {
@@ -1385,6 +1502,28 @@ impl Session {
                 self.editor.apply(&Action::Paste(command));
                 self.handle_key(Key::plain(KeyCode::Enter));
             }
+            return;
+        }
+        if let (Some(Popup::Settings(panel)), PopupAction::Open) = (&self.popup, action) {
+            match panel.selected() {
+                Some(setting) => self.toggle_setting(setting),
+                // the theme's row opens the picker of every theme
+                None => self.open_theme_picker(),
+            }
+            return;
+        }
+        if let (Some(Popup::Theme(picker)), PopupAction::Open) = (&self.popup, action) {
+            if let Some(chosen) = picker.chosen() {
+                self.settings.set_theme(chosen.name);
+                theme::set(chosen);
+            }
+            // back to the settings panel, which draws the theme now in force
+            self.open_popup(Popup::Settings(SettingsPanel::new(&self.settings)));
+            return;
+        }
+        if let (Some(Popup::Theme(_)), PopupAction::Close) = (&self.popup, action) {
+            // back to where the picker was opened from
+            self.open_popup(Popup::Settings(SettingsPanel::new(&self.settings)));
             return;
         }
         if let Some(Popup::Branches(branches)) = &mut self.popup {
@@ -2858,6 +2997,7 @@ impl Session {
             ProjectAction::ToggleHidden | ProjectAction::ToggleIgnored => {
                 let message = toggle_filter(tree, action == ProjectAction::ToggleHidden);
                 self.editor.show_message(message);
+                self.remember_tree_filter();
                 return;
             }
             ProjectAction::Open | ProjectAction::OpenInSplit { .. } => tree.open_selected(),
@@ -3316,11 +3456,13 @@ mod tests {
             Some("Hidden files shown (tree and searches)")
         );
         assert_eq!(rows(&session), ["docs", ".env", ".gitignore", "notes.txt"]);
-        assert_eq!(files_found(&mut session), 4);
+        // the toggle kept the settings, so `.yked` is in the project now; the tree read it
+        // in before the file was written, so it joins at the reading `I` triggers
+        assert_eq!(files_found(&mut session), 5);
 
         session.handle_key(Key::char('I'));
-        assert_eq!(rows(&session)[0], "build");
-        assert_eq!(files_found(&mut session), 5);
+        assert_eq!(rows(&session)[0], ".yked");
+        assert_eq!(files_found(&mut session), 6);
         session.press(" /");
         let Some(Popup::Text(find)) = session.popup() else {
             panic!("Find in Files is open");
@@ -3340,6 +3482,159 @@ mod tests {
             Some("Hidden files left out (tree and searches)")
         );
         assert_eq!(files_found(&mut session), 3);
+    }
+
+    #[test]
+    fn a_project_opens_with_the_settings_it_keeps() {
+        let dir = crate::testing::TempDir::new("settings-open");
+        std::fs::create_dir_all(dir.path().join(".yked")).unwrap();
+        std::fs::write(
+            dir.path().join(".yked/settings"),
+            "whitespace = true\nrelative_numbers = false\n",
+        )
+        .unwrap();
+        let session = Session::new(Editor::for_test(Buffer::from_text("a")))
+            .with_project(ProjectTree::open(dir.path()).unwrap());
+        assert!(session.editor().shows_whitespace());
+        assert!(!session.editor().relative_numbers());
+    }
+
+    #[test]
+    fn the_tree_shows_what_the_project_settings_allow() {
+        let dir = crate::testing::TempDir::new("settings-tree");
+        std::fs::write(dir.path().join(".secret"), "x\n").unwrap();
+        std::fs::create_dir_all(dir.path().join(".yked")).unwrap();
+        std::fs::write(dir.path().join(".yked/settings"), "shows_hidden = true\n").unwrap();
+        let session = Session::new(Editor::for_test(Buffer::default()))
+            .with_project(ProjectTree::open(dir.path()).unwrap());
+        let shown: Vec<&str> = session
+            .project()
+            .unwrap()
+            .entries()
+            .iter()
+            .map(|entry| entry.name.as_str())
+            .collect();
+        assert!(shown.contains(&".secret"), "{shown:?}");
+    }
+
+    #[test]
+    fn a_view_toggle_is_kept_and_comes_back_next_run() {
+        let dir = crate::testing::TempDir::new("settings-toggle");
+        let mut session = Session::new(Editor::for_test(Buffer::default()))
+            .with_project(ProjectTree::open(dir.path()).unwrap());
+        session.press("<Esc> uW");
+        assert!(session.editor().shows_whitespace());
+        let kept = std::fs::read_to_string(dir.path().join(".yked/settings")).unwrap();
+        assert!(kept.contains("whitespace = true"), "{kept}");
+        let again = Session::new(Editor::for_test(Buffer::default()))
+            .with_project(ProjectTree::open(dir.path()).unwrap());
+        assert!(again.editor().shows_whitespace());
+    }
+
+    #[test]
+    fn the_tree_filter_toggle_is_kept() {
+        let dir = crate::testing::TempDir::new("settings-filter-keep");
+        let mut session = Session::new(Editor::for_test(Buffer::default()))
+            .with_project(ProjectTree::open(dir.path()).unwrap());
+        session.press("H");
+        let kept = std::fs::read_to_string(dir.path().join(".yked/settings")).unwrap();
+        assert!(kept.contains("shows_hidden = true"), "{kept}");
+    }
+
+    #[test]
+    fn the_settings_panel_toggles_and_keeps() {
+        let dir = crate::testing::TempDir::new("settings-panel");
+        let mut session = Session::new(Editor::for_test(Buffer::default()))
+            .with_project(ProjectTree::open(dir.path()).unwrap());
+        session.press("<Esc> us");
+        assert!(matches!(session.popup(), Some(Popup::Settings(_))));
+        // the first row is relative line numbers, on: Enter turns it off and keeps it
+        session.press("<CR>");
+        assert!(!session.editor().relative_numbers());
+        let kept = std::fs::read_to_string(dir.path().join(".yked/settings")).unwrap();
+        assert!(kept.contains("relative_numbers = false"), "{kept}");
+        // down to whitespace, off: Enter turns it on
+        session.press("<Down>");
+        session.press("<CR>");
+        assert!(session.editor().shows_whitespace());
+        // and the panel draws the new state
+        session.press("<Up>");
+        session.press("<CR>");
+        assert!(session.editor().relative_numbers());
+        session.press("<Esc>");
+        assert!(session.popup().is_none());
+    }
+
+    #[test]
+    fn j_and_k_move_in_the_settings_panel() {
+        let mut session = Session::new(Editor::for_test(Buffer::default()));
+        session.press("<Esc> us");
+        let selected = |session: &Session| match session.popup() {
+            Some(Popup::Settings(panel)) => panel.selected(),
+            _ => panic!("the settings panel closed"),
+        };
+        session.press("jj");
+        assert_eq!(selected(&session), Some(Setting::AutoPairs));
+        session.press("k");
+        assert_eq!(selected(&session), Some(Setting::Whitespace));
+        // past the toggles: the theme's row
+        session.press("jjjjjj");
+        assert_eq!(selected(&session), None);
+    }
+
+    #[test]
+    fn the_theme_row_opens_a_picker_that_takes_the_theme() {
+        // the theme is process-wide: Darcula goes back even when the test fails
+        struct DarculaBack;
+        impl Drop for DarculaBack {
+            fn drop(&mut self) {
+                crate::ui::theme::set(crate::ui::palettes::darcula());
+            }
+        }
+        let _back = DarculaBack;
+        let dir = crate::testing::TempDir::new("settings-theme-picker");
+        let mut session = Session::new(Editor::for_test(Buffer::default()))
+            .with_project(ProjectTree::open(dir.path()).unwrap());
+        session.press("<Esc> us");
+        // down past the five toggles to the theme's row; Enter opens the picker
+        session.press("<Down><Down><Down><Down><Down><CR>");
+        assert!(matches!(session.popup(), Some(Popup::Theme(_))));
+        // typing narrows the list; Enter takes the theme and goes back to the settings
+        session.press("nord");
+        session.press("<CR>");
+        assert_eq!(session.settings().theme(), "nord");
+        assert_eq!(crate::ui::theme::active().name, "nord");
+        assert!(matches!(session.popup(), Some(Popup::Settings(_))));
+        let kept = std::fs::read_to_string(dir.path().join(".yked/settings")).unwrap();
+        assert!(kept.contains("theme = nord"), "{kept}");
+        // Esc from the picker also goes back to the settings, and from there out
+        session.press("<Down><Down><Down><Down><Down><CR>");
+        assert!(matches!(session.popup(), Some(Popup::Theme(_))));
+        session.press("<Esc>");
+        assert!(matches!(session.popup(), Some(Popup::Settings(_))));
+        session.press("<Esc>");
+        assert!(session.popup().is_none());
+    }
+
+    #[test]
+    fn the_global_settings_apply_under_the_project_ones() {
+        let dir = crate::testing::TempDir::new("settings-global");
+        std::fs::write(dir.path().join("global-settings"), "whitespace = true\n").unwrap();
+        let root = dir.path().join("project");
+        std::fs::create_dir_all(&root).unwrap();
+        let session = Session::new(Editor::for_test(Buffer::default()))
+            .with_global_settings(dir.path().join("global-settings"))
+            .with_project(ProjectTree::open(&root).unwrap());
+        assert!(session.editor().shows_whitespace());
+    }
+
+    #[test]
+    fn the_settings_command_opens_the_panel() {
+        let dir = crate::testing::TempDir::new("settings-cmd");
+        let mut session = Session::new(Editor::for_test(Buffer::default()))
+            .with_project(ProjectTree::open(dir.path()).unwrap());
+        session.press(":settings<CR>");
+        assert!(matches!(session.popup(), Some(Popup::Settings(_))));
     }
 
     /// A session on the repository `dir` with `buffer` open, once git's first status is in.

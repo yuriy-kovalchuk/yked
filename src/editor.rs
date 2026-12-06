@@ -36,6 +36,7 @@ use windows::{DocumentId, Tab, Window};
 use crate::action::{Action, PreviewAction};
 use crate::prompt_history::PromptHistory;
 use crate::recovery::Recovery;
+use crate::settings::{Setting, Settings};
 use crate::syntax::Syntax;
 use crate::text::counted;
 use crate::text::{Buffer, Cursor, Position};
@@ -390,6 +391,18 @@ impl Editor {
         self.show_whitespace
     }
 
+    /// Whether typing a quote or a bracket inserts its pair (`<Space>up` flips it).
+    pub fn auto_pairs(&self) -> bool {
+        self.auto_pairs
+    }
+
+    /// The view toggles a project's settings set, applied when the project opens.
+    pub fn apply_settings(&mut self, settings: &Settings) {
+        self.relative_numbers = settings.get(Setting::RelativeNumbers);
+        self.show_whitespace = settings.get(Setting::Whitespace);
+        self.auto_pairs = settings.get(Setting::AutoPairs);
+    }
+
     /// What the last yank copied, while it is still lit up.
     pub fn flash(&self) -> Option<Flash> {
         self.flash.map(|(flash, _)| flash)
@@ -633,6 +646,7 @@ impl Editor {
             | Action::OpenFileUnderCursor
             | Action::OpenSearch
             | Action::OpenRecentFiles
+            | Action::OpenSettings
             | Action::OpenTabSwitcher
             | Action::SearchWordInFiles
             | Action::SearchFileLines
@@ -785,8 +799,9 @@ impl Editor {
             ExCommand::Edit { path: None, force } => self.reload(force),
             ExCommand::CloseTab { force } => self.close_tab(force),
             ExCommand::NoHighlight => self.is_search_highlighted = false,
-            // the session catches `:help` before it gets here, as it owns the popups
+            // the session catches `:help` and `:settings` before it gets here, as it owns the popups
             ExCommand::Help => {}
+            ExCommand::Settings => {}
             ExCommand::Suspend => self.should_suspend = true,
             ExCommand::NextTab => self.cycle_tab(true),
             ExCommand::PreviousTab => self.cycle_tab(false),

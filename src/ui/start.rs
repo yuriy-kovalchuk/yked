@@ -3,12 +3,18 @@
 
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Flex, Layout, Rect};
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
-const LABEL_STYLE: Style = Style::new().fg(Color::Rgb(0x80, 0x80, 0x80));
-const KEY_STYLE: Style = Style::new().fg(Color::Rgb(0x58, 0x9d, 0xf6));
+use super::theme;
+
+fn label_style() -> Style {
+    Style::new().fg(theme::active().muted)
+}
+fn key_style() -> Style {
+    Style::new().fg(theme::active().link)
+}
 /// A column's title, bold over its hints.
 const TITLE_STYLE: Style = Style::new().add_modifier(Modifier::BOLD);
 /// Columns for a hint's name, before its keys.
@@ -62,8 +68,8 @@ pub fn render(frame: &mut Frame, area: Rect) {
             let mut lines = vec![Line::styled(column.title, TITLE_STYLE)];
             for (label, keys) in column.hints {
                 lines.push(Line::from(vec![
-                    Span::styled(format!("  {label:<LABEL_WIDTH$}"), LABEL_STYLE),
-                    Span::styled(keys.join("  "), KEY_STYLE),
+                    Span::styled(format!("  {label:<LABEL_WIDTH$}"), label_style()),
+                    Span::styled(keys.join("  "), key_style()),
                 ]));
             }
             lines

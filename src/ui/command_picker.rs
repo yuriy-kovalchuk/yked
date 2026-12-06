@@ -5,8 +5,8 @@ use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
-use super::SELECTION_STYLE;
-use super::theme::{BORDER_STYLE, HINT_STYLE};
+use super::selection_style;
+use super::theme::{border_style, hint_style};
 use crate::command_picker::CommandPicker;
 use crate::popup::QueryInput;
 
@@ -33,7 +33,7 @@ pub fn render(frame: &mut Frame, picker: &CommandPicker, screen: Rect) -> (Rect,
         picker.cursor(),
     );
     frame.render_widget(
-        Paragraph::new("─".repeat(rule.width.into())).style(BORDER_STYLE),
+        Paragraph::new("─".repeat(rule.width.into())).style(border_style()),
         rule,
     );
     let hint = if picker.shown_count() == 0 {
@@ -41,7 +41,7 @@ pub fn render(frame: &mut Frame, picker: &CommandPicker, screen: Rect) -> (Rect,
     } else {
         " Enter run it   Esc close"
     };
-    frame.render_widget(Paragraph::new(Span::styled(hint, HINT_STYLE)), keys);
+    frame.render_widget(Paragraph::new(Span::styled(hint, hint_style())), keys);
     let height = usize::from(rows.height);
     let top = picker.selected().saturating_sub(height.saturating_sub(1));
     let width = usize::from(rows.width);
@@ -55,7 +55,7 @@ pub fn render(frame: &mut Frame, picker: &CommandPicker, screen: Rect) -> (Rect,
             let padding = width.saturating_sub(text.chars().count());
             let line = Line::raw(format!("{text}{}", " ".repeat(padding)));
             if index == picker.selected() {
-                line.patch_style(SELECTION_STYLE)
+                line.patch_style(selection_style())
             } else {
                 line
             }

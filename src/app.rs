@@ -44,6 +44,9 @@ pub fn run(buffers: Vec<Buffer>, project: Option<ProjectTree>) -> io::Result<()>
     }
     editor.switch_tab(0);
     let mut session = Session::new(editor);
+    if let Some(home) = crate::recent::yked_home() {
+        session = session.with_global_settings(home.join("settings"));
+    }
     if let Some(tree) = project {
         session = session.with_project(tree);
     }
@@ -53,6 +56,10 @@ pub fn run(buffers: Vec<Buffer>, project: Option<ProjectTree>) -> io::Result<()>
             .with_recent_files(home.join("recent"))
             .with_prompt_history(home.join("history"));
     }
+    // the theme the project (or the global settings file) names, drawn from the first frame
+    crate::ui::theme::set(crate::ui::theme::named_or_darcula(
+        session.settings().theme(),
+    ));
     let mut terminal = ratatui::init();
     // yked takes the mouse, so a drag selects inside one panel instead of across the screen;
     // a paste arrives as one event rather than as keys, which would autoindent each line

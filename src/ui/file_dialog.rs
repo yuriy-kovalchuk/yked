@@ -6,7 +6,7 @@ use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::text::Span;
 use ratatui::widgets::Paragraph;
 
-use super::theme::{HINT_STYLE, TITLE_STYLE};
+use super::theme::{TITLE_STYLE, hint_style};
 use crate::file_dialog::FileDialog;
 use crate::popup::QueryInput;
 
@@ -53,7 +53,7 @@ pub fn render(frame: &mut Frame, dialog: &FileDialog, screen: Rect) -> (Rect, us
             " Enter: roll back   Esc: keep the changes"
         }
     };
-    frame.render_widget(Paragraph::new(Span::styled(hint_text, HINT_STYLE)), hint);
+    frame.render_widget(Paragraph::new(Span::styled(hint_text, hint_style())), hint);
     (area, 0)
 }
 

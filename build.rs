@@ -1,6 +1,7 @@
 //! Compiles the grammars packed into `grammars/` (`make grammars`) for each `lang-*` feature
 //! that is on. Their big tables were taken out of `parser.c` when they were packed and are
 //! embedded compressed instead (`src/syntax/grammars.rs`, docs/compressed-grammars.md).
+//! Also embeds every theme file in `themes/` (`src/ui/palettes.rs` reads them).
 
 /// The parsers in `grammars/`: their `lang-*` feature and the folder holding their `parser.c`.
 const GRAMMARS: [(&str, &str); 62] = [
@@ -70,6 +71,7 @@ const GRAMMARS: [(&str, &str); 62] = [
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    embed_themes();
     for (name, path) in GRAMMARS {
         let feature = format!("CARGO_FEATURE_LANG_{}", name.to_uppercase());
         if std::env::var_os(feature).is_none() {
@@ -90,4 +92,39 @@ fn main() {
         }
         build.compile(&format!("grammar-{}", path.replace('/', "-")));
     }
+}
+
+/// Writes `themes.rs` into `OUT_DIR`: `THEME_FILES`, every `themes/*.toml` as its name (the
+/// file name without `.toml`) and its text. Darcula, the default, comes first; the rest by name.
+fn embed_themes() {
+    println!("cargo:rerun-if-changed=themes");
+    let folder = std::path::Path::new(&std::env::var("CARGO_MANIFEST_DIR").unwrap()).join("themes");
+    let mut themes: Vec<(String, std::path::PathBuf)> = std::fs::read_dir(&folder)
+        .expect("the themes/ folder")
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| {
+            path.extension()
+                .is_some_and(|extension| extension == "toml")
+        })
+        .map(|path| {
+            (
+                path.file_stem().unwrap().to_string_lossy().into_owned(),
+                path,
+            )
+        })
+        .collect();
+    themes.sort_by_key(|(name, _)| (name != "darcula", name.clone()));
+    let mut code = format!(
+        "pub const THEME_FILES: [(&str, &str); {}] = [\n",
+        themes.len()
+    );
+    for (name, path) in &themes {
+        code += &format!(
+            "    ({name:?}, include_str!({:?})),\n",
+            path.display().to_string()
+        );
+    }
+    code += "];\n";
+    let out = std::path::Path::new(&std::env::var("OUT_DIR").unwrap()).join("themes.rs");
+    std::fs::write(out, code).unwrap();
 }

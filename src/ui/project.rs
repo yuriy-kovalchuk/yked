@@ -4,28 +4,42 @@ use std::path::Path;
 
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
-use super::{SELECTION_STYLE, icons, scrolled_to, theme};
+use super::{icons, scrolled_to, selection_style, theme};
 use crate::git::{FileStatus, Status as GitStatus};
 use crate::project::{Entry, EntryKind, ProjectTree};
 
 /// Columns the tool window takes, separator included.
-const HEADER_STYLE: Style = Style::new()
-    .bg(Color::Rgb(0x3c, 0x3f, 0x41))
-    .add_modifier(Modifier::BOLD);
+fn header_style() -> Style {
+    Style::new()
+        .bg(theme::active().background)
+        .add_modifier(Modifier::BOLD)
+}
 /// The selection while the editor has focus: still visible, but quieter.
-pub(super) const UNFOCUSED_SELECTION_STYLE: Style = Style::new().bg(Color::Rgb(0x3c, 0x3f, 0x41));
-pub(super) const SEPARATOR_STYLE: Style = Style::new().fg(Color::Rgb(0x51, 0x51, 0x51));
+pub(super) fn unfocused_selection_style() -> Style {
+    Style::new().bg(theme::active().background)
+}
+pub(super) fn separator_style() -> Style {
+    Style::new().fg(theme::active().border)
+}
 /// What `y` copied or `x` cut, until pasted: copied in gold, cut in orange.
-const YANKED_STYLE: Style = Style::new().fg(Color::Rgb(0xda, 0xbf, 0x5f));
-const CUT_STYLE: Style = Style::new().fg(Color::Rgb(0xcc, 0x78, 0x32));
+fn yanked_style() -> Style {
+    Style::new().fg(theme::active().yanked)
+}
+fn cut_style() -> Style {
+    Style::new().fg(theme::active().keyword)
+}
 /// Hidden and git-ignored names, only there because `H` / `I` turned them on: a quiet grey,
 /// and the olive git itself gives ignored files.
-const HIDDEN_STYLE: Style = Style::new().fg(Color::Rgb(0x80, 0x80, 0x80));
-const IGNORED_STYLE: Style = Style::new().fg(Color::Rgb(0x84, 0x85, 0x04));
+fn hidden_style() -> Style {
+    Style::new().fg(theme::active().muted)
+}
+fn ignored_style() -> Style {
+    Style::new().fg(theme::active().git_ignored)
+}
 
 /// A row's name colour: what `y` copied or `x` cut first, then the file's git status, then
 /// hidden or git-ignored.
@@ -35,15 +49,15 @@ fn name_style(
     status: Option<FileStatus>,
 ) -> Style {
     if let Some((_, is_cut)) = clipboard.filter(|(path, _)| *path == entry.path) {
-        return if is_cut { CUT_STYLE } else { YANKED_STYLE };
+        return if is_cut { cut_style() } else { yanked_style() };
     }
     if let Some(status) = status {
         return Style::new().fg(theme::git_color(status));
     }
     if entry.is_hidden {
-        HIDDEN_STYLE
+        hidden_style()
     } else if entry.is_ignored {
-        IGNORED_STYLE
+        ignored_style()
     } else {
         Style::new()
     }
@@ -69,16 +83,16 @@ pub fn render(
         Layout::vertical([Constraint::Length(1), Constraint::Fill(1)]).areas(tree_area);
     let tree = panel.tree;
     let title = format!(" Project: {}", tree.title());
-    frame.render_widget(Paragraph::new(title).style(HEADER_STYLE), header_area);
+    frame.render_widget(Paragraph::new(title).style(header_style()), header_area);
 
     let height = rows_area.height.into();
     let clipboard = tree.clipboard();
     let top = scrolled_to(tree.scroll.get(), tree.selected(), height);
     tree.scroll.set(top);
     let selection_style = if panel.has_focus {
-        SELECTION_STYLE
+        selection_style()
     } else {
-        UNFOCUSED_SELECTION_STYLE
+        unfocused_selection_style()
     };
     let width: usize = rows_area.width.into();
     let lines: Vec<Line> = tree
@@ -122,7 +136,7 @@ pub fn render(
 
     let separator: Vec<Line> = (0..area.height).map(|_| Line::raw("│")).collect();
     frame.render_widget(
-        Paragraph::new(separator).style(SEPARATOR_STYLE),
+        Paragraph::new(separator).style(separator_style()),
         separator_area,
     );
     (rows_area, top)
@@ -148,8 +162,8 @@ mod tests {
     fn yanked_cut_hidden_and_ignored_names_get_their_colour() {
         let plain = entry(false, false);
         assert_eq!(name_style(&plain, None, None), Style::new());
-        assert_eq!(name_style(&entry(true, false), None, None), HIDDEN_STYLE);
-        assert_eq!(name_style(&entry(false, true), None, None), IGNORED_STYLE);
+        assert_eq!(name_style(&entry(true, false), None, None), hidden_style());
+        assert_eq!(name_style(&entry(false, true), None, None), ignored_style());
         // the git status comes before hidden and ignored
         let modified = Style::new().fg(theme::git_color(FileStatus::Modified));
         assert_eq!(
@@ -164,11 +178,11 @@ mod tests {
         let a_txt = Path::new("/p/a.txt");
         assert_eq!(
             name_style(&plain, Some((a_txt, false)), Some(FileStatus::Modified)),
-            YANKED_STYLE
+            yanked_style()
         );
         assert_eq!(
             name_style(&entry(true, true), Some((a_txt, true)), None),
-            CUT_STYLE
+            cut_style()
         );
         // another entry is untouched
         assert_eq!(

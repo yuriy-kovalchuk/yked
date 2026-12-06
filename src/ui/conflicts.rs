@@ -6,8 +6,8 @@ use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
-use super::theme::{BORDER_STYLE, HINT_STYLE, TITLE_STYLE};
-use super::{SELECTION_STYLE, icons, theme};
+use super::theme::{TITLE_STYLE, border_style, hint_style};
+use super::{icons, selection_style, theme};
 use crate::conflicts::Conflicts;
 use crate::git::FileStatus;
 use crate::git::merge::Operation;
@@ -34,7 +34,7 @@ pub fn render(frame: &mut Frame, conflicts: &Conflicts, screen: Rect) -> (Rect, 
     ])
     .areas(inner);
     frame.render_widget(
-        Paragraph::new("─".repeat(rule.width.into())).style(BORDER_STYLE),
+        Paragraph::new("─".repeat(rule.width.into())).style(border_style()),
         rule,
     );
     let files = conflicts.files();
@@ -53,7 +53,7 @@ pub fn render(frame: &mut Frame, conflicts: &Conflicts, screen: Rect) -> (Rect, 
         )
     };
     frame.render_widget(Paragraph::new(Span::styled(title, TITLE_STYLE)), header);
-    frame.render_widget(Paragraph::new(Span::styled(hint, HINT_STYLE)), keys);
+    frame.render_widget(Paragraph::new(Span::styled(hint, hint_style())), keys);
 
     let height = usize::from(rows.height);
     let top = conflicts
@@ -76,7 +76,7 @@ pub fn render(frame: &mut Frame, conflicts: &Conflicts, screen: Rect) -> (Rect, 
             let padding = usize::from(rows.width).saturating_sub(line.width());
             line.spans.push(Span::raw(" ".repeat(padding)));
             if index == conflicts.selected() {
-                line.patch_style(SELECTION_STYLE)
+                line.patch_style(selection_style())
             } else {
                 line
             }

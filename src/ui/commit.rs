@@ -5,14 +5,14 @@ use std::ops::Range;
 
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
-use super::diff::{ADDED_STYLE, LINE_NUMBER_STYLE, REMOVED_STYLE, code_line};
-use super::project::{SEPARATOR_STYLE, UNFOCUSED_SELECTION_STYLE};
-use super::theme::HINT_STYLE;
-use super::{SELECTION_STYLE, icons, scrolled_to, selected_cols, theme};
+use super::diff::{added_style, code_line, line_number_style, removed_style};
+use super::project::{separator_style, unfocused_selection_style};
+use super::theme::hint_style;
+use super::{icons, scrolled_to, selected_cols, selection_style, theme};
 use crate::commit::{CommitPanel, DisplayRow, Tick};
 use crate::git::{Change, DiffLine, DiffLineKind, FileStatus};
 use crate::text::counted;
@@ -23,13 +23,18 @@ const MESSAGE_HEIGHT: u16 = 6;
 const LEFT_MIN_WIDTH: u16 = 34;
 const LEFT_MAX_WIDTH: u16 = 60;
 const GROUP_STYLE: Style = Style::new().add_modifier(Modifier::BOLD);
-const CURRENT_CHUNK_STYLE: Style = Style::new()
-    .fg(Color::Rgb(0xff, 0xc6, 0x6d))
-    .add_modifier(Modifier::BOLD);
-const BUTTON_STYLE: Style = Style::new()
-    .fg(Color::Rgb(0xff, 0xff, 0xff))
-    .bg(Color::Rgb(0x36, 0x58, 0x80))
-    .add_modifier(Modifier::BOLD);
+fn current_chunk_style() -> Style {
+    Style::new()
+        .fg(theme::active().function)
+        .add_modifier(Modifier::BOLD)
+}
+fn button_style() -> Style {
+    let p = theme::active();
+    Style::new()
+        .fg(p.on_accent)
+        .bg(p.button_background)
+        .add_modifier(Modifier::BOLD)
+}
 
 /// The dialog as drawn.
 #[derive(Clone, Copy)]
@@ -74,7 +79,7 @@ pub fn render(frame: &mut Frame, view: CommitView, screen: Rect) -> Drawn {
     ])
     .areas(inner);
     let line = vec![Line::raw("│"); divider.height.into()];
-    frame.render_widget(Paragraph::new(line).style(SEPARATOR_STYLE), divider);
+    frame.render_widget(Paragraph::new(line).style(separator_style()), divider);
     let diff = render_diff(frame, view.panel, diff);
     let [rows, rule, message, button_rule, buttons] = Layout::vertical([
         Constraint::Fill(1),
@@ -87,7 +92,7 @@ pub fn render(frame: &mut Frame, view: CommitView, screen: Rect) -> Drawn {
     let hits = render_rows(frame, view, rows);
     for area in [rule, button_rule] {
         let line = "─".repeat(area.width.into());
-        frame.render_widget(Paragraph::new(line).style(SEPARATOR_STYLE), area);
+        frame.render_widget(Paragraph::new(line).style(separator_style()), area);
     }
     render_message(frame, view, message);
     render_buttons(frame, view.panel, buttons);
@@ -113,7 +118,7 @@ fn render_rows(frame: &mut Frame, view: CommitView, area: Rect) -> Vec<Option<Hi
     let tracked = panel.tracked_count();
     if panel.rows().is_empty() {
         frame.render_widget(
-            Paragraph::new(Span::styled(" No changes", HINT_STYLE)),
+            Paragraph::new(Span::styled(" No changes", hint_style())),
             area,
         );
         return Vec::new();
@@ -122,7 +127,7 @@ fn render_rows(frame: &mut Frame, view: CommitView, area: Rect) -> Vec<Option<Hi
     let title = |name: &str, count: usize| {
         Line::from(vec![
             Span::styled(format!(" ▾ {name} "), GROUP_STYLE),
-            Span::styled(counted(count, "file"), HINT_STYLE),
+            Span::styled(counted(count, "file"), hint_style()),
         ])
     };
     // each shown line, and the hit it is (group titles are none)
@@ -163,9 +168,9 @@ fn render_rows(frame: &mut Frame, view: CommitView, area: Rect) -> Vec<Option<Hi
     let top = scrolled_to(panel.scroll.get(), selected_line, height);
     panel.scroll.set(top);
     let selection = if view.has_focus && !panel.is_editing_message() {
-        SELECTION_STYLE
+        selection_style()
     } else {
-        UNFOCUSED_SELECTION_STYLE
+        unfocused_selection_style()
     };
     let width: usize = area.width.into();
     let hits = lines
@@ -210,7 +215,7 @@ fn folder_line(depth: usize, is_open: bool, tick: &str, name: &str, count: usize
     Line::from(vec![
         Span::raw(format!("{indent} {arrow} {tick} ")),
         Span::styled(format!("{name}/"), GROUP_STYLE),
-        Span::styled(format!(" {}", counted(count, "file")), HINT_STYLE),
+        Span::styled(format!(" {}", counted(count, "file")), hint_style()),
     ])
 }
 
@@ -243,7 +248,7 @@ fn render_message(frame: &mut Frame, view: CommitView, area: Rect) {
     let is_empty = buffer.line_count() == 1 && buffer.line_len(0) == 0;
     if is_empty && !is_typing {
         let hint = " Commit message (Tab to type)";
-        frame.render_widget(Paragraph::new(Span::styled(hint, HINT_STYLE)), area);
+        frame.render_widget(Paragraph::new(Span::styled(hint, hint_style())), area);
         return;
     }
     let height = usize::from(area.height);
@@ -259,7 +264,7 @@ fn render_message(frame: &mut Frame, view: CommitView, area: Rect) {
             let mut spans = vec![Span::raw(" ")];
             for (col, c) in buffer.line(line).chars().take(len).enumerate() {
                 let style = if is_selected(col) {
-                    SELECTION_STYLE
+                    selection_style()
                 } else {
                     Style::new()
                 };
@@ -267,7 +272,7 @@ fn render_message(frame: &mut Frame, view: CommitView, area: Rect) {
             }
             // a selected line break shows as one cell
             if is_selected(len) {
-                spans.push(Span::styled(" ", SELECTION_STYLE));
+                spans.push(Span::styled(" ", selection_style()));
             }
             Line::from(spans)
         })
@@ -288,7 +293,7 @@ fn render_message(frame: &mut Frame, view: CommitView, area: Rect) {
     };
     if mode.len() <= room {
         frame.render_widget(
-            Paragraph::new(Line::styled(mode, HINT_STYLE).right_aligned()),
+            Paragraph::new(Line::styled(mode, hint_style()).right_aligned()),
             bottom,
         );
     }
@@ -303,7 +308,7 @@ fn render_diff(frame: &mut Frame, panel: &CommitPanel, area: Rect) -> Option<(Re
     let [title, body] = Layout::vertical([Constraint::Length(1), Constraint::Fill(1)]).areas(area);
     let Some(preview) = panel.preview() else {
         frame.render_widget(
-            Paragraph::new(Span::styled(" No file selected", HINT_STYLE)),
+            Paragraph::new(Span::styled(" No file selected", hint_style())),
             body,
         );
         return None;
@@ -320,7 +325,7 @@ fn render_diff(frame: &mut Frame, panel: &CommitPanel, area: Rect) -> Option<(Re
                 title,
             );
             frame.render_widget(
-                Paragraph::new(Span::styled(format!(" {reason}"), HINT_STYLE)),
+                Paragraph::new(Span::styled(format!(" {reason}"), hint_style())),
                 body,
             );
             return None;
@@ -335,10 +340,10 @@ fn render_diff(frame: &mut Frame, panel: &CommitPanel, area: Rect) -> Option<(Re
                 Style::new().fg(theme::git_color(FileStatus::Added)),
             ),
             Span::raw(" "),
-            Span::styled(format!("-{}", count(DiffLineKind::Removed)), HINT_STYLE),
+            Span::styled(format!("-{}", count(DiffLineKind::Removed)), hint_style()),
             Span::styled(
                 "   ]c [c change  J K line  x X tick  d roll back  Ctrl+D/U scroll",
-                HINT_STYLE,
+                hint_style(),
             ),
         ])),
         title,
@@ -392,7 +397,7 @@ fn diff_line(
     if line.kind == DiffLineKind::Gap {
         return Line::styled(
             format!("{mark} {:>digits$}  {:>digits$} ⋯", "", ""),
-            HINT_STYLE,
+            hint_style(),
         );
     }
     let number = |number: Option<usize>| number.map_or_else(String::new, |n| n.to_string());
@@ -411,14 +416,14 @@ fn diff_line(
             },
             Style::new(),
         ),
-        DiffLineKind::Added => ("+ ", ADDED_STYLE),
-        DiffLineKind::Removed => ("- ", REMOVED_STYLE),
+        DiffLineKind::Added => ("+ ", added_style()),
+        DiffLineKind::Removed => ("- ", removed_style()),
         _ => ("  ", Style::new()),
     };
     let mark_style = if mark.starts_with('»') {
-        CURRENT_CHUNK_STYLE
+        current_chunk_style()
     } else {
-        HINT_STYLE
+        hint_style()
     };
     let lead = mark.chars().count() + numbers.chars().count() + sign.chars().count();
     let mut code = code_line(
@@ -431,7 +436,7 @@ fn diff_line(
     code.spans.insert(0, Span::styled(sign, background));
     code.spans.insert(
         0,
-        Span::styled(numbers, LINE_NUMBER_STYLE.patch(background)),
+        Span::styled(numbers, line_number_style().patch(background)),
     );
     code.spans
         .insert(0, Span::styled(mark.to_string(), mark_style));
@@ -461,11 +466,11 @@ fn render_buttons(frame: &mut Frame, panel: &CommitPanel, area: Rect) {
     let amend = if panel.is_amend() { "[x]" } else { "[ ]" };
     let with_keys = Line::from(vec![
         Span::raw(format!(" {amend} Amend ")),
-        Span::styled("Ctrl+A  ", HINT_STYLE),
-        Span::styled(" Commit ", BUTTON_STYLE),
-        Span::styled(" Ctrl+C  ", HINT_STYLE),
-        Span::styled(" & Push ", BUTTON_STYLE),
-        Span::styled(" Ctrl+P", HINT_STYLE),
+        Span::styled("Ctrl+A  ", hint_style()),
+        Span::styled(" Commit ", button_style()),
+        Span::styled(" Ctrl+C  ", hint_style()),
+        Span::styled(" & Push ", button_style()),
+        Span::styled(" Ctrl+P", hint_style()),
     ]);
     // a narrow dialog keeps the buttons and leaves out their keys
     let line = if with_keys.width() <= usize::from(area.width) {
@@ -473,9 +478,9 @@ fn render_buttons(frame: &mut Frame, panel: &CommitPanel, area: Rect) {
     } else {
         Line::from(vec![
             Span::raw(format!(" {amend} Amend  ")),
-            Span::styled(" Commit ", BUTTON_STYLE),
+            Span::styled(" Commit ", button_style()),
             Span::raw(" "),
-            Span::styled(" & Push ", BUTTON_STYLE),
+            Span::styled(" & Push ", button_style()),
         ])
     };
     frame.render_widget(Paragraph::new(line), area);
@@ -507,21 +512,21 @@ mod tests {
             .iter()
             .find(|span| span.content == "fn")
             .unwrap();
-        assert_eq!(keyword.style.bg, ADDED_STYLE.bg);
+        assert_eq!(keyword.style.bg, added_style().bg);
         assert_eq!(keyword.style.fg, theme::style_for("keyword").fg);
         assert!(
             drawn
                 .spans
                 .iter()
                 .skip(1)
-                .all(|span| span.style.bg == ADDED_STYLE.bg)
+                .all(|span| span.style.bg == added_style().bg)
         );
         let left_out = diff_line(&line, &highlights, " [ ]", false, 2, 24);
         assert!(
             left_out
                 .spans
                 .iter()
-                .all(|span| span.style.bg != ADDED_STYLE.bg)
+                .all(|span| span.style.bg != added_style().bg)
         );
     }
 }

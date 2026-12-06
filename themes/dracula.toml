@@ -1,0 +1,23 @@
+# Dracula: https://draculatheme.com
+
+[colors]
+background = "#282a36"
+foreground = "#f8f8f2"
+accent = "#bd93f9"
+info = "#8be9fd"
+success = "#50fa7b"
+warning = "#ffb86c"
+error = "#ff5555"
+highlight = "#ff79c6"
+muted = "#6272a4"
+border = "#44475a"
+
+[syntax]
+keyword = "#ff79c6"
+string = "#f1fa8c"
+number = "#bd93f9"
+comment = "#6272a4"
+function = "#50fa7b"
+field = "#8be9fd"
+attribute = "#ffb86c"
+tag = "#ff79c6"

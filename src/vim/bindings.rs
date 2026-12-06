@@ -1033,6 +1033,7 @@ fn bind_popups(keymap: &mut Keymap) {
         (&[LEADER, 's', 'b'], Action::SearchFileLines),
         (&[LEADER, 's', 'R'], Action::ResumeSearch),
         (&[LEADER, 's', 'c'], Action::OpenCommandHistory),
+        (&[LEADER, 'u', 's'], Action::OpenSettings),
     ];
     for mode in [
         Mode::Normal,

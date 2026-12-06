@@ -3,22 +3,33 @@
 
 use ratatui::Frame;
 use ratatui::layout::Rect;
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Clear, Paragraph};
+use ratatui::widgets::{Block, BorderType, Paragraph};
 
-use super::theme::{BORDER_STYLE, POPUP_STYLE};
+use super::theme;
+use super::theme::{border_style, popup_style};
 use crate::which_key::Guide;
 
-const TITLE_STYLE: Style = Style::new()
-    .fg(Color::Rgb(0xcc, 0x78, 0x32))
-    .add_modifier(Modifier::BOLD);
-const KEY_STYLE: Style = Style::new()
-    .fg(Color::Rgb(0xff, 0xc6, 0x6d))
-    .add_modifier(Modifier::BOLD);
-const ARROW_STYLE: Style = Style::new().fg(Color::Rgb(0x6f, 0x73, 0x7a));
-const LABEL_STYLE: Style = Style::new().fg(Color::Rgb(0xa9, 0xb7, 0xc6));
-const GROUP_STYLE: Style = Style::new().fg(Color::Rgb(0x98, 0x76, 0xaa));
+fn title_style() -> Style {
+    Style::new()
+        .fg(theme::active().keyword)
+        .add_modifier(Modifier::BOLD)
+}
+fn key_style() -> Style {
+    Style::new()
+        .fg(theme::active().function)
+        .add_modifier(Modifier::BOLD)
+}
+fn arrow_style() -> Style {
+    Style::new().fg(theme::active().muted_dim)
+}
+fn label_style() -> Style {
+    Style::new().fg(theme::active().foreground)
+}
+fn group_style() -> Style {
+    Style::new().fg(theme::active().field)
+}
 const ARROW: &str = " → ";
 
 /// Draws the guide in the bottom right corner of `area`; returns the rect of its rows, one
@@ -36,13 +47,13 @@ pub fn render(frame: &mut Frame, guide: &Guide, area: Rect) -> Rect {
         .zip(&keys)
         .map(|(item, key)| {
             let label = if item.is_group {
-                Span::styled(format!("+{}", item.label), GROUP_STYLE)
+                Span::styled(format!("+{}", item.label), group_style())
             } else {
-                Span::styled(item.label, LABEL_STYLE)
+                Span::styled(item.label, label_style())
             };
             Line::from(vec![
-                Span::styled(format!(" {key:>key_width$}"), KEY_STYLE),
-                Span::styled(ARROW, ARROW_STYLE),
+                Span::styled(format!(" {key:>key_width$}"), key_style()),
+                Span::styled(ARROW, arrow_style()),
                 label,
                 Span::raw(" "),
             ])
@@ -59,12 +70,12 @@ pub fn render(frame: &mut Frame, guide: &Guide, area: Rect) -> Rect {
     let width = (content_width as u16 + 2).min(area.width);
     let height = (lines.len() as u16 + 2).min(area.height);
     let popup = Rect::new(area.right() - width, area.bottom() - height, width, height);
-    frame.render_widget(Clear, popup);
+    super::clear(frame, popup);
     let block = Block::bordered()
         .border_type(BorderType::Rounded)
-        .border_style(BORDER_STYLE)
-        .title(Span::styled(title, TITLE_STYLE))
-        .style(POPUP_STYLE);
+        .border_style(border_style())
+        .title(Span::styled(title, title_style()))
+        .style(popup_style());
     let rows = block.inner(popup);
     frame.render_widget(block, popup);
     frame.render_widget(Paragraph::new(lines), rows);

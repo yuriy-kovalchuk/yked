@@ -1,0 +1,23 @@
+# Gruvbox Light: https://github.com/morhetz/gruvbox
+
+[colors]
+background = "#fbf1c7"
+foreground = "#3c3836"
+accent = "#b57614"
+info = "#427b58"
+success = "#79740e"
+warning = "#af3a03"
+error = "#9d0006"
+highlight = "#8f3f71"
+muted = "#928374"
+border = "#d5c4a1"
+
+[syntax]
+keyword = "#cc241d"
+string = "#98971a"
+number = "#b16286"
+comment = "#928374"
+function = "#98971a"
+field = "#458588"
+attribute = "#d79921"
+tag = "#458588"

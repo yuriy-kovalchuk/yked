@@ -32,16 +32,10 @@ start the next one until `make check` is green.
 - Gutter breakpoints, Debug tool window (Frames, Variables, Watches), step toolbar, inline values.
 - → verify: fake-adapter integration test; manual sessions with codelldb and delve.
 
-## Config
-
-- Settings and persistence for toggles and decisions.
-- Theme support.
-
 ## Blocked
 
-- On the kitty keyboard protocol: Double-Shift for Search Everywhere, Ctrl+Enter to commit.
-- On a config file: a theme file (TOML), and `<Space>uf` (auto-format toggle; until M8 it
-  can only switch autoindent, so decide global or per tab, and keep it across restarts).
+- On a decision: `<Space>uf` (auto-format toggle; until M8 it can only switch autoindent;
+  global or per project, now that settings are kept per project).
 
 ## Working rules
 

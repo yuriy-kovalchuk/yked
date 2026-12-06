@@ -49,10 +49,12 @@ const HELP = [
     {"keys": ["\u003cEsc>", ":noh\u003cCR>"], "what": "hide the match highlights", "why": "the highlights are in the way after a search", "steps": "\u003cEsc> in NORMAL mode hides them; n brings them back"},
     {"keys": ["d/foo\u003cCR>"], "what": "searches are motions too: delete up to the next foo", "why": "delete up to some text, however far", "before": "|a b foo", "typed": "d/foo\u003cCR>", "after": "|foo"},
   ]},
-  {"title": "Toggles (\u003cSpace>u)", "modes": ["NORMAL"], "intro": ["\u003cSpace>u and a pause lists these toggles; each applies to every window."], "entries": [
+  {"title": "Toggles (\u003cSpace>u)", "modes": ["NORMAL", "PROJECT"], "intro": ["\u003cSpace>u and a pause lists these toggles; each applies to every window."], "entries": [
     {"keys": ["\u003cSpace>uL"], "what": "line numbers counted from the cursor's line, or from the top (again)", "why": "see how far a line is, to jump there with 5j or delete it with d5j", "steps": "the line 5 rows down is numbered 5: type 5j to go there; \u003cSpace>uL shows 1, 2, 3 ... again"},
     {"keys": ["\u003cSpace>up"], "what": "brackets and quotes typed in pairs, or one at a time (again)", "why": "type a lone ( or \" in prose, where a pair gets in the way", "steps": "\u003cSpace>up, then type as usual: ( stays alone; \u003cSpace>up again brings the pairs back"},
     {"keys": ["\u003cSpace>uW"], "what": "show spaces as faint dots and tabs as arrows (again: hide them)", "why": "spot trailing spaces, or tabs mixed with spaces in an indent", "steps": "\u003cSpace>uW: every space shows as · and every tab as →; \u003cSpace>uW again hides them"},
+    {"keys": ["\u003cSpace>us"], "what": "the panel of these toggles, the tree's and the theme, in one place; the project keeps them", "why": "set the toggles and the theme once, and have them kept for this project", "steps": "\u003cSpace>us opens the panel; \u003cCR> flips a toggle or opens the theme picker, kept in the project's .yked folder"},
+    {"keys": ["j", "k"], "what": "in the settings panel: move down / up the rows", "why": "reach a toggle without leaving the home row", "steps": "\u003cSpace>us opens the panel; j and k move, \u003cCR> flips the row"},
   ]},
   {"title": "Scrolling and jumping back", "modes": ["NORMAL", "VISUAL", "PREVIEW"], "intro": ["Jumps are the moves that go far: G gg M / ? n N * # % { } ( ) :42, opening a file or tab.", "Each window remembers them, so Ctrl+O takes you back to where you were.", "The view keeps 4 lines above and below the cursor and 8 columns beside it, so you", "always see what comes next."], "entries": [
     {"keys": ["Ctrl+D", "Ctrl+U"], "what": "scroll half a page down / up, the cursor moving along (a count: lines)", "why": "read through a long file", "steps": "Ctrl+D moves half a window down, the cursor with it; Ctrl+U back up"},
@@ -374,6 +376,7 @@ const HELP = [
     {"keys": [":'\u003c,'>s/{old}/{new}/g"], "what": "the same on the selected lines (: in VISUAL types the '\u003c,'>)", "why": "replace only in a few lines", "before": "|a\na\na", "typed": "Vj:s/a/b/\u003cCR>", "after": "b\n|b\na"},
     {"keys": [":42", ":$"], "what": "go to line 42 (any number) / the last line", "why": "go to a line an error message names", "before": "|a\nb\nc", "typed": ":2\u003cCR>", "after": "a\n|b\nc"},
     {"keys": [":help", ":h"], "what": "this help", "why": "look up keys", "steps": ":h\u003cCR> opens this help"},
+    {"keys": [":settings"], "what": "the panel of this project's toggles and theme", "why": "set the toggles once, kept for this project", "steps": ":settings\u003cCR> opens the panel; \u003cCR> flips a toggle or opens the theme picker"},
     {"keys": [":sus", ":st"], "what": "pause yked like Ctrl+Z (also :suspend, :stop)", "why": "drop to the shell for a moment", "steps": ":sus\u003cCR>, run a command, fg to come back"},
     {"keys": ["\u003cCR>", "\u003cEsc>", "Ctrl+C", "\u003cBS>"], "what": "run / cancel / cancel / delete a character", "why": "run or cancel what you typed after :", "steps": "\u003cCR> runs it; \u003cEsc> cancels; \u003cBS> on an empty line cancels too"},
   ]},

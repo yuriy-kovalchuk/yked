@@ -171,10 +171,11 @@ follows it).
 | `src/git/` | Git through the installed `git` command: `run` (how every command is built, and why), `GitWatch` (file watcher + worker thread), one file per operation. Tests use `testing::git_repository` and `testing::git_repository_with_remote` (a bare remote and a second clone). |
 | `src/graphics/` | Showing images in the terminal (the Markdown preview's pictures, kitty graphics protocol): `payload` (an image file's size and base64, cached), `protocol` (the escape sequences — the only place they are written), and the diff-based sync; the preview's image slots come from `src/ui/markdown.rs`. |
 | `src/search.rs`, `find_in_files.rs`, `popup.rs` | Search Everywhere, Find/Replace in Files, and the popup a query is typed in. |
-| `src/prompt_history.rs`, `command_picker.rs` | The `:` line's and the search prompt's history (`<Up>` / `<Down>`), and `<Space>sc`'s list of earlier commands (drawn by `src/ui/command_picker.rs`). |
+| `src/prompt_history.rs`, `command_picker.rs` | The `:` line's and the search prompt's history (`<Up>` / `<Down>`), and `<Space>sc`'s list of earlier commands (drawn by `src/ui/command_picker.rs`); `theme_picker.rs` is the theme picker the settings panel's theme row opens (drawn by `src/ui/theme_picker.rs`). |
 | `src/file_dialog.rs` | The Project tree's New / Rename / Delete dialogs (a `Popup`) and carrying them out on disk; drawn by `src/ui/file_dialog.rs`. |
+| `src/settings.rs`, `settings_panel.rs` | The settings (`<Space>us` / `:settings`): the view toggles and the theme, kept in the project's `.yked/settings` under a global `~/.yked/settings`, and the panel's list and selection; drawn by `src/ui/settings.rs`. |
 | `src/which_key.rs` | The leader's guide (which-key): short names for leader keys and groups (`LABELS`, `GROUPS`; name a new leader key there), the keys that can follow; drawn by `src/ui/which_key.rs`. |
-| `src/ui/` | Drawing: `mod.rs` (windows, text, status), one file per popup, `theme.rs` (colours), `icons.rs`, `markdown.rs` (the Markdown preview's page, cached per text and width), `start.rs` (the keys an empty window shows; update `HINTS` and its test if those keys change). |
+| `src/ui/` | Drawing: `mod.rs` (windows, text, status), one file per popup, `theme.rs` (the active theme and the styles drawn from it), `palettes.rs` (the roles a theme sets, read from `themes/`), `icons.rs`, `markdown.rs` (the Markdown preview's page, cached per text and width), `start.rs` (the keys an empty window shows; update `HINTS` and its test if those keys change). |
 | `src/testing.rs` | Test helpers (section 7). |
 
 ### 5.3 Editor state you must know
@@ -334,8 +335,9 @@ runtime.
 - Drawing code only reads state. The exceptions: `View.viewport` and `center_cursor`
   are `Cell`s that drawing updates to keep the cursor visible, and `Editor.windows_area`
   records where the windows were drawn, so `Ctrl+W +` resizes by screen cells.
-- Colours: Darcula palette. Styles every popup shares (background, border, hints, titles)
-  are in `src/ui/theme.rs`; a file's own colours are constants at its top. Draw a popup's
+- Colours: Darcula palette. The styles every popup shares (background, border, hints, titles)
+  and the theme's roles are in `src/ui/theme.rs` and `src/ui/palettes.rs`; a file's own colours
+  are small functions of `theme::active()`. Draw a popup's
   box with `popup_frame` and place it with `popup_area` (`src/ui/mod.rs`); a typed field
   with `input`.
 - A popup's typed query: implement `popup::QueryInput` (`edit_query`) and get typing,
@@ -373,6 +375,15 @@ release. yked follows nvim-treesitter's pins (what LazyVim uses).
 5. **Look:** open a file of each bumped language (`make run ARGS=file`).
 6. **Record:** a line in `CHANGELOG.md` (`### Changed`) naming the bumped languages, and the
    licences in `grammars/LICENSES.md` if a repository changed.
+
+### 6.9 Add a theme
+
+1. Copy a theme in `themes/` (`dracula.toml`) to `themes/<name>.toml`; the name is the file's.
+   `themes/README.md` says what each key colours. Take the colours from the theme's own
+   Neovim colourscheme (what LazyVim shows).
+2. `make check`: `palettes::tests::every_theme_file_reads` names a mistake with its line.
+3. Look: `make run`, `<Space>us`, pick it.
+4. A line in `CHANGELOG.md`.
 
 ## 7. Writing tests
 

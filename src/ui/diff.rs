@@ -6,29 +6,44 @@ use std::ops::Range;
 
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 use ropey::Rope;
 
-use super::theme::{BORDER_STYLE, HINT_STYLE, TITLE_STYLE};
+use super::theme::{TITLE_STYLE, border_style, hint_style};
 use super::{theme, visible_line};
 use crate::diff_view::{DiffView, Right, Side};
 use crate::git::RowKind;
 use crate::text::counted;
 
-/// Darcula's diff colours: added lines on green, removed on grey, changed on blue.
-pub(super) const ADDED_STYLE: Style = Style::new().bg(Color::Rgb(0x29, 0x44, 0x36));
-pub(super) const REMOVED_STYLE: Style = Style::new().bg(Color::Rgb(0x48, 0x4a, 0x4a));
-pub(super) const MODIFIED_STYLE: Style = Style::new().bg(Color::Rgb(0x2c, 0x3d, 0x52));
+/// The diff colours: added lines on green, removed on grey, changed on blue, in the active
+/// theme.
+pub(super) fn added_style() -> Style {
+    Style::new().bg(theme::active().add_ground)
+}
+pub(super) fn removed_style() -> Style {
+    Style::new().bg(theme::active().removed_ground)
+}
+pub(super) fn modified_style() -> Style {
+    Style::new().bg(theme::active().modified_ground)
+}
 /// Where one side has no line opposite the other's.
-pub(super) const GAP_STYLE: Style = Style::new().bg(Color::Rgb(0x32, 0x33, 0x35));
-pub(super) const LINE_NUMBER_STYLE: Style = Style::new().fg(Color::Rgb(0x60, 0x63, 0x66));
-const ARROW_STYLE: Style = Style::new()
-    .fg(Color::Rgb(0xff, 0xc6, 0x6d))
-    .add_modifier(Modifier::BOLD);
+pub(super) fn gap_style() -> Style {
+    Style::new().bg(theme::active().dim_row_background)
+}
+pub(super) fn line_number_style() -> Style {
+    Style::new().fg(theme::active().text_faint)
+}
+fn arrow_style() -> Style {
+    Style::new()
+        .fg(theme::active().function)
+        .add_modifier(Modifier::BOLD)
+}
 /// The changed chars inside a changed row, brighter than the row.
-const CHANGED_CHARS_STYLE: Style = Style::new().bg(Color::Rgb(0x3d, 0x5a, 0x80));
+fn changed_chars_style() -> Style {
+    Style::new().bg(theme::active().changed_chars_background)
+}
 
 /// `text` in its syntax colours over `background` (brighter on the `changed` chars), fitted
 /// to `width` columns and padded so the background fills them; later highlights go on top.
@@ -43,7 +58,7 @@ pub(super) fn code_line(
     let mut backgrounds = vec![background; text.len_chars() + 1];
     for columns in changed {
         for style in backgrounds.iter_mut().take(columns.end).skip(columns.start) {
-            *style = CHANGED_CHARS_STYLE;
+            *style = changed_chars_style();
         }
     }
     let mut styles = backgrounds.clone();
@@ -101,7 +116,7 @@ pub fn render(frame: &mut Frame, view: &DiffView, screen: Rect) {
                         format!("   {changes}   ]c [c jump   >> roll back   q close")
                     }
                 },
-                HINT_STYLE,
+                hint_style(),
             ),
         ])),
         right_header,
@@ -119,9 +134,9 @@ pub fn render(frame: &mut Frame, view: &DiffView, screen: Rect) {
     for (index, row) in rows.iter().enumerate().skip(top).take(height) {
         let (old_style, new_style) = match row.kind {
             RowKind::Same => (Style::new(), Style::new()),
-            RowKind::Added => (GAP_STYLE, ADDED_STYLE),
-            RowKind::Removed => (REMOVED_STYLE, GAP_STYLE),
-            RowKind::Modified => (MODIFIED_STYLE, MODIFIED_STYLE),
+            RowKind::Added => (gap_style(), added_style()),
+            RowKind::Removed => (removed_style(), gap_style()),
+            RowKind::Modified => (modified_style(), modified_style()),
         };
         old_lines.push(side_line(
             view.old_side(index),
@@ -138,9 +153,9 @@ pub fn render(frame: &mut Frame, view: &DiffView, screen: Rect) {
         // the arrow on the change `>>` would roll back
         let is_current = current.as_ref().is_some_and(|rows| rows.contains(&index));
         arrows.push(if is_current {
-            Line::styled("»", ARROW_STYLE)
+            Line::styled("»", arrow_style())
         } else {
-            Line::styled("│", BORDER_STYLE)
+            Line::styled("│", border_style())
         });
     }
     frame.render_widget(Paragraph::new(arrows), divider);
@@ -152,7 +167,7 @@ pub fn render(frame: &mut Frame, view: &DiffView, screen: Rect) {
 fn side_line(side: Option<Side>, background: Style, digits: usize, width: u16) -> Line<'static> {
     let width = usize::from(width);
     let Some(side) = side else {
-        return Line::styled(" ".repeat(width), GAP_STYLE);
+        return Line::styled(" ".repeat(width), gap_style());
     };
     let number = format!(" {:>digits$} ", side.number);
     let mut line = code_line(
@@ -162,8 +177,10 @@ fn side_line(side: Option<Side>, background: Style, digits: usize, width: u16) -
         side.changed,
         width.saturating_sub(number.chars().count()),
     );
-    line.spans
-        .insert(0, Span::styled(number, LINE_NUMBER_STYLE.patch(background)));
+    line.spans.insert(
+        0,
+        Span::styled(number, line_number_style().patch(background)),
+    );
     line
 }
 
@@ -195,11 +212,11 @@ mod tests {
         assert!(row(3).contains(" 2 keep") && row(3).matches("keep").count() == 2);
         // the added line on the right, a gap on the left
         assert!(row(4).contains(" 3 added"), "{}", row(4));
-        assert_eq!(screen[(3, 4)].bg, GAP_STYLE.bg.unwrap());
-        assert_eq!(screen[(3, 2)].bg, MODIFIED_STYLE.bg.unwrap());
+        assert_eq!(screen[(3, 4)].bg, gap_style().bg.unwrap());
+        assert_eq!(screen[(3, 2)].bg, modified_style().bg.unwrap());
         let added_x = row(4).find("added").unwrap();
         let added_x = row(4)[..added_x].chars().count() as u16;
-        assert_eq!(screen[(added_x, 4)].bg, ADDED_STYLE.bg.unwrap());
+        assert_eq!(screen[(added_x, 4)].bg, added_style().bg.unwrap());
     }
 
     #[test]

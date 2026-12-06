@@ -3,19 +3,24 @@
 
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
-use super::diff::{ADDED_STYLE, GAP_STYLE, LINE_NUMBER_STYLE, MODIFIED_STYLE, code_line};
-use super::theme::{BORDER_STYLE, HINT_STYLE, TITLE_STYLE};
+use super::diff::{added_style, code_line, gap_style, line_number_style, modified_style};
+use super::theme;
+use super::theme::{TITLE_STYLE, border_style, hint_style};
 use crate::git::merge::RegionKind;
 use crate::merge_view::{MergeRow, MergeView, Resolution};
 
-const CONFLICT_STYLE: Style = Style::new().bg(Color::Rgb(0x5c, 0x35, 0x35));
-const ARROW_STYLE: Style = Style::new()
-    .fg(Color::Rgb(0xff, 0xc6, 0x6d))
-    .add_modifier(Modifier::BOLD);
+fn conflict_style() -> Style {
+    Style::new().bg(theme::active().conflict_background)
+}
+fn arrow_style() -> Style {
+    Style::new()
+        .fg(theme::active().function)
+        .add_modifier(Modifier::BOLD)
+}
 
 #[derive(Clone, Copy)]
 enum Pane {
@@ -62,7 +67,7 @@ pub fn render(frame: &mut Frame, view: &MergeView, screen: Rect) {
         frame.render_widget(Paragraph::new(Span::styled(title, TITLE_STYLE)), area);
     }
     let hint = " ]c [c change   >> take yours   << take theirs (both: press both)   x neither   Ctrl+S save   q close";
-    frame.render_widget(Paragraph::new(Span::styled(hint, HINT_STYLE)), keys);
+    frame.render_widget(Paragraph::new(Span::styled(hint, hint_style())), keys);
 
     let rows = view.rows();
     let height = usize::from(body.height);
@@ -82,9 +87,9 @@ pub fn render(frame: &mut Frame, view: &MergeView, screen: Rect) {
         shown()
             .map(|row| {
                 if view.current() == Some(row.region) {
-                    Line::styled(mark, ARROW_STYLE)
+                    Line::styled(mark, arrow_style())
                 } else {
-                    Line::styled("│", BORDER_STYLE)
+                    Line::styled("│", border_style())
                 }
             })
             .collect()
@@ -117,10 +122,10 @@ fn pane_line(
     };
     let background = match pane {
         _ if !changed_here => Style::new(),
-        _ if resolution == Resolution::Unresolved => CONFLICT_STYLE,
+        _ if resolution == Resolution::Unresolved => conflict_style(),
         Pane::Result if resolution == Resolution::Ignored => Style::new(),
-        Pane::Result => ADDED_STYLE,
-        Pane::Ours | Pane::Theirs => MODIFIED_STYLE,
+        Pane::Result => added_style(),
+        Pane::Ours | Pane::Theirs => modified_style(),
     };
     let line = match pane {
         Pane::Ours => row.ours,
@@ -128,7 +133,11 @@ fn pane_line(
         Pane::Theirs => row.theirs,
     };
     let Some(line) = line else {
-        let style = if is_changed { GAP_STYLE } else { Style::new() };
+        let style = if is_changed {
+            gap_style()
+        } else {
+            Style::new()
+        };
         return Line::styled(" ".repeat(width), style);
     };
     let (text, highlights) = match pane {
@@ -144,7 +153,9 @@ fn pane_line(
         &[],
         width.saturating_sub(number.chars().count()),
     );
-    code.spans
-        .insert(0, Span::styled(number, LINE_NUMBER_STYLE.patch(background)));
+    code.spans.insert(
+        0,
+        Span::styled(number, line_number_style().patch(background)),
+    );
     code
 }

@@ -521,6 +521,8 @@ pub enum Action {
     OpenSearch,
     /// `<leader>fr`: a list of the files opened lately, last first.
     OpenRecentFiles,
+    /// `<Space>us` / `:settings`: the panel of the project's toggles, kept in its `.yked` folder.
+    OpenSettings,
     /// `<leader>,`: a list of the open files, the one shown before this first.
     OpenTabSwitcher,
     /// `<Space>sw`: Find in Files for the word under the cursor (in Visual mode, the

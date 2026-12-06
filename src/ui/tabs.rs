@@ -6,7 +6,7 @@ use std::path::Path;
 
 use ratatui::Frame;
 use ratatui::layout::Rect;
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
@@ -14,16 +14,24 @@ use super::{icons, theme};
 use crate::editor::{Document, WindowContent};
 use crate::git::Status as GitStatus;
 
-const BAR_STYLE: Style = Style::new().bg(Color::Rgb(0x3c, 0x3f, 0x41));
-const TAB_STYLE: Style = Style::new().fg(Color::Rgb(0x8c, 0x8c, 0x8c));
-const ACTIVE_TAB_STYLE: Style = Style::new()
-    .fg(Color::Rgb(0xdf, 0xe1, 0xe5))
-    .bg(Color::Rgb(0x4e, 0x52, 0x54))
-    .add_modifier(Modifier::BOLD);
+fn bar_style() -> Style {
+    Style::new().bg(theme::active().background)
+}
+fn tab_style() -> Style {
+    Style::new().fg(theme::active().tab_inactive)
+}
+fn active_tab_style() -> Style {
+    let p = theme::active();
+    Style::new()
+        .fg(p.text_bright)
+        .bg(p.active_background)
+        .add_modifier(Modifier::BOLD)
+}
 /// The shown tab of a window without the focus.
-const SHOWN_TAB_STYLE: Style = Style::new()
-    .fg(Color::Rgb(0xa9, 0xb7, 0xc6))
-    .bg(Color::Rgb(0x45, 0x48, 0x4a));
+fn shown_tab_style() -> Style {
+    let p = theme::active();
+    Style::new().fg(p.foreground).bg(p.shown_background)
+}
 const MODIFIED_MARK: &str = " ●";
 
 /// Draws a window's tabs; returns which columns each shown tab took, for clicks.
@@ -50,11 +58,11 @@ pub fn render(
         columns.push((x..x.saturating_add(width), index));
         x = x.saturating_add(width);
         let style = if index == active && has_focus {
-            ACTIVE_TAB_STYLE
+            active_tab_style()
         } else if index == active {
-            SHOWN_TAB_STYLE
+            shown_tab_style()
         } else {
-            TAB_STYLE
+            tab_style()
         };
         let icon = icons::for_file(&documents[index].name());
         spans.push(Span::styled(" ", style));
@@ -68,13 +76,13 @@ pub fn render(
         let label_style = status.map_or(style, |status| style.fg(theme::git_color(status)));
         spans.push(Span::styled(label, label_style));
     }
-    frame.render_widget(Paragraph::new(Line::from(spans)).style(BAR_STYLE), area);
+    frame.render_widget(Paragraph::new(Line::from(spans)).style(bar_style()), area);
     columns
 }
 
 /// Draws the bar alone, for a window with nothing open.
 pub fn render_empty(frame: &mut Frame, area: Rect) {
-    frame.render_widget(Paragraph::default().style(BAR_STYLE), area);
+    frame.render_widget(Paragraph::default().style(bar_style()), area);
 }
 
 /// Each tab's text: its file name (with its folder when two tabs share a name) and a mark

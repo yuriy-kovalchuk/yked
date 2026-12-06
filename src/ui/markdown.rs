@@ -17,27 +17,42 @@ use regex::Regex;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use super::diff::code_line;
+use super::theme;
 use crate::editor::PageLink;
 use crate::syntax;
 use crate::text::Buffer;
 
-const HEADING_STYLE: Style = Style::new()
-    .fg(Color::Rgb(0xcc, 0x78, 0x32))
-    .add_modifier(Modifier::BOLD);
+fn main_heading_style() -> Style {
+    Style::new()
+        .fg(theme::active().keyword)
+        .add_modifier(Modifier::BOLD)
+}
 /// Headings 4 to 6 step down from the others: lighter, then plain, then grey.
-const HEADING_4_STYLE: Style = Style::new()
-    .fg(Color::Rgb(0xe8, 0xbf, 0x6a))
-    .add_modifier(Modifier::BOLD);
+fn heading_4_style() -> Style {
+    Style::new()
+        .fg(theme::active().tag)
+        .add_modifier(Modifier::BOLD)
+}
 const HEADING_5_STYLE: Style = Style::new().add_modifier(Modifier::BOLD);
-const HEADING_6_STYLE: Style = Style::new()
-    .fg(Color::Rgb(0x80, 0x80, 0x80))
-    .add_modifier(Modifier::BOLD);
-const QUIET_STYLE: Style = Style::new().fg(Color::Rgb(0x80, 0x80, 0x80));
-const LINK_STYLE: Style = Style::new()
-    .fg(Color::Rgb(0x58, 0x9d, 0xf6))
-    .add_modifier(Modifier::UNDERLINED);
-const CODE_STYLE: Style = Style::new().bg(Color::Rgb(0x3c, 0x3f, 0x41));
-const CODE_BLOCK_STYLE: Style = Style::new().bg(Color::Rgb(0x31, 0x33, 0x35));
+fn heading_6_style() -> Style {
+    Style::new()
+        .fg(theme::active().muted)
+        .add_modifier(Modifier::BOLD)
+}
+fn quiet_style() -> Style {
+    Style::new().fg(theme::active().muted)
+}
+fn link_style() -> Style {
+    Style::new()
+        .fg(theme::active().link)
+        .add_modifier(Modifier::UNDERLINED)
+}
+fn code_style() -> Style {
+    Style::new().bg(theme::active().background)
+}
+fn code_block_style() -> Style {
+    Style::new().bg(theme::active().code_block_background)
+}
 const BULLET: &str = "• ";
 const QUOTE_BAR: &str = "│ ";
 /// A definition under its term (`Term` then `: what it means`), indented.
@@ -367,16 +382,16 @@ impl Renderer<'_> {
                 Some((_, code)) => code.push_str(&text),
                 None => self.text(&text),
             },
-            Event::Code(code) => self.push(code.to_string(), CODE_STYLE),
+            Event::Code(code) => self.push(code.to_string(), code_style()),
             Event::InlineMath(math) | Event::DisplayMath(math) => {
-                self.push(math.to_string(), CODE_STYLE)
+                self.push(math.to_string(), code_style())
             }
             Event::Html(html) | Event::InlineHtml(html) => self.html(&html),
             Event::FootnoteReference(name) => {
                 let number = self.footnote(&name);
                 let mark = superscript(&number.to_string()).unwrap_or_default();
                 self.link = Some(format!("#^{}", name.to_lowercase()));
-                self.push(mark, LINK_STYLE);
+                self.push(mark, link_style());
                 self.link = None;
             }
             Event::SoftBreak => self.push(" ".to_string(), Style::new()),
@@ -385,7 +400,7 @@ impl Renderer<'_> {
                 self.flush();
                 self.block_source = self.source;
                 let rule = "─".repeat(self.room());
-                self.emit(plain(vec![Span::styled(rule, QUIET_STYLE)]));
+                self.emit(plain(vec![Span::styled(rule, quiet_style())]));
                 self.blank();
             }
             Event::TaskListMarker(is_done) => {
@@ -411,8 +426,8 @@ impl Renderer<'_> {
             Tag::Emphasis => Some(Style::new().add_modifier(Modifier::ITALIC)),
             Tag::Strong => Some(Style::new().add_modifier(Modifier::BOLD)),
             Tag::Strikethrough => Some(Style::new().add_modifier(Modifier::CROSSED_OUT)),
-            Tag::Link { .. } => Some(LINK_STYLE),
-            Tag::Image { .. } => Some(QUIET_STYLE),
+            Tag::Link { .. } => Some(link_style()),
+            Tag::Image { .. } => Some(quiet_style()),
             Tag::Heading { level, .. } => Some(heading_style(*level)),
             Tag::DefinitionListTitle => Some(Style::new().add_modifier(Modifier::BOLD)),
             Tag::Superscript | Tag::Subscript => {
@@ -556,7 +571,7 @@ impl Renderer<'_> {
                 }
                 if let Some(underline) = underline {
                     let rule = underline.repeat(longest.saturating_sub(self.indent_width()));
-                    self.emit(plain(vec![Span::styled(rule, HEADING_STYLE)]));
+                    self.emit(plain(vec![Span::styled(rule, main_heading_style())]));
                 }
                 self.blank();
             }
@@ -643,7 +658,7 @@ impl Renderer<'_> {
                 self.push(text[done..found.start()].to_string(), Style::new());
             }
             self.link = Some(found.as_str().to_string());
-            self.push(found.as_str().to_string(), LINK_STYLE);
+            self.push(found.as_str().to_string(), link_style());
             self.link = None;
             done = found.end();
         }
@@ -715,8 +730,8 @@ impl Renderer<'_> {
             "i" | "em" => Some(Style::new().add_modifier(Modifier::ITALIC)),
             "s" | "del" | "strike" => Some(Style::new().add_modifier(Modifier::CROSSED_OUT)),
             "u" | "ins" => Some(Style::new().add_modifier(Modifier::UNDERLINED)),
-            "code" | "kbd" | "tt" => Some(CODE_STYLE),
-            "a" => Some(LINK_STYLE),
+            "code" | "kbd" | "tt" => Some(code_style()),
+            "a" => Some(link_style()),
             "summary" => Some(Style::new().add_modifier(Modifier::BOLD)),
             _ => None,
         };
@@ -731,13 +746,13 @@ impl Renderer<'_> {
                     Some(slot) => self.push_image(slot),
                     None => {
                         let alt = attribute(tag, "alt").unwrap_or_default();
-                        self.push(format!("[image: {alt}]"), QUIET_STYLE);
+                        self.push(format!("[image: {alt}]"), quiet_style());
                     }
                 }
             }
             ("summary", false, Some(style)) => {
                 self.html_break();
-                self.push("▸ ".to_string(), QUIET_STYLE);
+                self.push("▸ ".to_string(), quiet_style());
                 self.open_html(&name, style);
             }
             ("summary", true, _) => {
@@ -961,7 +976,7 @@ impl Renderer<'_> {
         match self.marker.take() {
             Some(marker) => {
                 line.push(Span::raw(" ".repeat(indent - marker.width())));
-                line.push(Span::styled(marker, QUIET_STYLE));
+                line.push(Span::styled(marker, quiet_style()));
             }
             None => line.push(Span::raw(" ".repeat(indent))),
         }
@@ -1038,12 +1053,12 @@ impl Renderer<'_> {
         };
         let highlights = syntax::highlight_code(&language, &code);
         let width = self.room().saturating_sub(1).max(1);
-        let more = CODE_BLOCK_STYLE.patch(QUIET_STYLE);
+        let more = code_block_style().patch(quiet_style());
         for (index, text) in code.lines().enumerate() {
             let colours = highlights.get(index).map_or(&[][..], Vec::as_slice);
             // wide enough for every char (a tab is at most 8 columns); its padding goes
             let room = text.chars().count() * 8 + 1;
-            let mut spans = code_line(text, colours, CODE_BLOCK_STYLE, &[], room).spans;
+            let mut spans = code_line(text, colours, code_block_style(), &[], room).spans;
             spans.pop();
             self.block_source = self.code_start + index;
             for (part, piece) in cut(&spans, width).into_iter().enumerate() {
@@ -1057,7 +1072,7 @@ impl Renderer<'_> {
                 if let Some(label) = &label {
                     padding -= label.width();
                 }
-                line.push(Span::styled(" ".repeat(padding), CODE_BLOCK_STYLE));
+                line.push(Span::styled(" ".repeat(padding), code_block_style()));
                 line.extend(label.map(|label| Span::styled(label, more)));
                 self.emit(plain(line));
             }
@@ -1099,7 +1114,7 @@ impl Renderer<'_> {
                 let mut spans = Vec::new();
                 for (column, width) in widths.iter().enumerate() {
                     if column > 0 {
-                        spans.push((Span::styled(COLUMN_GAP, QUIET_STYLE), None));
+                        spans.push((Span::styled(COLUMN_GAP, quiet_style()), None));
                     }
                     let part = cells[column].get(line).map_or(&[][..], Vec::as_slice);
                     let alignment = table.alignments.get(column).copied();
@@ -1116,7 +1131,7 @@ impl Renderer<'_> {
             }
             if index == 0 {
                 let rule: Vec<String> = widths.iter().map(|width| "─".repeat(*width)).collect();
-                self.emit(plain(vec![Span::styled(rule.join("─┼─"), QUIET_STYLE)]));
+                self.emit(plain(vec![Span::styled(rule.join("─┼─"), quiet_style())]));
             }
         }
         self.blank();
@@ -1127,10 +1142,10 @@ impl Renderer<'_> {
 /// lighter, plain and grey.
 fn heading_style(level: HeadingLevel) -> Style {
     match level {
-        HeadingLevel::H1 | HeadingLevel::H2 | HeadingLevel::H3 => HEADING_STYLE,
-        HeadingLevel::H4 => HEADING_4_STYLE,
+        HeadingLevel::H1 | HeadingLevel::H2 | HeadingLevel::H3 => main_heading_style(),
+        HeadingLevel::H4 => heading_4_style(),
         HeadingLevel::H5 => HEADING_5_STYLE,
-        HeadingLevel::H6 => HEADING_6_STYLE,
+        HeadingLevel::H6 => heading_6_style(),
     }
 }
 
@@ -1138,7 +1153,7 @@ fn heading_style(level: HeadingLevel) -> Style {
 fn quote_look(kind: Option<BlockQuoteKind>) -> (Style, Option<&'static str>) {
     let alert = |r, g, b, title| (Style::new().fg(Color::Rgb(r, g, b)), Some(title));
     match kind {
-        None => (QUIET_STYLE, None),
+        None => (quiet_style(), None),
         Some(BlockQuoteKind::Note) => alert(0x44, 0x93, 0xf8, "ⓘ Note"),
         Some(BlockQuoteKind::Tip) => alert(0x3f, 0xb9, 0x50, "✦ Tip"),
         Some(BlockQuoteKind::Important) => alert(0xab, 0x7d, 0xf8, "‼ Important"),
@@ -1665,7 +1680,7 @@ mod tests {
             .iter()
             .find(|span| span.content == "code")
             .unwrap();
-        assert_eq!(code.style.bg, CODE_STYLE.bg);
+        assert_eq!(code.style.bg, code_style().bg);
     }
 
     #[test]
@@ -1705,7 +1720,7 @@ mod tests {
         assert_eq!(rendered("---\n", 5), ["─────"]);
         assert_eq!(rendered("![logo](x.png)\n", 30), ["[image: logo]"]);
         let line = &all("[site](https://x.dev)", 30)[0];
-        assert_eq!(line.spans.last().unwrap().style, LINK_STYLE);
+        assert_eq!(line.spans.last().unwrap().style, link_style());
         assert_eq!(
             rendered("---\ntitle: x\n---\n\nbody\n", 30),
             ["body"],
@@ -1722,7 +1737,7 @@ mod tests {
         assert_eq!(text_of(&lines[2]), " fn main() {}            rust");
         assert_eq!(text_of(&lines[3]), " let x = 1;");
         assert_eq!(lines[3].width(), 30);
-        assert_eq!(lines[2].spans[0].style.bg, CODE_BLOCK_STYLE.bg);
+        assert_eq!(lines[2].spans[0].style.bg, code_block_style().bg);
         #[cfg(feature = "lang-rust")]
         assert!(
             lines[2].spans.iter().any(|span| span.content == "fn"
@@ -1876,9 +1891,9 @@ mod tests {
     fn headings_step_down_and_loose_lists_are_spaced() {
         let lines = all("### three\n#### four\n###### six\n", 20);
         let colour = |line: &Line| line.spans[0].style.fg;
-        assert_eq!(colour(&lines[0]), HEADING_STYLE.fg);
-        assert_eq!(colour(&lines[2]), HEADING_4_STYLE.fg);
-        assert_eq!(colour(&lines[4]), HEADING_6_STYLE.fg);
+        assert_eq!(colour(&lines[0]), main_heading_style().fg);
+        assert_eq!(colour(&lines[2]), heading_4_style().fg);
+        assert_eq!(colour(&lines[4]), heading_6_style().fg);
         assert_eq!(
             rendered("- one\n\n  more\n- two\n", 20),
             ["• one", "", "  more", "", "• two"]

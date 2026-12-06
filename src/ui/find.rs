@@ -3,30 +3,44 @@
 
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
-use super::theme::{BORDER_STYLE, DIM_HINT_STYLE as HINT_STYLE};
-use super::{Found, SEARCH_MATCH_STYLE, SELECTION_STYLE, line_styles, scrolled_to, visible_line};
+use super::theme;
+use super::theme::{border_style, dim_hint_style as hint_style};
+use super::{Found, line_styles, scrolled_to, search_match_style, selection_style, visible_line};
 use crate::find_in_files::{Field, FindInFiles, TextMatch};
 use crate::popup::QueryInput;
 use crate::text::Position;
 use crate::text::counted;
 
-const ERROR_STYLE: Style = Style::new().fg(Color::Rgb(0xff, 0x6b, 0x68));
-const TOGGLE_ON_STYLE: Style = Style::new()
-    .fg(Color::Rgb(0xdf, 0xe1, 0xe5))
-    .bg(Color::Rgb(0x35, 0x74, 0xf0))
-    .add_modifier(Modifier::BOLD);
-const MATCH_LINE_STYLE: Style = Style::new().bg(Color::Rgb(0x32, 0x35, 0x38));
-const KEY_STYLE: Style = Style::new()
-    .fg(Color::Rgb(0xff, 0xc6, 0x6d))
-    .add_modifier(Modifier::BOLD);
-const TIP_STYLE: Style = Style::new().fg(Color::Rgb(0x9a, 0x9e, 0xa6));
-const TIPS_TITLE_STYLE: Style = Style::new()
-    .fg(Color::Rgb(0xcc, 0x78, 0x32))
-    .add_modifier(Modifier::BOLD);
+fn error_style() -> Style {
+    Style::new().fg(theme::active().error)
+}
+fn toggle_on_style() -> Style {
+    let p = theme::active();
+    Style::new()
+        .fg(p.text_bright)
+        .bg(p.toggle_on_background)
+        .add_modifier(Modifier::BOLD)
+}
+fn match_line_style() -> Style {
+    Style::new().bg(theme::active().dim_row_background)
+}
+fn key_style() -> Style {
+    Style::new()
+        .fg(theme::active().function)
+        .add_modifier(Modifier::BOLD)
+}
+fn tip_style() -> Style {
+    Style::new().fg(theme::active().text_dim)
+}
+fn tips_title_style() -> Style {
+    Style::new()
+        .fg(theme::active().keyword)
+        .add_modifier(Modifier::BOLD)
+}
 const SEARCH_ICON: &str = "\u{f002}";
 
 /// Draws the popup over `screen`; returns the area of its result rows and the first shown.
@@ -57,7 +71,7 @@ pub fn render(frame: &mut Frame, find: &FindInFiles, screen: Rect) -> (Rect, usi
     render_header(frame, find, header);
     render_input(frame, find, input, replace);
     frame.render_widget(
-        Paragraph::new("─".repeat(rule.width.into())).style(BORDER_STYLE),
+        Paragraph::new("─".repeat(rule.width.into())).style(border_style()),
         rule,
     );
     if shows_tips(find) {
@@ -80,7 +94,7 @@ pub fn render(frame: &mut Frame, find: &FindInFiles, screen: Rect) -> (Rect, usi
         "{label}{}",
         "─".repeat(usize::from(file_rule.width).saturating_sub(label.chars().count()))
     );
-    frame.render_widget(Paragraph::new(line).style(BORDER_STYLE), file_rule);
+    frame.render_widget(Paragraph::new(line).style(border_style()), file_rule);
     render_preview(frame, find, preview);
     (results, shown)
 }
@@ -95,7 +109,11 @@ fn popup_area(screen: Rect) -> Rect {
 fn render_header(frame: &mut Frame, find: &FindInFiles, area: Rect) {
     let options = find.options();
     let toggle = |label: &'static str, is_on: bool| {
-        let style = if is_on { TOGGLE_ON_STYLE } else { HINT_STYLE };
+        let style = if is_on {
+            toggle_on_style()
+        } else {
+            hint_style()
+        };
         Span::styled(format!(" {label} "), style)
     };
     let toggles = Line::from(vec![
@@ -118,13 +136,13 @@ fn render_header(frame: &mut Frame, find: &FindInFiles, area: Rect) {
         };
         let label = directory.map_or_else(|| kind.to_string(), |path| format!("{kind}: {path}"));
         let style = if find.directory_scope().is_some() {
-            TOGGLE_ON_STYLE
+            toggle_on_style()
         } else {
-            HINT_STYLE
+            hint_style()
         };
         scope.push(Span::raw(" "));
         scope.push(Span::styled(format!(" {label} "), style));
-        scope.push(Span::styled("  Ctrl+D", HINT_STYLE));
+        scope.push(Span::styled("  Ctrl+D", hint_style()));
     }
     frame.render_widget(Paragraph::new(Line::from(scope)), area);
     frame.render_widget(Paragraph::new(toggles), area);
@@ -148,7 +166,7 @@ fn render_input(frame: &mut Frame, find: &FindInFiles, area: Rect, replace_area:
     );
     frame.render_widget(
         Paragraph::new(Line::from(vec![
-            Span::styled(shown_prompt, HINT_STYLE),
+            Span::styled(shown_prompt, hint_style()),
             Span::raw(shown_text),
         ])),
         area,
@@ -173,7 +191,7 @@ fn render_input(frame: &mut Frame, find: &FindInFiles, area: Rect, replace_area:
             usize::from(replace_area.width).saturating_sub(4 + shown_replacement.chars().count());
         frame.render_widget(
             Paragraph::new(Line::from(vec![
-                Span::styled(shown_prefix, HINT_STYLE),
+                Span::styled(shown_prefix, hint_style()),
                 Span::raw(shown_replacement),
             ])),
             replace_area,
@@ -181,7 +199,7 @@ fn render_input(frame: &mut Frame, find: &FindInFiles, area: Rect, replace_area:
         let hint = "Tab field   Ctrl+R replace   Ctrl+A replace all ";
         if hint.chars().count() <= room {
             frame.render_widget(
-                Paragraph::new(Line::styled(hint, HINT_STYLE).right_aligned()),
+                Paragraph::new(Line::styled(hint, hint_style()).right_aligned()),
                 replace_area,
             );
         }
@@ -196,9 +214,9 @@ fn render_input(frame: &mut Frame, find: &FindInFiles, area: Rect, replace_area:
 /// "Searching…", "12 matches in 3 files", or why the pattern is wrong.
 pub(super) fn status(find: &FindInFiles) -> Span<'static> {
     if let Some(error) = find.error() {
-        Span::styled(format!("{error} "), ERROR_STYLE)
+        Span::styled(format!("{error} "), error_style())
     } else if find.is_searching() {
-        Span::styled("Searching… ", HINT_STYLE)
+        Span::styled("Searching… ", hint_style())
     } else if find.query().is_empty() {
         Span::raw("")
     } else {
@@ -209,7 +227,7 @@ pub(super) fn status(find: &FindInFiles) -> Span<'static> {
             if count == 1 { "" } else { "es" },
             counted(files, "file")
         );
-        Span::styled(label, HINT_STYLE)
+        Span::styled(label, hint_style())
     }
 }
 
@@ -224,17 +242,21 @@ pub(super) fn shows_tips(find: &FindInFiles) -> bool {
 pub(super) fn render_tips(frame: &mut Frame, find: &FindInFiles, area: Rect) {
     let options = find.options();
     let toggle = |key: &'static str, label: &'static str, is_on: bool, what: &'static str| {
-        let style = if is_on { TOGGLE_ON_STYLE } else { HINT_STYLE };
+        let style = if is_on {
+            toggle_on_style()
+        } else {
+            hint_style()
+        };
         let state = if is_on { "on " } else { "off" };
         Line::from(vec![
-            Span::styled(format!("  {key:<8}"), KEY_STYLE),
+            Span::styled(format!("  {key:<8}"), key_style()),
             Span::styled(format!(" {label:<2} "), style),
-            Span::styled(format!(" {state}  "), HINT_STYLE),
-            Span::styled(what, TIP_STYLE),
+            Span::styled(format!(" {state}  "), hint_style()),
+            Span::styled(what, tip_style()),
         ])
     };
     let mut lines = vec![
-        Line::styled(" Tips", TIPS_TITLE_STYLE),
+        Line::styled(" Tips", tips_title_style()),
         toggle(
             "Ctrl+T",
             "Cc",
@@ -256,10 +278,10 @@ pub(super) fn render_tips(frame: &mut Frame, find: &FindInFiles, area: Rect) {
     ];
     if find.has_directory() {
         lines.push(Line::from(vec![
-            Span::styled(format!("  {:<8}", "Ctrl+D"), KEY_STYLE),
+            Span::styled(format!("  {:<8}", "Ctrl+D"), key_style()),
             Span::styled(
                 "          the whole project or only this file's folder",
-                TIP_STYLE,
+                tip_style(),
             ),
         ]));
     }
@@ -278,12 +300,12 @@ pub(super) fn render_tips(frame: &mut Frame, find: &FindInFiles, area: Rect) {
             "files git ignores (target/, *.log)",
         ),
     ]);
-    let example = |text: &'static str| Line::styled(text, TIP_STYLE);
+    let example = |text: &'static str| Line::styled(text, tip_style());
     lines.extend([
         Line::raw(""),
         Line::styled(
             " Regex examples (Rust syntax; no lookarounds or \\1)",
-            TIPS_TITLE_STYLE,
+            tips_title_style(),
         ),
         example(r"  fn \w+         a function name       ^\s*//          a line that is a comment"),
         example(r"  colou?r        color or colour       \d{3,}          three digits or more"),
@@ -292,7 +314,7 @@ pub(super) fn render_tips(frame: &mut Frame, find: &FindInFiles, area: Rect) {
     if find.replacement().is_some() {
         lines.extend([
             Line::raw(""),
-            Line::styled(" Replacing", TIPS_TITLE_STYLE),
+            Line::styled(" Replacing", tips_title_style()),
             example(
                 "  Tab moves to the replacement; Ctrl+R replaces the selected match, Ctrl+A all.",
             ),
@@ -321,7 +343,7 @@ pub(super) fn render_results(frame: &mut Frame, find: &FindInFiles, area: Rect) 
         .map(|(row, found)| {
             let line = result_line(found, width);
             if row == find.selected() {
-                line.patch_style(SELECTION_STYLE)
+                line.patch_style(selection_style())
             } else {
                 line
             }
@@ -350,7 +372,7 @@ fn result_line(found: &TextMatch, width: usize) -> Line<'static> {
         }
         let shown = if c == '\t' { ' ' } else { c };
         let style = if (found.start..found.end).contains(&index) {
-            SEARCH_MATCH_STYLE
+            search_match_style()
         } else {
             Style::new()
         };
@@ -360,7 +382,7 @@ fn result_line(found: &TextMatch, width: usize) -> Line<'static> {
     spans.push(Span::raw(
         " ".repeat(width.saturating_sub(used + location.chars().count())),
     ));
-    spans.push(Span::styled(location, HINT_STYLE));
+    spans.push(Span::styled(location, hint_style()));
     Line::from(spans)
 }
 
@@ -391,12 +413,12 @@ fn render_preview(frame: &mut Frame, find: &FindInFiles, area: Rect) {
             let styles = line_styles(line, buffer.line_len(line), &highlights, &marks, None);
             let mut spans = vec![Span::styled(
                 format!("{:>width$}  ", line + 1, width = gutter - 2),
-                HINT_STYLE,
+                hint_style(),
             )];
             spans.extend(visible_line(buffer.line(line), 0, text_width, &styles).spans);
             let shown = Line::from(spans);
             if line == found.line {
-                shown.patch_style(MATCH_LINE_STYLE)
+                shown.patch_style(match_line_style())
             } else {
                 shown
             }
@@ -431,7 +453,7 @@ mod tests {
         let marked: String = line
             .spans
             .iter()
-            .filter(|span| span.style == SEARCH_MATCH_STYLE)
+            .filter(|span| span.style == search_match_style())
             .map(|span| span.content.as_ref())
             .collect();
         assert_eq!(marked, "sum");

@@ -53,6 +53,8 @@ pub enum ExCommand {
     NewFile,
     /// `:help`: the popup listing every key and command (the session opens it).
     Help,
+    /// `:settings`: the panel of the project's toggles (the session opens it).
+    Settings,
     /// `:e path` opens a file; with no path it reloads the current one. `force` (`:e!`)
     /// discards unsaved changes.
     Edit {
@@ -217,7 +219,7 @@ pub enum LineCommand {
 /// The commands by their usual names, for checking that `:help` lists them all (AGENTS.md
 /// section 4). Keep it in step with `parse`.
 #[cfg(test)]
-pub const NAMES: [&str; 39] = [
+pub const NAMES: [&str; 40] = [
     "ene",
     "w",
     "sav new.rs",
@@ -239,6 +241,7 @@ pub const NAMES: [&str; 39] = [
     "noh",
     "help",
     "h",
+    "settings",
     "sp",
     "vs",
     "close",
@@ -426,6 +429,7 @@ pub fn parse(input: &str) -> Result<ExCommand, String> {
         "bn" | "bnext" => ExCommand::NextTab,
         "noh" | "nohl" | "nohlsearch" => ExCommand::NoHighlight,
         "h" | "help" => ExCommand::Help,
+        "settings" => ExCommand::Settings,
         // the ! form also writes nothing first: yked has no 'autowrite'
         "sus" | "suspend" | "sus!" | "suspend!" | "st" | "stop" | "st!" | "stop!" => {
             ExCommand::Suspend
@@ -771,6 +775,12 @@ mod tests {
         for name in NAMES {
             assert!(parse(name).is_ok(), ":{name}");
         }
+    }
+
+    #[test]
+    fn the_settings_command_takes_no_argument() {
+        assert_eq!(parse("settings"), Ok(ExCommand::Settings));
+        assert!(parse("settings now").is_err());
     }
 
     #[test]

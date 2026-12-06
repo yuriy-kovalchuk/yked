@@ -3,22 +3,28 @@
 
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
-use super::theme::{BORDER_STYLE, DIM_HINT_STYLE as HINT_STYLE};
-use super::{SELECTION_STYLE, icons, scrolled_to};
+use super::theme;
+use super::theme::{border_style, dim_hint_style};
+use super::{icons, scrolled_to, selection_style};
 use crate::popup::{Everywhere, EverywhereTab, QueryInput};
 use crate::search::{FileSearch, SearchResult};
 
-const TAB_STYLE: Style = Style::new()
-    .fg(Color::Rgb(0xdf, 0xe1, 0xe5))
-    .bg(Color::Rgb(0x4e, 0x52, 0x54))
-    .add_modifier(Modifier::BOLD);
-const MATCH_STYLE: Style = Style::new()
-    .fg(Color::Rgb(0xff, 0xc6, 0x6d))
-    .add_modifier(Modifier::BOLD);
+fn tab_style() -> Style {
+    let p = theme::active();
+    Style::new()
+        .fg(p.text_bright)
+        .bg(p.active_background)
+        .add_modifier(Modifier::BOLD)
+}
+fn match_style() -> Style {
+    Style::new()
+        .fg(theme::active().function)
+        .add_modifier(Modifier::BOLD)
+}
 const SEARCH_ICON: &str = "\u{f002}";
 
 /// Draws the popup over `screen`; returns the area of its result rows and the first shown.
@@ -35,15 +41,15 @@ pub fn render(frame: &mut Frame, everywhere: &Everywhere, screen: Rect) -> (Rect
 
     let tab = |label: &'static str, shown: EverywhereTab| {
         let style = if everywhere.tab == shown {
-            TAB_STYLE
+            tab_style()
         } else {
-            HINT_STYLE
+            dim_hint_style()
         };
         Span::styled(format!(" {label} "), style)
     };
     let (tabs, hint) = match everywhere.title {
         Some(title) => (
-            Line::from(Span::styled(format!(" {title} "), TAB_STYLE)),
+            Line::from(Span::styled(format!(" {title} "), tab_style())),
             "↑↓ select   ⏎ open   esc close ",
         ),
         None => (
@@ -60,7 +66,7 @@ pub fn render(frame: &mut Frame, everywhere: &Everywhere, screen: Rect) -> (Rect
     frame.render_widget(Paragraph::new(tabs), header);
     if hint.chars().count() <= room {
         frame.render_widget(
-            Paragraph::new(Line::styled(hint, HINT_STYLE).right_aligned()),
+            Paragraph::new(Line::styled(hint, dim_hint_style()).right_aligned()),
             header,
         );
     }
@@ -75,7 +81,7 @@ pub fn render(frame: &mut Frame, everywhere: &Everywhere, screen: Rect) -> (Rect
     );
     frame.render_widget(
         Paragraph::new(Line::from(vec![
-            Span::styled(shown_prompt, HINT_STYLE),
+            Span::styled(shown_prompt, dim_hint_style()),
             Span::raw(shown_text),
         ])),
         input,
@@ -83,14 +89,14 @@ pub fn render(frame: &mut Frame, everywhere: &Everywhere, screen: Rect) -> (Rect
     let status = match everywhere.tab {
         EverywhereTab::Files => Span::styled(
             format!("{} files ", everywhere.files.file_count()),
-            HINT_STYLE,
+            dim_hint_style(),
         ),
         EverywhereTab::Text => super::find::status(&everywhere.text),
     };
     frame.render_widget(Paragraph::new(Line::from(status).right_aligned()), input);
     frame.set_cursor_position((input.x + column, input.y));
     frame.render_widget(
-        Paragraph::new("─".repeat(separator.width.into())).style(BORDER_STYLE),
+        Paragraph::new("─".repeat(separator.width.into())).style(border_style()),
         separator,
     );
     let top = match everywhere.tab {
@@ -111,7 +117,7 @@ fn render_files(frame: &mut Frame, search: &FileSearch, rows: Rect) -> usize {
     search.scroll.set(top);
     if search.results().is_empty() {
         frame.render_widget(
-            Paragraph::new(Line::styled("  Nothing found", HINT_STYLE)),
+            Paragraph::new(Line::styled("  Nothing found", dim_hint_style())),
             rows,
         );
         return top;
@@ -126,7 +132,7 @@ fn render_files(frame: &mut Frame, search: &FileSearch, rows: Rect) -> usize {
         .map(|(row, result)| {
             let line = result_line(result, width);
             if row == search.selected() {
-                line.patch_style(SELECTION_STYLE)
+                line.patch_style(selection_style())
             } else {
                 line
             }
@@ -169,7 +175,7 @@ fn result_line(result: &SearchResult, width: usize) -> Line<'static> {
             &path,
             0..name_start - 1,
             &result.matched,
-            HINT_STYLE,
+            dim_hint_style(),
         ));
     }
     let used: usize = spans.iter().map(|span| span.content.chars().count()).sum();
@@ -187,7 +193,7 @@ fn marked(
     range
         .map(|index| {
             let style = if matched.contains(&index) {
-                style.patch(MATCH_STYLE)
+                style.patch(match_style())
             } else {
                 style
             };
@@ -234,8 +240,8 @@ mod tests {
                 .unwrap()
                 .style
         };
-        assert_eq!(styled("g").fg, MATCH_STYLE.fg);
-        assert_eq!(styled("o").fg, MATCH_STYLE.fg);
+        assert_eq!(styled("g").fg, match_style().fg);
+        assert_eq!(styled("o").fg, match_style().fg);
         assert_eq!(styled("u").fg, None);
     }
 }

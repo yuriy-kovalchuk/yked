@@ -3,12 +3,12 @@
 
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Paragraph, Wrap};
 
-use super::theme::{BORDER_STYLE, HINT_STYLE, TITLE_STYLE};
-use super::{SELECTION_STYLE, branches, theme};
+use super::theme::{TITLE_STYLE, border_style, hint_style};
+use super::{branches, selection_style, theme};
 use crate::git::graph::Cell as GraphCell;
 use crate::git::log::Commit;
 use crate::git_panel::{GitPanel, Pane};
@@ -16,20 +16,14 @@ use crate::popup::QueryInput;
 use crate::text::counted;
 
 /// The selection in a pane without focus.
-const UNFOCUSED_SELECTION_STYLE: Style = Style::new().bg(Color::Rgb(0x3c, 0x3f, 0x41));
-const REF_STYLE: Style = Style::new()
-    .fg(Color::Rgb(0xff, 0xc6, 0x6d))
-    .add_modifier(Modifier::BOLD);
-/// The branch lines' colours, in turn.
-const LANE_COLORS: [Color; 7] = [
-    Color::Rgb(0x4a, 0x88, 0xc7),
-    Color::Rgb(0x62, 0x97, 0x55),
-    Color::Rgb(0xcc, 0x78, 0x32),
-    Color::Rgb(0x98, 0x76, 0xaa),
-    Color::Rgb(0xbb, 0xb5, 0x29),
-    Color::Rgb(0x29, 0x99, 0x99),
-    Color::Rgb(0xc7, 0x54, 0x50),
-];
+fn unfocused_selection_style() -> Style {
+    Style::new().bg(theme::active().background)
+}
+fn ref_style() -> Style {
+    Style::new()
+        .fg(theme::active().function)
+        .add_modifier(Modifier::BOLD)
+}
 /// The graph's columns at most; a wider graph is cut, as the subject matters more.
 const MAX_GRAPH_WIDTH: usize = 24;
 /// Author and date, right of the subject.
@@ -66,7 +60,7 @@ pub fn render(frame: &mut Frame, panel: &GitPanel, screen: Rect) -> Drawn {
     );
     let inner = super::popup_frame(frame, area, &format!(" {} ", panel.title()));
     let [body, hints] = Layout::vertical([Constraint::Fill(1), Constraint::Length(1)]).areas(inner);
-    frame.render_widget(Paragraph::new(Span::styled(HINTS, HINT_STYLE)), hints);
+    frame.render_widget(Paragraph::new(Span::styled(HINTS, hint_style())), hints);
     let (branches_width, details_width) = panel.widths();
     let [branch_area, divider, log_area, divider_2, details_area] = Layout::horizontal([
         Constraint::Length(branches_width),
@@ -80,7 +74,7 @@ pub fn render(frame: &mut Frame, panel: &GitPanel, screen: Rect) -> Drawn {
     panel.panes_area.set(body);
     for column in [divider, divider_2] {
         let line = vec![Line::raw("│"); column.height.into()];
-        frame.render_widget(Paragraph::new(line).style(BORDER_STYLE), column);
+        frame.render_widget(Paragraph::new(line).style(border_style()), column);
     }
     let branches_rows = render_branches(frame, panel, branch_area);
     let log_rows = render_log(frame, panel, log_area);
@@ -110,7 +104,7 @@ pub fn render(frame: &mut Frame, panel: &GitPanel, screen: Rect) -> Drawn {
 /// A pane's first row; the focused pane's in bold.
 fn header(frame: &mut Frame, area: Rect, text: &str, has_focus: bool) -> Rect {
     let [title, rest] = Layout::vertical([Constraint::Length(1), Constraint::Fill(1)]).areas(area);
-    let style = if has_focus { TITLE_STYLE } else { HINT_STYLE };
+    let style = if has_focus { TITLE_STYLE } else { hint_style() };
     frame.render_widget(
         Paragraph::new(Span::styled(format!(" {text}"), style)),
         title,
@@ -118,11 +112,11 @@ fn header(frame: &mut Frame, area: Rect, text: &str, has_focus: bool) -> Rect {
     rest
 }
 
-fn selection_style(has_focus: bool) -> Style {
+fn pane_selection_style(has_focus: bool) -> Style {
     if has_focus {
-        SELECTION_STYLE
+        selection_style()
     } else {
-        UNFOCUSED_SELECTION_STYLE
+        unfocused_selection_style()
     }
 }
 
@@ -179,7 +173,7 @@ fn render_branches(frame: &mut Frame, panel: &GitPanel, area: Rect) -> (Rect, us
         lines,
         selected,
         rows.height.into(),
-        selection_style(has_focus),
+        pane_selection_style(has_focus),
     );
     frame.render_widget(Paragraph::new(lines), rows);
     (rows, top)
@@ -238,7 +232,7 @@ fn render_log(frame: &mut Frame, panel: &GitPanel, area: Rect) -> (Rect, usize) 
         .map(|(row, (commit, graph))| {
             let line = log_line(commit, graph.unwrap_or_default(), graph_width, width);
             if top + row == selected {
-                line.patch_style(selection_style(has_focus))
+                line.patch_style(pane_selection_style(has_focus))
             } else {
                 line
             }
@@ -257,14 +251,15 @@ fn log_line(
 ) -> Line<'static> {
     let mut spans = vec![Span::raw(" ")];
     for cell in graph.iter().take(graph_width) {
-        let color = LANE_COLORS[cell.color % LANE_COLORS.len()];
+        let lanes = theme::active().lanes;
+        let color = lanes[cell.color % lanes.len()];
         spans.push(Span::styled(cell.glyph.to_string(), Style::new().fg(color)));
     }
     spans.push(Span::raw(
         " ".repeat(graph_width + 1 - graph.len().min(graph_width)),
     ));
     for name in &commit.refs {
-        spans.push(Span::styled(format!("{name} "), REF_STYLE));
+        spans.push(Span::styled(format!("{name} "), ref_style()));
     }
     let author: String = commit.author.chars().take(AUTHOR_WIDTH).collect();
     let right = format!(" {author:<AUTHOR_WIDTH$} {} ", commit.date);
@@ -281,7 +276,7 @@ fn log_line(
     let gap = room - subject.chars().count();
     spans.push(Span::raw(subject));
     spans.push(Span::raw(" ".repeat(gap)));
-    spans.push(Span::styled(right, HINT_STYLE));
+    spans.push(Span::styled(right, hint_style()));
     Line::from(spans)
 }
 
@@ -320,11 +315,11 @@ fn render_details(frame: &mut Frame, panel: &GitPanel, area: Rect) -> (Rect, usi
         file_lines,
         (count > 0).then(|| panel.selected_file_index()),
         files_area.height.into(),
-        selection_style(has_focus),
+        pane_selection_style(has_focus),
     );
     frame.render_widget(Paragraph::new(lines), files_area);
     frame.render_widget(
-        Paragraph::new("─".repeat(rule.width.into())).style(BORDER_STYLE),
+        Paragraph::new("─".repeat(rule.width.into())).style(border_style()),
         rule,
     );
     let commit = panel.selected_commit();
@@ -336,7 +331,7 @@ fn render_details(frame: &mut Frame, panel: &GitPanel, area: Rect) -> (Rect, usi
     message.push(Line::raw(""));
     if let Some(commit) = commit {
         let about = format!(" {} {} {}", commit.short_hash(), commit.author, commit.date);
-        message.push(Line::styled(about, HINT_STYLE));
+        message.push(Line::styled(about, hint_style()));
     }
     frame.render_widget(
         // a long message line continues on the next row instead of being cut

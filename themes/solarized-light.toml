@@ -1,0 +1,23 @@
+# Solarized Light: https://ethanschoonover.com/solarized
+
+[colors]
+background = "#fdf6e3"
+foreground = "#657b83"
+accent = "#268bd2"
+info = "#2aa198"
+success = "#859900"
+warning = "#b58900"
+error = "#dc322f"
+highlight = "#d33682"
+muted = "#93a1a1"
+border = "#eee8d5"
+
+[syntax]
+keyword = "#859900"
+string = "#2aa198"
+number = "#d33682"
+comment = "#93a1a1"
+function = "#268bd2"
+field = "#b58900"
+attribute = "#cb4b16"
+tag = "#6c71c4"

@@ -5,19 +5,22 @@
 
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
-use super::SELECTION_STYLE;
-use super::theme::{BORDER_STYLE, HINT_STYLE, TITLE_STYLE};
+use super::selection_style;
+use super::theme;
+use super::theme::{TITLE_STYLE, border_style, hint_style};
 use crate::branches::{Branches, Naming, Row, Stage, Target};
 use crate::git::remote::Operation;
 use crate::popup::QueryInput;
 
-const CURRENT_STYLE: Style = Style::new()
-    .fg(Color::Rgb(0xff, 0xc6, 0x6d))
-    .add_modifier(Modifier::BOLD);
+fn current_style() -> Style {
+    Style::new()
+        .fg(theme::active().function)
+        .add_modifier(Modifier::BOLD)
+}
 const BRANCH_ICON: &str = "\u{e725}";
 const TAG_ICON: &str = "\u{f02b}";
 const REMOTE_ICON: &str = "\u{f0ac}";
@@ -45,7 +48,7 @@ pub fn render(frame: &mut Frame, branches: &Branches, screen: Rect) -> (Rect, us
     ])
     .areas(inner);
     frame.render_widget(
-        Paragraph::new("─".repeat(rule.width.into())).style(BORDER_STYLE),
+        Paragraph::new("─".repeat(rule.width.into())).style(border_style()),
         rule,
     );
     let width = usize::from(rows.width);
@@ -68,7 +71,7 @@ pub fn render(frame: &mut Frame, branches: &Branches, screen: Rect) -> (Rect, us
                 ),
                 Span::styled(
                     format!("   Enter: do it   Esc: {}", back_word(branches)),
-                    HINT_STYLE,
+                    hint_style(),
                 ),
             ]);
             frame.render_widget(Paragraph::new(title), header);
@@ -76,7 +79,7 @@ pub fn render(frame: &mut Frame, branches: &Branches, screen: Rect) -> (Rect, us
             let detail = branches.detail(*target);
             let mut lines: Vec<Line> = Vec::new();
             if !detail.is_empty() {
-                lines.push(Line::styled(format!("   {detail}"), HINT_STYLE));
+                lines.push(Line::styled(format!("   {detail}"), hint_style()));
             }
             lines.extend(
                 branches
@@ -106,7 +109,7 @@ pub fn render(frame: &mut Frame, branches: &Branches, screen: Rect) -> (Rect, us
             super::input(frame, header, &prompt, text, branches.cursor());
             let hint = Line::styled(
                 format!("   Enter: {verb}   Esc: {}", back_word(branches)),
-                HINT_STYLE,
+                hint_style(),
             );
             (vec![hint], None)
         }
@@ -115,7 +118,7 @@ pub fn render(frame: &mut Frame, branches: &Branches, screen: Rect) -> (Rect, us
                 Paragraph::new(Span::styled(format!(" {question}"), TITLE_STYLE)),
                 header,
             );
-            let hint = Line::styled("   Enter: yes   Esc: no", HINT_STYLE);
+            let hint = Line::styled("   Enter: yes   Esc: no", hint_style());
             (vec![hint], None)
         }
     };
@@ -128,7 +131,7 @@ pub fn render(frame: &mut Frame, branches: &Branches, screen: Rect) -> (Rect, us
         .take(height)
         .map(|(index, line)| {
             if Some(index) == selected {
-                line.patch_style(SELECTION_STYLE)
+                line.patch_style(selection_style())
             } else {
                 line
             }
@@ -160,10 +163,10 @@ pub(super) fn list(
     let lines = rows
         .into_iter()
         .map(|row| match row {
-            Row::Title(title) => Line::styled(format!(" {title}"), HINT_STYLE),
+            Row::Title(title) => Line::styled(format!(" {title}"), hint_style()),
             Row::More(left) => padded(
                 // short: the Git panel's Branches pane is narrow
-                Line::styled(format!("    … {left} more — type"), HINT_STYLE),
+                Line::styled(format!("    … {left} more — type"), hint_style()),
                 width,
             ),
             Row::Operation(operation) => {
@@ -185,7 +188,7 @@ pub(super) fn list(
             Row::Branch(index) => {
                 let branch = branches.branch(index);
                 let (mark, style) = if branch.is_current {
-                    ("✓", CURRENT_STYLE)
+                    ("✓", current_style())
                 } else {
                     (" ", Style::new())
                 };
@@ -224,7 +227,7 @@ fn right(name: Vec<Span<'static>>, note: &str, width: usize) -> Line<'static> {
     let gap = width.saturating_sub(used + note.chars().count());
     let mut spans = name;
     spans.push(Span::raw(" ".repeat(gap)));
-    spans.push(Span::styled(note.to_string(), HINT_STYLE));
+    spans.push(Span::styled(note.to_string(), hint_style()));
     Line::from(spans)
 }
 

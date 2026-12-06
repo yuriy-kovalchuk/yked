@@ -1,0 +1,23 @@
+# Nord: https://www.nordtheme.com
+
+[colors]
+background = "#2e3440"
+foreground = "#d8dee9"
+accent = "#88c0d0"
+info = "#8fbcbb"
+success = "#a3be8c"
+warning = "#ebcb8b"
+error = "#bf616a"
+highlight = "#b48ead"
+muted = "#616e88"
+border = "#4c566a"
+
+[syntax]
+keyword = "#81a1c1"
+string = "#a3be8c"
+number = "#b48ead"
+comment = "#616e88"
+function = "#88c0d0"
+field = "#8fbcbb"
+attribute = "#5e81ac"
+tag = "#81a1c1"

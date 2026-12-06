@@ -26,6 +26,8 @@ mod recent;
 mod recovery;
 mod search;
 mod session;
+mod settings;
+mod settings_panel;
 mod syntax;
 mod text;
 mod ui;
@@ -34,6 +36,7 @@ mod which_key;
 
 #[cfg(test)]
 mod testing;
+mod theme_picker;
 
 use std::path::Path;
 use std::process::ExitCode;

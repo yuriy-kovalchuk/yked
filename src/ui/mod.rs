@@ -14,11 +14,14 @@ mod markdown;
 
 pub(crate) use markdown::PageImage;
 mod merge;
+pub mod palettes;
 mod project;
 mod search;
+mod settings;
 mod start;
 mod tabs;
-mod theme;
+pub mod theme;
+mod theme_picker;
 mod which_key;
 
 pub use commit::CommitView;
@@ -58,56 +61,85 @@ const MIN_EDITOR_WIDTH: u16 = 20;
 /// The git blame column: a date and the start of a name.
 const ANNOTATION_WIDTH: usize = 22;
 /// Where the link at a Markdown preview's cursor goes, in the message line.
-const LINK_HINT_STYLE: Style = Style::new().fg(Color::Rgb(0x80, 0x80, 0x80));
+fn link_hint_style() -> Style {
+    Style::new().fg(theme::active().muted)
+}
 /// Annotations from a file's newest change to its oldest: warm and bright, then greyer.
-const ANNOTATION_AGES: [Color; 5] = [
-    Color::Rgb(0xe0, 0xc0, 0x7a),
-    Color::Rgb(0xc8, 0xb2, 0x82),
-    Color::Rgb(0xa8, 0x9e, 0x8a),
-    Color::Rgb(0x8a, 0x8a, 0x8a),
-    Color::Rgb(0x6a, 0x6a, 0x6a),
-];
+fn annotation_ages() -> [Color; 5] {
+    theme::active().annotation_ages
+}
 const UNPRINTABLE: char = '\u{fffd}';
 /// `<Space>uW`: how a space and a tab look, faint over the text's own colours.
 const WHITESPACE_SPACE: &str = "·";
 const WHITESPACE_TAB: &str = "→";
-const WHITESPACE_STYLE: Style = Style::new().fg(Color::Rgb(0x55, 0x58, 0x5c));
+fn whitespace_style() -> Style {
+    Style::new().fg(theme::active().whitespace)
+}
 /// After a closed fold's first line: how many lines it hides.
-const FOLD_STYLE: Style = Style::new()
-    .fg(Color::Rgb(0x80, 0x80, 0x80))
-    .bg(Color::Rgb(0x3b, 0x3f, 0x41));
-const GUTTER_STYLE: Style = Style::new().fg(Color::DarkGray);
-const CURRENT_LINE_NUMBER_STYLE: Style = Style::new().fg(Color::Gray);
+fn fold_style() -> Style {
+    let p = theme::active();
+    Style::new().fg(p.muted).bg(p.background)
+}
+fn gutter_style() -> Style {
+    Style::new().fg(theme::active().line_number)
+}
+fn current_line_number_style() -> Style {
+    Style::new().fg(theme::active().current_line_number)
+}
 /// Text a yank just copied, for a moment.
-const FLASH_STYLE: Style = Style::new().bg(Color::Rgb(0x6a, 0x5d, 0x2e));
-const SELECTION_STYLE: Style = Style::new().bg(Color::Rgb(0x21, 0x42, 0x83));
+fn flash_style() -> Style {
+    Style::new().bg(theme::active().flash_background)
+}
+fn selection_style() -> Style {
+    Style::new().bg(theme::active().selection)
+}
 /// While `s` / `S` labels show: the text dims, matches light up, labels stand out (flash's look).
-const JUMP_BACKDROP_STYLE: Style = Style::new().fg(Color::Rgb(0x60, 0x63, 0x66));
-const JUMP_MATCH_STYLE: Style = Style::new()
-    .fg(Color::Rgb(0xdf, 0xe1, 0xe5))
-    .bg(Color::Rgb(0x3b, 0x51, 0x6b));
-const JUMP_LABEL_STYLE: Style = Style::new()
-    .fg(Color::Rgb(0x1e, 0x1f, 0x22))
-    .bg(Color::Rgb(0xff, 0x6b, 0xa8))
-    .add_modifier(Modifier::BOLD);
-/// Search matches, as Darcula's search results; the current one stands out.
-const SEARCH_MATCH_STYLE: Style = Style::new().bg(Color::Rgb(0x32, 0x59, 0x3d));
-const CURRENT_MATCH_STYLE: Style = Style::new()
-    .bg(Color::Rgb(0x52, 0x7d, 0x3c))
-    .add_modifier(Modifier::BOLD);
-const STATUS_STYLE: Style = Style::new().bg(Color::Rgb(0x3c, 0x3f, 0x41));
-const MODE_STYLE: Style = Style::new()
-    .fg(Color::Black)
-    .bg(Color::Rgb(0x6a, 0x9f, 0xd8))
-    .add_modifier(Modifier::BOLD);
+fn jump_backdrop_style() -> Style {
+    Style::new().fg(theme::active().text_faint)
+}
+fn jump_match_style() -> Style {
+    let p = theme::active();
+    Style::new().fg(p.text_bright).bg(p.jump_match_background)
+}
+fn jump_label_style() -> Style {
+    let p = theme::active();
+    Style::new()
+        .fg(p.on_badge)
+        .bg(p.jump_label_background)
+        .add_modifier(Modifier::BOLD)
+}
+/// Search matches; the current one stands out.
+fn search_match_style() -> Style {
+    Style::new().bg(theme::active().search_match_background)
+}
+fn current_match_style() -> Style {
+    Style::new()
+        .bg(theme::active().current_match_background)
+        .add_modifier(Modifier::BOLD)
+}
+fn status_style() -> Style {
+    Style::new().bg(theme::active().background)
+}
+fn mode_style() -> Style {
+    let p = theme::active();
+    Style::new()
+        .fg(p.mode_text)
+        .bg(p.mode_background)
+        .add_modifier(Modifier::BOLD)
+}
 
-const DIVIDER_STYLE: Style = Style::new().fg(Color::Rgb(0x51, 0x51, 0x51));
+fn divider_style() -> Style {
+    Style::new().fg(theme::active().border)
+}
 const DIVIDER: &str = "│";
 const BRANCH_ICON: &str = "\u{e725}";
-const PROGRESS_STYLE: Style = Style::new().fg(Color::Rgb(0x80, 0x80, 0x80));
-const BRANCH_STYLE: Style = Style::new()
-    .fg(Color::Rgb(0xdf, 0xe1, 0xe5))
-    .bg(Color::Rgb(0x4e, 0x52, 0x54));
+fn progress_style() -> Style {
+    Style::new().fg(theme::active().muted)
+}
+fn branch_style() -> Style {
+    let p = theme::active();
+    Style::new().fg(p.text_bright).bg(p.active_background)
+}
 
 /// Where things were drawn on the last frame, to turn a mouse position into what it points at.
 #[derive(Debug, Default, Clone)]
@@ -401,6 +433,7 @@ pub fn render(frame: &mut Frame, screen: &Screen) -> ScreenLayout {
         ..
     } = *screen;
     let mut layout = ScreenLayout::default();
+    clear(frame, frame.area());
     let [main_area, status_area, message_area] = Layout::vertical([
         Constraint::Fill(1),
         Constraint::Length(1),
@@ -447,7 +480,7 @@ pub fn render(frame: &mut Frame, screen: &Screen) -> ScreenLayout {
         if area.right() < editor_area.right() {
             let divider = vec![Line::raw(DIVIDER); area.height.into()];
             let column = Rect::new(area.right(), area.y, 1, area.height);
-            frame.render_widget(Paragraph::new(divider).style(DIVIDER_STYLE), column);
+            frame.render_widget(Paragraph::new(divider).style(divider_style()), column);
             layout.dividers.push(column);
         }
         layout.windows.push(window);
@@ -467,7 +500,7 @@ pub fn render(frame: &mut Frame, screen: &Screen) -> ScreenLayout {
             Some((operation, latest)) => frame.render_widget(
                 Paragraph::new(Span::styled(
                     format!("⟳ {operation}… {latest}"),
-                    PROGRESS_STYLE,
+                    progress_style(),
                 )),
                 message_area,
             ),
@@ -476,7 +509,7 @@ pub fn render(frame: &mut Frame, screen: &Screen) -> ScreenLayout {
                 let message = match editor.status() {
                     Some(status) => Line::raw(status.to_string()),
                     None => editor.preview_link().map_or_else(Line::default, |target| {
-                        Line::styled(format!("↗ {target}"), LINK_HINT_STYLE)
+                        Line::styled(format!("↗ {target}"), link_hint_style())
                     }),
                 };
                 frame.render_widget(Paragraph::new(message), message_area);
@@ -517,6 +550,8 @@ pub fn render(frame: &mut Frame, screen: &Screen) -> ScreenLayout {
         Some(Popup::Conflicts(list)) => Some(conflicts::render(frame, list, frame.area())),
         Some(Popup::File(dialog)) => Some(file_dialog::render(frame, dialog, frame.area())),
         Some(Popup::Commands(picker)) => Some(command_picker::render(frame, picker, frame.area())),
+        Some(Popup::Settings(panel)) => Some(settings::render(frame, panel, frame.area())),
+        Some(Popup::Theme(picker)) => Some(theme_picker::render(frame, picker, frame.area())),
         None => layout.popup_rows,
     };
     if let Some(view) = merge {
@@ -544,9 +579,9 @@ fn annotation(blame: Option<&Blame>, line: usize, width: usize) -> Span<'static>
     };
     let text = format!("{} {}", commit.date, commit.author);
     let text: String = text.chars().take(width.saturating_sub(1)).collect();
-    let last = ANNOTATION_AGES.len() - 1;
+    let last = annotation_ages().len() - 1;
     let step = (blame.age(commit) * last as f32).round() as usize;
-    let style = Style::new().fg(ANNOTATION_AGES[step.min(last)]);
+    let style = Style::new().fg(annotation_ages()[step.min(last)]);
     Span::styled(format!("{text:<width$}"), style)
 }
 
@@ -668,7 +703,7 @@ fn render_window(
             None
         };
         *content.view.image.borrow_mut() = placement.clone();
-        frame.render_widget(Clear, text_area);
+        clear(frame, text_area);
         if placement.is_none() {
             // not shown as an image: say so instead of an empty window
             let name = path.file_name().map_or_else(
@@ -762,9 +797,9 @@ fn render_window(
         .map(|&(line, _)| {
             let row = folds.row_of(line);
             let style = if row == cursor_row {
-                CURRENT_LINE_NUMBER_STYLE
+                current_line_number_style()
             } else {
-                GUTTER_STYLE
+                gutter_style()
             };
             // relative: how many rows away from the cursor's, which keeps its own number
             let shown = if editor.relative_numbers() && row != cursor_row {
@@ -809,7 +844,7 @@ fn render_window(
                 selected_cols(range.on_line(buffer, line), line, buffer.line_len(line))
         {
             for cell in styles.iter_mut().take(cols.end).skip(cols.start) {
-                *cell = cell.patch(FLASH_STYLE);
+                *cell = cell.patch(flash_style());
             }
         }
         if let Some(labels) = jump_labels {
@@ -838,7 +873,7 @@ fn render_window(
                 let hidden = crate::text::counted(end - line + 1, "line");
                 drawn
                     .spans
-                    .push(Span::styled(format!(" ··· {hidden} "), FOLD_STYLE));
+                    .push(Span::styled(format!(" ··· {hidden} "), fold_style()));
             }
             drawn
         })
@@ -921,8 +956,8 @@ fn render_preview(
     preview.top.set(top);
     // a selection, or what a yank just copied
     let (selected, style) = match flash {
-        Some(Flash::Page(start, end, linewise)) => (Some((start, end, linewise)), FLASH_STYLE),
-        _ => (preview.selected(), SELECTION_STYLE),
+        Some(Flash::Page(start, end, linewise)) => (Some((start, end, linewise)), flash_style()),
+        _ => (preview.selected(), selection_style()),
     };
     let lines: Vec<Line> = page
         .lines
@@ -947,7 +982,7 @@ fn render_preview(
             _ => line.clone(),
         })
         .collect();
-    frame.render_widget(Clear, area);
+    clear(frame, area);
     frame.render_widget(Paragraph::new(lines), body);
     // the images' cells for the terminal to draw, squeezed to what stays visible
     *preview.images.borrow_mut() = image_placements(&page.images, top, height, body);
@@ -1033,7 +1068,7 @@ fn input(frame: &mut Frame, area: Rect, prompt: &str, text: &str, cursor: usize)
         input_window(usize::from(area.width), prompt, text, cursor);
     frame.render_widget(
         Paragraph::new(Line::from(vec![
-            Span::styled(shown_prompt, theme::HINT_STYLE),
+            Span::styled(shown_prompt, theme::hint_style()),
             Span::raw(shown_text),
         ])),
         area,
@@ -1050,18 +1085,26 @@ fn popup_area(screen: Rect, width: u16, height: u16, top: impl Fn(u16) -> u16) -
     Rect::new(x, y, width, height)
 }
 
+/// Empties `area` back to the theme's base colours (not the terminal's).
+fn clear(frame: &mut Frame, area: Rect) {
+    frame.render_widget(Clear, area);
+    frame.buffer_mut().set_style(area, theme::base_style());
+}
+
 /// Clears `area` and draws a popup's rounded frame on it, `title` in its top edge (none if
 /// empty); returns the area inside the frame.
 fn popup_frame(frame: &mut Frame, area: Rect, title: &str) -> Rect {
     let mut block = Block::bordered()
         .border_type(BorderType::Rounded)
-        .border_style(theme::BORDER_STYLE)
-        .style(theme::POPUP_STYLE);
+        .border_style(theme::border_style())
+        .style(theme::popup_style());
     if !title.is_empty() {
-        block = block.title(Span::styled(title.to_string(), theme::TITLE_STYLE));
+        // its own colour: the title sits on the border, whose colour it would take
+        let style = theme::TITLE_STYLE.fg(theme::active().foreground);
+        block = block.title(Span::styled(title.to_string(), style));
     }
     let inner = block.inner(area);
-    frame.render_widget(Clear, area);
+    clear(frame, area);
     frame.render_widget(block, area);
     inner
 }
@@ -1120,15 +1163,18 @@ fn render_completions(frame: &mut Frame, words: &[String], shown: Option<usize>,
         .skip(first)
         .map(|(index, word)| {
             let style = if Some(index) == shown {
-                SELECTION_STYLE
+                selection_style()
             } else {
                 Style::new()
             };
             Span::styled(format!(" {word} "), style)
         })
         .collect();
-    frame.render_widget(Clear, area);
-    frame.render_widget(Paragraph::new(Line::from(spans)).style(STATUS_STYLE), area);
+    clear(frame, area);
+    frame.render_widget(
+        Paragraph::new(Line::from(spans)).style(status_style()),
+        area,
+    );
 }
 
 /// A `:` command or `/` pattern being typed, with the cursor at its end.
@@ -1173,8 +1219,8 @@ fn render_status(
         Rect::new(x, area.y, branch.chars().count() as u16, 1)
     });
     let left = Line::from(vec![
-        Span::styled(mode_label, MODE_STYLE),
-        Span::styled(branch, BRANCH_STYLE),
+        Span::styled(mode_label, mode_style()),
+        Span::styled(branch, branch_style()),
         Span::raw(format!(" {name}{dirty}")),
     ]);
     let cursor = editor.cursor().pos;
@@ -1195,8 +1241,8 @@ fn render_status(
     ])
     .areas(area);
 
-    frame.render_widget(Paragraph::new(left).style(STATUS_STYLE), left_area);
-    frame.render_widget(Paragraph::new(right).style(STATUS_STYLE), right_area);
+    frame.render_widget(Paragraph::new(left).style(status_style()), left_area);
+    frame.render_widget(Paragraph::new(right).style(status_style()), right_area);
     branch_area
 }
 
@@ -1209,7 +1255,7 @@ fn labelled_line(
     styles: &mut Vec<Style>,
 ) -> Rope {
     for style in styles.iter_mut() {
-        *style = style.patch(JUMP_BACKDROP_STYLE);
+        *style = style.patch(jump_backdrop_style());
     }
     let mut chars: Vec<char> = text.chars().collect();
     let mut placed = Vec::new();
@@ -1223,7 +1269,7 @@ fn labelled_line(
                 .take(target.end.col)
                 .skip(target.start.col)
             {
-                *style = style.patch(JUMP_MATCH_STYLE);
+                *style = style.patch(jump_match_style());
             }
         }
         if target.end.line == line {
@@ -1238,7 +1284,7 @@ fn labelled_line(
         if styles.len() <= col + 1 {
             styles.resize(col + 2, Style::new());
         }
-        styles[col] = JUMP_LABEL_STYLE;
+        styles[col] = jump_label_style();
     }
     Rope::from(chars.into_iter().collect::<String>())
 }
@@ -1313,9 +1359,9 @@ fn drawn_line(
         if col >= left && col + char_width <= left + width {
             let style = styles[index];
             match c {
-                ' ' if whitespace => push(WHITESPACE_SPACE, style.patch(WHITESPACE_STYLE)),
+                ' ' if whitespace => push(WHITESPACE_SPACE, style.patch(whitespace_style())),
                 '\t' if whitespace => {
-                    push(WHITESPACE_TAB, style.patch(WHITESPACE_STYLE));
+                    push(WHITESPACE_TAB, style.patch(whitespace_style()));
                     push(&" ".repeat(char_width - 1), style);
                 }
                 '\t' => push(&" ".repeat(char_width), style),
@@ -1385,9 +1431,9 @@ fn line_styles(
     }
     for &(start, end) in found.matches.iter().filter(|(start, _)| start.line == line) {
         let style = if found.current == Some(start) {
-            CURRENT_MATCH_STYLE
+            current_match_style()
         } else {
-            SEARCH_MATCH_STYLE
+            search_match_style()
         };
         for cell in &mut styles[start.col.min(len)..end.col.min(len)] {
             *cell = cell.patch(style);
@@ -1395,7 +1441,7 @@ fn line_styles(
     }
     if let Some(cols) = selection.and_then(|range| selected_cols(range, line, len)) {
         for cell in &mut styles[cols.start.min(len + 1)..cols.end.min(len + 1)] {
-            *cell = cell.patch(SELECTION_STYLE);
+            *cell = cell.patch(selection_style());
         }
     }
     styles
@@ -1687,7 +1733,7 @@ mod tests {
         editor.select_to(at, crate::text::Position::new(3, 5));
         let (screen, cursor, _) = draw(&editor);
         let selected: String = (0..40)
-            .filter(|&x| screen[(x, 4)].bg == SELECTION_STYLE.bg.unwrap())
+            .filter(|&x| screen[(x, 4)].bg == selection_style().bg.unwrap())
             .map(|x| screen[(x, 4)].symbol().to_string())
             .collect();
         assert_eq!(selected, "item");
@@ -1709,7 +1755,7 @@ mod tests {
             (1..3)
                 .map(|y| {
                     (0..20)
-                        .filter(|&x| screen[(x, y)].bg == FLASH_STYLE.bg.unwrap())
+                        .filter(|&x| screen[(x, y)].bg == flash_style().bg.unwrap())
                         .map(|x| screen[(x, y)].symbol().to_string())
                         .collect()
                 })
@@ -1887,7 +1933,7 @@ mod tests {
             .map(|y| {
                 (0..width)
                     .map(|x| {
-                        if buffer[(x, y)].bg == SELECTION_STYLE.bg.unwrap() {
+                        if buffer[(x, y)].bg == selection_style().bg.unwrap() {
                             '#'
                         } else {
                             '.'
@@ -1947,7 +1993,7 @@ cd",
         // labels a and s over the chars after "fo"; the cursor's own match gets none
         assert!(rows[1].ends_with("foo foa          "), "{rows:#?}");
         assert!(rows[2].ends_with("fos              "), "{rows:#?}");
-        let (label, matched) = (JUMP_LABEL_STYLE.bg, JUMP_MATCH_STYLE.bg);
+        let (label, matched) = (jump_label_style().bg, jump_match_style().bg);
         assert_eq!(
             backgrounds(&Screen::of(&editor), 12, 0),
             [None, None, None, None, matched, matched, label, None, None]
@@ -2062,7 +2108,7 @@ cd",
             })
             .unwrap();
         let cell = &terminal.backend().buffer()[(3, 1)];
-        assert_eq!(cell.bg, SELECTION_STYLE.bg.unwrap());
+        assert_eq!(cell.bg, selection_style().bg.unwrap());
         assert_eq!(cell.fg, theme::style_for("keyword").fg.unwrap());
     }
 
@@ -2183,7 +2229,7 @@ cd",
         let byte = rows[line].find("parser").unwrap();
         let x = rows[line][..byte].chars().count() as u16;
         let selected: String = (x..x + 7)
-            .filter(|&col| screen[(col, line as u16)].bg == SELECTION_STYLE.bg.unwrap())
+            .filter(|&col| screen[(col, line as u16)].bg == selection_style().bg.unwrap())
             .map(|col| screen[(col, line as u16)].symbol())
             .collect();
         assert_eq!(selected, "parser");
@@ -2332,7 +2378,7 @@ cd",
             "{}",
             row(2)
         );
-        assert_eq!(screen[(1, 1)].bg, SELECTION_STYLE.bg.unwrap());
+        assert_eq!(screen[(1, 1)].bg, selection_style().bg.unwrap());
         // the editor starts after the tree and its separator
         assert_eq!(screen[(31, 1)].symbol(), "│");
         let editor_part: String = row(1).chars().skip(32).collect();
@@ -2408,8 +2454,12 @@ cd",
         let blame = crate::git::blame::from_porcelain(&output);
         let old = annotation(Some(&blame), 0, ANNOTATION_WIDTH);
         let new = annotation(Some(&blame), 1, ANNOTATION_WIDTH);
-        assert_eq!(old.style.fg, Some(ANNOTATION_AGES[4]), "the oldest: grey");
-        assert_eq!(new.style.fg, Some(ANNOTATION_AGES[0]), "the newest: bright");
+        assert_eq!(old.style.fg, Some(annotation_ages()[4]), "the oldest: grey");
+        assert_eq!(
+            new.style.fg,
+            Some(annotation_ages()[0]),
+            "the newest: bright"
+        );
         assert!(old.content.starts_with("1970-01-01 ann"));
 
         let path = std::path::Path::new("/nowhere/a.txt");
@@ -2525,7 +2575,8 @@ cd",
         assert!(row(22).contains("SEARCH"), "{}", row(22));
     }
 
-    /// The background of each cell of text row `row` (below the tab bar), from column 3 on.
+    /// The background of each cell of text row `row` (below the tab bar), from column 3 on;
+    /// None where it is the editor's own.
     fn backgrounds(screen: &Screen, width: u16, row: u16) -> Vec<Option<Color>> {
         let mut terminal = Terminal::new(TestBackend::new(width, row + 4)).unwrap();
         terminal
@@ -2534,10 +2585,11 @@ cd",
             })
             .unwrap();
         let buffer = terminal.backend().buffer();
+        let plain = theme::active().editor_background;
         (3..width)
             .map(|x| {
                 let bg = buffer[(x, row + 1)].bg;
-                (bg != Color::Reset).then_some(bg)
+                (bg != plain).then_some(bg)
             })
             .collect()
     }
@@ -2546,7 +2598,7 @@ cd",
     fn search_matches_are_highlighted_and_the_current_one_stands_out() {
         let editor = editor_after(Buffer::from_text("ab xab ab"), "/ab<CR>");
         let found = backgrounds(&Screen::of(&editor), 12, 0);
-        let (dim, bright) = (SEARCH_MATCH_STYLE.bg, CURRENT_MATCH_STYLE.bg);
+        let (dim, bright) = (search_match_style().bg, current_match_style().bg);
         assert_eq!(
             found,
             [dim, dim, None, None, bright, bright, None, dim, dim]
@@ -2567,7 +2619,7 @@ cd",
             search_prompt: Some(('/', "ab")),
             ..Screen::of(&editor)
         };
-        let (dim, bright) = (SEARCH_MATCH_STYLE.bg, CURRENT_MATCH_STYLE.bg);
+        let (dim, bright) = (search_match_style().bg, current_match_style().bg);
         assert_eq!(
             backgrounds(&screen, 9, 0),
             [dim, dim, None, None, bright, bright]
@@ -2646,10 +2698,13 @@ cd",
             text[result][..byte].chars().count() as u16
         };
         let row = result as u16;
-        assert_eq!(screen[(column("let"), row)].bg, SELECTION_STYLE.bg.unwrap());
+        assert_eq!(
+            screen[(column("let"), row)].bg,
+            selection_style().bg.unwrap()
+        );
         assert_eq!(
             screen[(column("sum"), row)].bg,
-            SEARCH_MATCH_STYLE.bg.unwrap()
+            search_match_style().bg.unwrap()
         );
         assert_eq!(
             layout.target_at(&editor, column("let"), row),

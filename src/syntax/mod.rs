@@ -654,6 +654,30 @@ mod tests {
     }
 
     #[test]
+    fn dockerfile_instructions_and_what_run_shells() {
+        let (buffer, syntax) = highlighted(
+            "Dockerfile",
+            "FROM node:20 AS build\nRUN npm ci\nENV KEY=value\n",
+        );
+        let spans = syntax.highlights(&buffer, 0..3);
+        assert_eq!(name_at(&spans, 0, 0), Some("keyword"));
+        assert_eq!(name_at(&spans, 0, 13), Some("keyword"));
+        // the shell inside RUN is bash, from the grammar's injections
+        assert_eq!(name_at(&spans, 1, 4), Some("function"));
+        assert_eq!(name_at(&spans, 2, 4), Some("property"));
+    }
+
+    #[test]
+    fn a_makefile_and_a_mk_file() {
+        for file in ["Makefile", "GNUmakefile", "rules.mk"] {
+            let (buffer, syntax) = highlighted(file, "# a note\nCC = gcc\n");
+            let spans = syntax.highlights(&buffer, 0..2);
+            assert_eq!(name_at(&spans, 0, 0), Some("comment"), "{file}");
+            assert_eq!(name_at(&spans, 1, 5), Some("string"), "{file}");
+        }
+    }
+
+    #[test]
     fn markdown_blocks_inline_text_and_code_fences() {
         let text = "# Title\n\nSome **bold** and `code`.\n\n```rust\nfn main() {}\n```";
         let (buffer, syntax) = highlighted("x.md", text);
@@ -736,6 +760,7 @@ mod tests {
     #[test]
     fn unknown_extensions_have_no_language() {
         assert!(Language::for_path(std::path::Path::new("notes.txt")).is_none());
-        assert!(Language::for_path(std::path::Path::new("Makefile")).is_none());
+        assert!(Language::for_path(std::path::Path::new("Rakefile")).is_none());
+        assert!(Language::for_path(std::path::Path::new("notes")).is_none());
     }
 }

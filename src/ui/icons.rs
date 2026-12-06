@@ -26,7 +26,7 @@ const BY_NAME: [(&str, Icon); 8] = [
     ("go.mod", Icon("\u{e627}", Color::Rgb(0x00, 0xad, 0xd8))),
 ];
 
-const BY_EXTENSION: [(&str, Icon); 22] = [
+const BY_EXTENSION: [(&str, Icon); 24] = [
     ("rs", Icon("\u{e7a8}", Color::Rgb(0xde, 0xa5, 0x84))),
     ("go", Icon("\u{e627}", Color::Rgb(0x00, 0xad, 0xd8))),
     ("py", Icon("\u{e606}", Color::Rgb(0xff, 0xd4, 0x3b))),
@@ -49,6 +49,8 @@ const BY_EXTENSION: [(&str, Icon); 22] = [
     ("png", Icon("\u{f1c5}", Color::Rgb(0xa0, 0x74, 0xc4))),
     ("svg", Icon("\u{f1c5}", Color::Rgb(0xff, 0xb1, 0x3b))),
     ("sql", Icon("\u{f1c0}", Color::Rgb(0xda, 0xd8, 0xd8))),
+    ("mk", Icon("\u{f013}", Color::Rgb(0x6d, 0x80, 0x86))),
+    ("dockerfile", Icon("\u{f308}", Color::Rgb(0x45, 0x8e, 0xe6))),
 ];
 
 /// The icon for a file called `name`.

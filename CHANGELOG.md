@@ -62,6 +62,9 @@ refuses a tag with no section or an empty one rather than publishing notes nobod
   operator or in Visual mode), `<Space>ghp` (the diff at the change under the cursor).
 - **`.` repeats a terminal paste**: a pasted text has no keys to record, so `.` replays the
   text itself, as it does the keys of a typed change.
+- **Crash recovery**: the text of every changed file is kept under `~/.yked/recovery` (at
+  most once a second), and offered when the file is opened again: `y` loads it as one change
+  (`u` takes it back), `n` or `<Esc>` drops it. Saving or undoing back drops the kept text.
 
 ### Changed
 

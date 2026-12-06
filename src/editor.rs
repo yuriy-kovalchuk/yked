@@ -14,6 +14,7 @@ mod marks;
 mod operate;
 mod pairs;
 mod preview;
+mod recovery;
 mod viewport;
 mod windows;
 
@@ -34,6 +35,7 @@ use windows::{DocumentId, Tab, Window};
 
 use crate::action::{Action, PreviewAction};
 use crate::prompt_history::PromptHistory;
+use crate::recovery::Recovery;
 use crate::syntax::Syntax;
 use crate::text::counted;
 use crate::text::{Buffer, Cursor, Position};
@@ -105,6 +107,14 @@ pub struct Editor {
     jump_labels: Option<jump_labels::JumpLabels>,
     /// `:s/…/…/c`: a match the editor waits for `y` / `n` / `a` / `q` / `l` on.
     confirm_substitute: Option<confirm::ConfirmSubstitute>,
+    /// Keeps the text of changed buffers between runs (crash recovery); None keeps none.
+    recovery: Option<Recovery>,
+    /// A file whose kept unsaved text waits for the answer to loading it.
+    recovery_offer: Option<PathBuf>,
+    /// The file whose text this editor last kept, so its kept text is dropped when the
+    /// buffer turns clean again (saved or undone back); a file kept by an earlier session
+    /// is left alone until this one changes it.
+    last_kept: Option<PathBuf>,
 }
 
 /// How long copied text stays lit up, as LazyVim's yank highlight.
@@ -177,6 +187,9 @@ impl Editor {
             recording_macro: None,
             jump_labels: None,
             confirm_substitute: None,
+            recovery: None,
+            recovery_offer: None,
+            last_kept: None,
         }
     }
 
@@ -550,6 +563,7 @@ impl Editor {
             Action::MoveLines { down } => self.move_lines(*down),
             Action::JumpLabelKey(key) => self.jump_label_key(*key),
             Action::SubstituteAnswer(key) => self.answer_substitute(*key),
+            Action::RecoveryAnswer(answer) => self.answer_recovery(*answer),
             Action::AddCommentLine { above } => self.add_comment_line(*above),
             Action::CloseOtherTabs => self.close_other_tabs(),
             Action::ToggleRelativeNumbers => {
@@ -651,6 +665,7 @@ impl Editor {
             Action::JumpForward => self.jump_forward(),
             Action::Suspend => self.should_suspend = true,
         }
+        self.note_recovery();
     }
 
     /// Typing on the command line: `<Up>` and `<Tab>` start again from what is there.

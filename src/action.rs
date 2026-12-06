@@ -436,6 +436,9 @@ pub enum Action {
     JumpLabelKey(Key),
     /// A key while `:s/…/…/c` asks about a match: `y`, `n`, `a`, `q`, `l` or `<Esc>`.
     SubstituteAnswer(Key),
+    /// A key while a file with kept unsaved text is offered: `Some(true)` loads it,
+    /// `Some(false)` drops it, `None` (any other key) leaves both alone.
+    RecoveryAnswer(Option<bool>),
     /// `<C-w>_` / `<C-w>|` (`vertical`): the window as tall / as wide as it can be.
     MaximizeWindow {
         vertical: bool,

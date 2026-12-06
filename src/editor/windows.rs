@@ -237,17 +237,22 @@ impl Editor {
     /// Opens `buffer` in a new tab after the active one (or in place of a blank first buffer).
     pub fn open(&mut self, mut buffer: Buffer) {
         self.keep_undo(&mut buffer);
+        let offer = self.recovery_offer_for(&buffer);
         let (doc, error) = Document::new(buffer);
         self.status = error;
         self.set_mode(Mode::Normal);
         let is_only_tab = self.windows[&self.active_window].tabs.len() == 1;
         if self.doc.is_blank() && is_only_tab && self.tab_count(self.doc_id) == 1 {
             self.doc = doc;
-            return;
+        } else {
+            let id = self.new_id();
+            self.docs.insert(id, doc);
+            self.add_tab(id);
         }
-        let id = self.new_id();
-        self.docs.insert(id, doc);
-        self.add_tab(id);
+        if let Some(path) = offer {
+            self.recovery_offer = Some(path);
+            self.status = Some(crate::editor::recovery::OFFER.to_string());
+        }
     }
 
     /// `:e path`: the file's tab if the window has one, otherwise a new tab with it (sharing

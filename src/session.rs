@@ -781,6 +781,18 @@ impl Session {
             }
             return;
         }
+        // a file with kept unsaved text asks for it: `y` loads, `n` or `<Esc>` drops,
+        // any other key leaves both alone
+        if self.editor.is_offering_recovery() {
+            let answer = match key.code {
+                KeyCode::Char('y') => Some(true),
+                KeyCode::Char('n') | KeyCode::Esc => Some(false),
+                _ => None,
+            };
+            self.editor.apply(&Action::RecoveryAnswer(answer));
+            self.note_recent_file();
+            return;
+        }
         if self.editor.recording_macro().is_some() {
             // `q` in NORMAL mode, with nothing half typed, ends the recording
             if key == Key::char('q') && self.is_idle() && self.focus == Focus::Editor {
@@ -5000,6 +5012,40 @@ mod tests {
         assert!(OPENED.with_borrow(Vec::is_empty));
         session.press("gxy");
         assert_eq!(OPENED.with_borrow(Clone::clone), ["https://x.dev/a"]);
+    }
+
+    /// A file on disk whose unsaved text from a previous session is kept, in an editor
+    /// about to open it.
+    fn offering_session(dir: &crate::testing::TempDir) -> Session {
+        let file = dir.path().join("a.txt");
+        std::fs::write(&file, "on disk\n").unwrap();
+        crate::recovery::Recovery::new(dir.path().join("kept")).store(&file, "kept text");
+        let mut editor =
+            Editor::for_test(Buffer::default()).with_recovery_folder(dir.path().join("kept"));
+        editor.open_file(&file);
+        Session::new(editor)
+    }
+
+    #[test]
+    fn y_loads_the_text_kept_from_a_previous_session() {
+        let dir = crate::testing::TempDir::new("recovery-yes");
+        let mut session = offering_session(&dir);
+        assert!(session.editor().is_offering_recovery());
+        session.press("y");
+        assert!(!session.editor().is_offering_recovery());
+        assert_eq!(session.editor().buffer().text(), "kept text");
+        assert!(session.editor().buffer().is_dirty());
+    }
+
+    #[test]
+    fn n_drops_the_text_kept_from_a_previous_session() {
+        let dir = crate::testing::TempDir::new("recovery-no");
+        let mut session = offering_session(&dir);
+        session.press("n");
+        assert!(!session.editor().is_offering_recovery());
+        assert_eq!(session.editor().buffer().text(), "on disk");
+        let kept = crate::recovery::Recovery::new(dir.path().join("kept"));
+        assert!(!kept.has(&dir.path().join("a.txt")));
     }
 
     #[test]

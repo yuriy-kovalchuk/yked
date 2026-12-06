@@ -37,6 +37,7 @@ pub fn run(buffers: Vec<Buffer>, project: Option<ProjectTree>) -> io::Result<()>
     );
     if let Some(home) = crate::recent::yked_home() {
         editor = editor.with_undo_folder(home.join("undo"));
+        editor = editor.with_recovery_folder(home.join("recovery"));
     }
     for buffer in buffers {
         editor.open(buffer);

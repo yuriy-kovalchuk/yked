@@ -23,6 +23,7 @@ mod popup;
 mod project;
 mod prompt_history;
 mod recent;
+mod recovery;
 mod search;
 mod session;
 mod syntax;

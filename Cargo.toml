@@ -10,7 +10,7 @@ license = "MIT"
 ignore = "0.4.34"
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"], optional = true }
 libc = "0.2.191"
-notify = "8.2.2"
+notify = "9.0.0"
 nucleo-matcher = "0.3.1"
 # the Markdown preview; only the parser, not its HTML output
 pulldown-cmark = { version = "0.13.6", default-features = false }

@@ -77,6 +77,9 @@ refuses a tag with no section or an empty one rather than publishing notes nobod
 - **Help**: a list of sections on the left (`<Tab>` goes to the next), badges naming the modes
   a section's keys work in, keys coloured by kind, filter matches highlighted, long lines
   wrapped; it opens at the section about where you are.
+- **The git watcher skips ignored folders**: a change inside one git ignores (a build writing
+  `target/`) no longer reads `git status`; 10 000 such writes read it zero times. Editing an
+  ignore file takes effect at once.
 
 ### Fixed
 

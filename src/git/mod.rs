@@ -13,6 +13,7 @@ pub mod remote;
 pub mod remotes;
 mod status;
 pub mod tag;
+pub mod trust;
 
 pub use diff::{
     ChangeBlock, ChangedChars, DiffLine, DiffLineKind, DiffRow, Hunk, HunkKind, LineChanges,
@@ -322,16 +323,57 @@ impl GitWatch {
 }
 
 fn watch(root: &Path, refresh: Sender<()>) -> notify::Result<RecommendedWatcher> {
+    // the repository's ignore rules, as a snapshot per folder; a change inside an ignored
+    // folder (a build writing `target/`) cannot change `git status`, so it must not read it
+    let mut matchers = ignore_matchers(root);
+    let watched = root.to_path_buf();
     let mut watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
         // a file only read (as git status reads them all) is no change: counting it would
         // read status again and again
-        if event.is_ok_and(|event| !event.kind.is_access()) {
-            // nobody listens once the session has gone; nothing left to do then
-            let _ = refresh.send(());
+        let Ok(event) = event else { return };
+        if event.kind.is_access() {
+            return;
         }
+        let mut is_a_change = false;
+        for path in &event.paths {
+            if is_ignore_file(path) {
+                // the rules themselves changed: take them fresh from the disk
+                matchers = ignore_matchers(&watched);
+                is_a_change = true;
+            } else if let Ok(relative) = path.strip_prefix(&watched) {
+                let matcher = &mut matchers[0];
+                if !matcher.matched(relative, path.is_dir()).is_ignore() {
+                    is_a_change = true;
+                }
+            } else {
+                is_a_change = true;
+            }
+        }
+        if !is_a_change {
+            return;
+        }
+        // nobody listens once the session has gone; nothing left to do then
+        let _ = refresh.send(());
     })?;
     watcher.watch(root, RecursiveMode::Recursive)?;
     Ok(watcher)
+}
+
+/// The ignore rules of `root` as path matchers; hidden files are no rule of git's, so they
+/// stay in. Each matcher is a snapshot: rebuilt when an ignore file changes.
+fn ignore_matchers(root: &Path) -> Vec<ignore::IncrementalIgnore> {
+    ignore::WalkBuilder::new(root)
+        .hidden(false)
+        .build_matchers()
+}
+
+/// A file whose change can move what is ignored: `.gitignore`, `.ignore` and git's own
+/// exclude file.
+fn is_ignore_file(path: &Path) -> bool {
+    matches!(
+        path.file_name().and_then(|name| name.to_str()),
+        Some(".gitignore" | ".ignore")
+    ) || path.ends_with(".git/info/exclude")
 }
 
 /// Reads status each time it is asked to, until nobody asks or listens any more. Requests
@@ -422,6 +464,44 @@ mod tests {
         watch.results.try_iter().count();
         std::thread::sleep(Duration::from_secs(1));
         assert_eq!(watch.results.try_iter().count(), 0);
+    }
+
+    #[test]
+    fn changes_inside_an_ignored_folder_do_not_read_status() {
+        let dir = repository(
+            "ignored-folder",
+            &[("a.txt", "a\n"), (".gitignore", "target/\n")],
+        );
+        let target = dir.join("target");
+        std::fs::create_dir(&target).unwrap();
+        for i in 0..500 {
+            std::fs::write(target.join(format!("f{i}.o")), "x").unwrap();
+        }
+        let (mut watch, _) = GitWatch::open(&dir).unwrap();
+        watch.wait();
+        // a build's worth of writes inside the ignored folder
+        for i in 0..500 {
+            std::fs::write(target.join(format!("g{i}.o")), "y").unwrap();
+        }
+        std::thread::sleep(Duration::from_secs(1));
+        assert_eq!(watch.results.try_iter().count(), 0);
+        // a file git watches still reads status
+        std::fs::write(dir.join("a.txt"), "b\n").unwrap();
+        watch.wait();
+        assert_eq!(
+            watch.status().unwrap().of(&dir.join("a.txt")),
+            Some(FileStatus::Modified)
+        );
+        // and taking the rule away is felt at once: the matchers rebuild when the file changes
+        std::fs::write(dir.join(".gitignore"), "other/\n").unwrap();
+        std::thread::sleep(Duration::from_millis(500));
+        watch.results.try_iter().count();
+        std::fs::write(target.join("h.o"), "z").unwrap();
+        std::thread::sleep(Duration::from_secs(1));
+        assert!(
+            watch.results.try_iter().next().is_some(),
+            "a change in target/ went unread after the rule was removed"
+        );
     }
 
     fn commit_of(dir: &Path, names: &[&str], message: &str, amend: bool) {

@@ -1265,14 +1265,11 @@ pub const SECTIONS: &[Section] = &[
                 "open a file a line names",
                 "on mod/util.rs in a comment or an import, gf opens that file",
             ),
-            entry(
-                &["gx"],
-                "open the web address under the cursor in the browser",
-            )
-            .steps(
-                "open a link from the code",
-                "on https://example.com, gx opens it in your browser",
-            ),
+            entry(&["gx"], "open the web address under the cursor in the browser (asks first)")
+                .steps(
+                    "open a link from the code",
+                    "on https://example.com, gx asks; y opens it in your browser, any other key leaves it",
+                ),
             entry(&["[b", "]b"], "previous / next tab")
                 .steps(
                     "go through your open files, LazyVim's way",
@@ -1383,7 +1380,7 @@ pub const SECTIONS: &[Section] = &[
             )
             .steps(
                 "follow a link without leaving the page",
-                "on a link to a heading, <CR> goes there; on a web link, the browser opens it",
+                "on a link to a heading, <CR> goes there; a web link asks first, y opens the browser",
             ),
             entry(&["<Esc>"], "stop selecting")
                 .steps(

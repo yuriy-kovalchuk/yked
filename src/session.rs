@@ -153,6 +153,9 @@ pub struct Session {
     is_resizing_tree: bool,
     /// Opens a web link in the browser; tests put in one that only records it.
     open_url: fn(&str) -> std::io::Result<()>,
+    /// A web link waiting for the answer to "open it?": the next key `y` opens it, any other
+    /// declines.
+    pending_url: Option<String>,
     /// The file the Project tool window last showed as current, while it is shown.
     followed: Option<PathBuf>,
     /// The keys typed since `q{reg}` began recording.
@@ -224,6 +227,7 @@ impl Session {
             drag_anchor: None,
             is_resizing_tree: false,
             open_url: open_in_browser,
+            pending_url: None,
             followed: None,
             macro_keys: Vec::new(),
             macro_queue: VecDeque::new(),
@@ -766,6 +770,17 @@ impl Session {
     }
 
     pub fn handle_key(&mut self, key: Key) {
+        // a link waits for the answer to opening it: `y` opens, any other key declines
+        if let Some(url) = self.pending_url.take() {
+            if key == Key::char('y') {
+                let message = match (self.open_url)(&url) {
+                    Ok(()) => format!("Opened {url}"),
+                    Err(error) => format!("Can't open {url}: {error}"),
+                };
+                self.editor.show_message(message);
+            }
+            return;
+        }
         if self.editor.recording_macro().is_some() {
             // `q` in NORMAL mode, with nothing half typed, ends the recording
             if key == Key::char('q') && self.is_idle() && self.focus == Focus::Editor {
@@ -2308,11 +2323,7 @@ impl Session {
                 ));
                 return;
             }
-            let message = match (self.open_url)(&target) {
-                Ok(()) => format!("Opened {target}"),
-                Err(error) => format!("Can't open {target}: {error}"),
-            };
-            self.editor.show_message(message);
+            self.ask_to_open(target);
             return;
         }
         // a file, from this one's folder; what follows # is a heading in it; a wikilink
@@ -2371,11 +2382,14 @@ impl Session {
                 .show_message("No web address under the cursor".to_string());
             return;
         };
-        let message = match (self.open_url)(url) {
-            Ok(()) => format!("Opened {url}"),
-            Err(error) => format!("Can't open {url}: {error}"),
-        };
-        self.editor.show_message(message);
+        self.ask_to_open(url.to_string());
+    }
+
+    /// Asks before a link leaves yked for the browser: the next key `y` opens it.
+    fn ask_to_open(&mut self, url: String) {
+        self.pending_url = Some(url.clone());
+        self.editor
+            .show_message(format!("Open {url}? (y or n, any other key declines)"));
     }
 
     /// `gf`: the file named under the cursor, found from this file's folder or the
@@ -4967,11 +4981,33 @@ mod tests {
     }
 
     #[test]
+    fn a_web_link_opens_only_when_confirmed() {
+        let mut session = Session::new(Editor::for_test(Buffer::from_text("see https://x.dev/a")));
+        session.open_url = record_url;
+        session.press("wgx");
+        assert!(OPENED.with_borrow(Vec::is_empty));
+        assert!(
+            session
+                .editor()
+                .status()
+                .unwrap_or_default()
+                .starts_with("Open https://x.dev/a?"),
+            "{:?}",
+            session.editor().status()
+        );
+        // any key but `y` declines it
+        session.press("n");
+        assert!(OPENED.with_borrow(Vec::is_empty));
+        session.press("gxy");
+        assert_eq!(OPENED.with_borrow(Clone::clone), ["https://x.dev/a"]);
+    }
+
+    #[test]
     fn gx_opens_the_web_address_under_the_cursor() {
         let text = "see (https://x.dev/a). or ftp://y";
         let mut session = Session::new(Editor::for_test(Buffer::from_text(text)));
         session.open_url = record_url;
-        session.press("wwgx");
+        session.press("wwgxy");
         assert_eq!(OPENED.with_borrow(Clone::clone), ["https://x.dev/a"]);
         session.press("$gx");
         assert_eq!(OPENED.with_borrow(Vec::len), 1);
@@ -5046,7 +5082,7 @@ mod tests {
         session.press("<Esc><Tab>");
         draw(&session);
 
-        session.press("gx");
+        session.press("gxy");
         assert_eq!(OPENED.with_borrow(Vec::clone), ["https://x.dev"]);
         assert_eq!(session.editor().status(), Some("Opened https://x.dev"));
         // a heading on the page
@@ -5060,6 +5096,7 @@ mod tests {
         let now = Instant::now();
         session.handle_mouse(MouseKind::Press, on_site, now, 10);
         session.handle_mouse(MouseKind::Release, on_site, now, 10);
+        session.press("y");
         assert_eq!(OPENED.with_borrow(Vec::len), 2);
         // a file beside this one opens in a tab
         session.press("wgx");

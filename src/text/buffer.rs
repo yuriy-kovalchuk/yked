@@ -1,9 +1,14 @@
+//! One file's text: a rope, its undo history and saving. Every change goes through `splice`,
+//! which records the edit for the syntax tree and the undo history at the same time.
+
 use std::fs::File;
 use std::io::{self, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use ropey::{Rope, RopeSlice};
+
+use crate::graphics::payload;
 
 use super::Position;
 use super::history::{Edit, History};
@@ -76,6 +81,8 @@ impl Buffer {
     /// Loads `path`; a missing file opens empty and is created on the first save.
     pub fn open(path: &Path) -> io::Result<Self> {
         let (text, final_newline) = match File::open(path) {
+            // an image file is shown as an image, not as text: its bytes stay out of the rope
+            Ok(_) if payload::opens_as_an_image_tab(path) => (Rope::new(), NEW_FILE_ENDING),
             Ok(file) => split_final_newline(Rope::from_reader(BufReader::new(file))?),
             Err(error) if error.kind() == io::ErrorKind::NotFound => (Rope::new(), NEW_FILE_ENDING),
             Err(error) => return Err(error),
@@ -285,6 +292,14 @@ impl Buffer {
 
     /// Writes the text to `path`, leaving the buffer as it is (`:w {path}`).
     pub fn write_copy(&self, path: &Path) -> io::Result<()> {
+        // the rope holds no text for an image file: writing it would empty the file
+        if self
+            .path
+            .as_ref()
+            .is_some_and(|from| payload::opens_as_an_image_tab(from))
+        {
+            return Err(io::Error::other("an image file is not written as text"));
+        }
         let mut writer = BufWriter::new(File::create(path)?);
         self.text.write_to(&mut writer)?;
         writer.write_all(self.final_newline.as_bytes())?;
@@ -312,11 +327,16 @@ impl Buffer {
         }
     }
 
-    /// The undo file for this buffer's file: its full path with `/` as `%`, as Neovim names
-    /// them.
+    /// The undo file for this buffer's file: its full path with `%` as `%%` and `/` as `%`,
+    /// as Neovim names them; escaping `%` keeps two paths from sharing one file.
     fn undo_file(&self) -> Option<PathBuf> {
         let folder = self.undo_folder.as_ref()?;
-        let name = self.path.as_ref()?.to_string_lossy().replace('/', "%");
+        let name = self
+            .path
+            .as_ref()?
+            .to_string_lossy()
+            .replace('%', "%%")
+            .replace('/', "%");
         Some(folder.join(name))
     }
 
@@ -390,6 +410,18 @@ fn split_final_newline(mut text: Rope) -> (Rope, &'static str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_image_file_opens_empty_and_is_never_written() {
+        let dir = crate::testing::TempDir::new("image-buffer");
+        let path = dir.join("a.png");
+        let bytes = crate::graphics::payload::png_bytes(8, 8);
+        std::fs::write(&path, &bytes).unwrap();
+        let mut buffer = Buffer::open(&path).unwrap();
+        assert_eq!(buffer.text(), "");
+        assert!(buffer.save().is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    }
 
     #[test]
     fn the_final_newline_is_held_aside() {
@@ -509,6 +541,40 @@ mod tests {
         elsewhere.commit_change(Position::default());
         elsewhere.save().unwrap();
         assert_eq!(undo_files(), 1);
+    }
+
+    #[test]
+    fn paths_that_differ_only_in_a_percent_keep_separate_undo_files() {
+        // unescaped, both name %...a%b%c.txt and the second save would eat the first's history
+        let dir = crate::testing::TempDir::new("undofile-names");
+        let undo = dir.join("undo");
+        let percent = dir.join("a%b").join("c.txt");
+        let slash = dir.join("a").join("b%c.txt");
+        std::fs::create_dir_all(percent.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(slash.parent().unwrap()).unwrap();
+        std::fs::write(&percent, "one\n").unwrap();
+        std::fs::write(&slash, "two\n").unwrap();
+        let edited = |path: std::path::PathBuf, text: &str| {
+            let mut buffer = Buffer::open(&path).unwrap();
+            buffer.keep_undo_in(&undo);
+            buffer.insert(Position::new(0, 3), text);
+            buffer.commit_change(Position::new(0, 1));
+            buffer.save().unwrap();
+        };
+        edited(percent.clone(), " x");
+        edited(slash.clone(), " y");
+
+        let reopened = |path: std::path::PathBuf| {
+            let mut buffer = Buffer::open(&path).unwrap();
+            buffer.keep_undo_in(&undo);
+            buffer
+        };
+        let mut first = reopened(percent);
+        assert_eq!(first.text(), "one x");
+        assert_eq!(first.undo(), Some(Position::new(0, 1)));
+        let mut second = reopened(slash);
+        assert_eq!(second.text(), "two y");
+        assert_eq!(second.undo(), Some(Position::new(0, 1)));
     }
 
     #[test]

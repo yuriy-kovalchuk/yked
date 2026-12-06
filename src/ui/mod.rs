@@ -11,6 +11,8 @@ mod git;
 mod help;
 mod icons;
 mod markdown;
+
+pub(crate) use markdown::PageImage;
 mod merge;
 mod project;
 mod search;
@@ -23,7 +25,7 @@ pub use commit::CommitView;
 pub use project::ProjectPanel;
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use ratatui::Frame;
 use ratatui::crossterm::event::KeyCode;
@@ -39,6 +41,7 @@ use crate::editor::{Area, Editor, Flash, JumpLabels, Preview, WindowId};
 use crate::git::blame::Blame;
 use crate::git::{FileStatus, Hunk, HunkKind, LineChanges, Status as GitStatus};
 use crate::git_panel::{Divider, GitPanel};
+use crate::graphics::Placement;
 use crate::input::Key;
 use crate::merge_view::MergeView;
 use crate::popup::Popup;
@@ -127,6 +130,9 @@ pub struct ScreenLayout {
     which_key: Option<Rect>,
     /// Where the Git panel drew its dividers and rows, while nothing covers it.
     git: Option<git::Drawn>,
+    /// Whether a popup, panel or the leader's guide was drawn over the windows: the terminal
+    /// draws images over text, so they would cover it.
+    covered: bool,
 }
 
 /// Where one window's parts were drawn.
@@ -144,6 +150,11 @@ struct WindowLayout {
 }
 
 impl ScreenLayout {
+    /// Whether the windows' images may show: not while something is drawn over them.
+    pub fn shows_images(&self) -> bool {
+        !self.covered
+    }
+
     pub fn target_at(&self, editor: &Editor, x: u16, y: u16) -> MouseTarget {
         let point = ratatui::layout::Position::new(x, y);
         if let Some(rows) = self.which_key.filter(|rows| rows.contains(point)) {
@@ -516,6 +527,12 @@ pub fn render(frame: &mut Frame, screen: &Screen) -> ScreenLayout {
     if commit.is_some() || diff.is_some() || popup.is_some() || merge.is_some() {
         layout.git = None;
     }
+    layout.covered = guide.is_some()
+        || git_panel.is_some()
+        || commit.is_some()
+        || diff.is_some()
+        || popup.is_some()
+        || merge.is_some();
     layout
 }
 
@@ -595,7 +612,8 @@ fn render_window(
     };
     if let Some(preview) = &content.view.preview {
         let flash = editor.flash().filter(|_| is_active);
-        let (body, cursor) = render_preview(frame, buffer, preview, flash, text_area);
+        let root = screen.project.as_ref().map(|panel| panel.tree.root());
+        let (body, cursor) = render_preview(frame, buffer, preview, flash, text_area, root);
         let window = WindowLayout {
             id,
             tabs,
@@ -606,6 +624,74 @@ fn render_window(
         };
         return (window, Some(cursor));
     }
+
+    // an image file, or an SVG showing its picture: the window shows the image, not any text
+    let shows_a_picture = content.view.picture.get();
+    if let Some(path) = buffer
+        .path()
+        .filter(|path| crate::graphics::payload::opens_as_an_image_tab(path) || shows_a_picture)
+    {
+        let placement = if crate::graphics::enabled() {
+            crate::graphics::payload::info(path).map(|payload| {
+                let (room_columns, room_rows) =
+                    (usize::from(text_area.width), usize::from(text_area.height));
+                let (columns, rows, natural) = if shows_a_picture {
+                    // an SVG is vector: it fills the window, however small its own size
+                    let (columns, rows) = crate::graphics::fill(
+                        payload.width,
+                        payload.height,
+                        room_columns,
+                        room_rows,
+                    );
+                    (columns, rows, false)
+                } else {
+                    // at its own size, or the whole image shrunk into the window
+                    crate::graphics::fit(
+                        payload.width,
+                        payload.height,
+                        room_columns,
+                        Some(room_rows),
+                    )
+                };
+                Placement {
+                    natural,
+                    ..Placement::whole(
+                        path.to_path_buf(),
+                        text_area.x,
+                        text_area.y,
+                        columns as u16,
+                        rows as u16,
+                    )
+                }
+            })
+        } else {
+            None
+        };
+        *content.view.image.borrow_mut() = placement.clone();
+        frame.render_widget(Clear, text_area);
+        if placement.is_none() {
+            // not shown as an image: say so instead of an empty window
+            let name = path.file_name().map_or_else(
+                || String::from("?"),
+                |name| name.to_string_lossy().to_string(),
+            );
+            frame.render_widget(
+                Paragraph::new(vec![Line::from(format!("[image: {name}]"))]),
+                text_area,
+            );
+        }
+        let window = WindowLayout {
+            id,
+            tabs,
+            tab_bar: tabs_area,
+            text: text_area,
+            body: text_area,
+            annotations: None,
+        };
+        return (window, None);
+    }
+    *content.view.image.borrow_mut() = None;
+
     if shows_hints {
         start::render(frame, text_area);
         let window = WindowLayout {
@@ -794,9 +880,10 @@ fn render_preview(
     preview: &Preview,
     flash: Option<Flash>,
     area: Rect,
+    root: Option<&Path>,
 ) -> (Rect, (u16, u16)) {
     let [_, body] = Layout::horizontal([Constraint::Length(1), Constraint::Fill(1)]).areas(area);
-    let page = markdown::page(buffer, body.width.into());
+    let page = markdown::page(buffer, body.width.into(), root);
     // the cursor moves over the page's text as it was last drawn
     let drawn = (buffer.revision(), usize::from(body.width));
     if preview.drawn.get() != Some(drawn) {
@@ -805,6 +892,7 @@ fn render_preview(
         *preview.sources.borrow_mut() = page.sources.clone();
         *preview.links.borrow_mut() = page.links.clone();
         *preview.anchors.borrow_mut() = page.anchors.clone();
+        *preview.page_images.borrow_mut() = page.images.clone();
     }
     let height = usize::from(body.height);
     // just opened: at the heading a link asked for, or the page's line for the text's
@@ -861,6 +949,8 @@ fn render_preview(
         .collect();
     frame.render_widget(Clear, area);
     frame.render_widget(Paragraph::new(lines), body);
+    // the images' cells for the terminal to draw, squeezed to what stays visible
+    *preview.images.borrow_mut() = image_placements(&page.images, top, height, body);
     let text = preview.lines.borrow();
     let before: String = text
         .get(cursor.line)
@@ -868,6 +958,34 @@ fn render_preview(
         .unwrap_or_default();
     let column = (UnicodeWidthStr::width(before.as_str()) as u16).min(body.width.saturating_sub(1));
     (body, (body.x + column, body.y + (cursor.line - top) as u16))
+}
+
+/// The images the preview draws now: one per image partly or fully inside the view. A partly
+/// scrolled image shows only its rows inside the window, at their true size, so it neither
+/// spills over the tab bar, the status bar or the window below, nor squashes.
+fn image_placements(
+    images: &[markdown::PageImage],
+    top: usize,
+    height: usize,
+    body: Rect,
+) -> Vec<Placement> {
+    images
+        .iter()
+        .filter_map(|image| {
+            let from = image.line.max(top);
+            let to = (image.line + image.height).min(top + height);
+            let room = usize::from(body.width).saturating_sub(image.col);
+            (from < to && room > 0).then(|| Placement {
+                path: image.path.clone(),
+                x: body.x + image.col as u16,
+                y: body.y + (from - top) as u16,
+                width: image.width.min(room) as u16,
+                height: image.height as u16,
+                rows: (from - image.line) as u16..(to - image.line) as u16,
+                natural: image.natural,
+            })
+        })
+        .collect()
 }
 
 /// The `prompt` + `text` window of `width` screen columns that keeps the cursor (the char
@@ -1402,6 +1520,118 @@ mod tests {
     }
 
     #[test]
+    fn an_image_partly_scrolled_out_shows_only_its_rows_inside_the_window() {
+        let image = || markdown::PageImage {
+            path: std::path::PathBuf::from("a.png"),
+            line: 4,
+            col: 0,
+            width: 9,
+            height: 9,
+            skip: 4..13,
+            natural: false,
+        };
+        let body = Rect::new(1, 2, 40, 30);
+        let shown = |top, height| {
+            image_placements(&[image()], top, height, body)
+                .into_iter()
+                .map(|placed| (placed.y, placed.height, placed.rows))
+                .collect::<Vec<_>>()
+        };
+        // fully inside: the image's own rows, at its own place
+        assert_eq!(shown(0, 30), [(6, 9, 0..9)]);
+        // scrolled partway past the top: its last 5 rows, from the window's first row, not
+        // above it over the tab bar
+        assert_eq!(shown(8, 30), [(2, 9, 4..9)]);
+        // cut by the window's bottom: its first 3 rows, not over the status bar
+        assert_eq!(shown(0, 7), [(6, 9, 0..3)]);
+        // fully out: gone
+        assert_eq!(shown(13, 30), []);
+        // beside text, it starts at its own column
+        let beside = markdown::PageImage { col: 7, ..image() };
+        let placed = image_placements(&[beside], 0, 30, body);
+        assert_eq!((placed[0].x, placed[0].width), (8, 9));
+    }
+
+    #[test]
+    fn scrolling_the_preview_with_j_moves_the_view() {
+        let dir = crate::testing::TempDir::new("preview-scroll");
+        let path = dir.join("page.md");
+        let text = (0..40)
+            .map(|n| format!("line {n}"))
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        std::fs::write(&path, &text).unwrap();
+        // the page is built while drawing, so one frame comes before the keys
+        let mut session =
+            crate::session::Session::new(editor_after(Buffer::open(&path).unwrap(), "<Tab>"));
+        screen(session.editor(), 40, 12);
+        session.press("20j");
+        screen(session.editor(), 40, 12);
+        let top = session.editor().view().preview.as_ref().unwrap().top.get();
+        assert!(top > 0, "the view followed the cursor past the first lines");
+    }
+
+    #[test]
+    fn an_image_file_tab_shows_the_image() {
+        if !crate::graphics::enabled() {
+            return;
+        }
+        let dir = crate::testing::TempDir::new("image-tab");
+        let path = dir.join("a.png");
+        std::fs::write(&path, crate::graphics::payload::png_bytes(80, 40)).unwrap();
+        let editor = editor_after(Buffer::open(&path).unwrap(), "");
+        screen(&editor, 40, 12);
+        let placements = editor.image_placements();
+        assert_eq!(placements.len(), 1);
+        assert_eq!(placements[0].path, path);
+        assert!(placements[0].width <= 40);
+    }
+
+    #[cfg(feature = "svg")]
+    #[test]
+    fn an_svg_tab_shows_its_picture_only_when_it_is_asked_for() {
+        if !crate::graphics::enabled() {
+            return;
+        }
+        let dir = crate::testing::TempDir::new("svg-tab");
+        let path = dir.join("a.svg");
+        std::fs::write(
+            &path,
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="80" height="40"/>"##,
+        )
+        .unwrap();
+        // the markup is what an SVG tab shows until <Tab> asks for the picture
+        let editor = editor_after(Buffer::open(&path).unwrap(), "");
+        screen(&editor, 40, 12);
+        assert!(editor.image_placements().is_empty());
+        let editor = editor_after(Buffer::open(&path).unwrap(), "<Tab>");
+        screen(&editor, 40, 12);
+        let placements = editor.image_placements();
+        assert_eq!(placements.len(), 1);
+        assert_eq!(placements[0].path, path);
+    }
+
+    #[cfg(feature = "svg")]
+    #[test]
+    fn an_svg_tab_fills_the_window_however_small_its_drawing_is() {
+        if !crate::graphics::enabled() {
+            return;
+        }
+        let dir = crate::testing::TempDir::new("svg-tab-fill");
+        let path = dir.join("icon.svg");
+        let icon = r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24"/>"#;
+        std::fs::write(&path, icon).unwrap();
+        let editor = editor_after(Buffer::open(&path).unwrap(), "<Tab>");
+        screen(&editor, 80, 12);
+        let placements = editor.image_placements();
+        // 24 px would be 3×2 cells; the window's rows hold it, square, at 9×18 px a cell
+        let text_rows = placements[0].height;
+        assert!(text_rows >= 8, "{:?}", placements[0]);
+        assert_eq!(placements[0].width, text_rows * 2);
+        assert!(!placements[0].natural);
+    }
+
+    #[test]
     fn the_preview_opens_where_the_text_was() {
         let buffer = Buffer::open(std::path::Path::new("/nowhere/notes.md")).unwrap();
         let typed = "i# Title<CR><CR>para one<CR><CR>## Second<CR><CR>last<Esc>kk<Tab>";
@@ -1533,6 +1763,33 @@ mod tests {
         );
         assert!(!shows_hints(&editor_after(Buffer::default(), "ix<Esc>")));
         assert!(!shows_hints(&editor_after(Buffer::from_text("a"), "")));
+    }
+
+    #[test]
+    fn images_hide_while_something_covers_the_windows() {
+        let editor = editor_after(Buffer::from_text("a"), "");
+        let keymap = crate::vim::default_keymap();
+        let guide =
+            crate::which_key::guide(&keymap, Mode::Normal, &crate::testing::keys(" g")).unwrap();
+        let mut terminal = Terminal::new(TestBackend::new(60, 20)).unwrap();
+        let mut layout = ScreenLayout::default();
+        terminal
+            .draw(|frame| layout = render(frame, &Screen::of(&editor)))
+            .unwrap();
+        assert!(layout.shows_images());
+        terminal
+            .draw(|frame| {
+                let screen = Screen {
+                    which_key: Some(&guide),
+                    ..Screen::of(&editor)
+                };
+                layout = render(frame, &screen);
+            })
+            .unwrap();
+        assert!(
+            !layout.shows_images(),
+            "the guide is drawn over the windows"
+        );
     }
 
     #[test]

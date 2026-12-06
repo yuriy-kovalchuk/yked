@@ -1,3 +1,6 @@
+//! The terminal: setup and teardown around the event loop, and a mouse event turned into a
+//! `MouseTarget` by where it landed.
+
 use std::io;
 use std::time::{Duration, Instant};
 
@@ -53,23 +56,53 @@ pub fn run(buffers: Vec<Buffer>, project: Option<ProjectTree>) -> io::Result<()>
     // yked takes the mouse, so a drag selects inside one panel instead of across the screen;
     // a paste arrives as one event rather than as keys, which would autoindent each line
     execute!(io::stdout(), EnableMouseCapture, EnableBracketedPaste)?;
-    let restore_terminal = std::panic::take_hook();
+    // the cell size is asked before the event loop starts reading stdin, and only when the
+    // window size does not tell it: a terminal that never answers would hold up the start
+    if crate::graphics::enabled() && !crate::graphics::cell_size::refresh() {
+        crate::graphics::cell_size::query(Duration::from_millis(200));
+    }
+    on_panic_restore(restore_terminal);
+    let result = event_loop(&mut terminal, session);
+    restore_terminal();
+    result
+}
+
+/// Hands the terminal back to the shell. Every step is best effort (no error to report to,
+/// and a failure must not skip the next step).
+fn restore_terminal() {
+    crate::graphics::clear();
+    let _ = execute!(io::stdout(), DisableMouseCapture, DisableBracketedPaste);
+    ratatui::restore();
+    let _ = execute!(io::stdout(), SetCursorStyle::DefaultUserShape);
+}
+
+/// Runs `restore` from the panic hook, before the hook it replaces: a release panic aborts,
+/// so nothing else ever runs after one.
+fn on_panic_restore<F>(restore: F)
+where
+    F: Fn() + Send + Sync + 'static,
+{
+    let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         // best effort while panicking: there is nowhere left to report a failure to
-        let _ = execute!(io::stdout(), DisableMouseCapture, DisableBracketedPaste);
-        restore_terminal(info);
+        restore();
+        previous(info);
     }));
-    let result = event_loop(&mut terminal, session);
-    execute!(io::stdout(), DisableMouseCapture, DisableBracketedPaste)?;
-    ratatui::restore();
-    execute!(io::stdout(), SetCursorStyle::DefaultUserShape)?;
-    result
 }
 
 fn event_loop(terminal: &mut DefaultTerminal, mut session: Session) -> io::Result<()> {
     let mut shown_mode = None;
+    let mut shown_size = None;
 
     while !session.editor().should_quit() {
+        // a new size clears the whole screen, images included: send them again, at the cell
+        // size the terminal has now (a font size change is a resize too)
+        let size = terminal.size()?;
+        if shown_size.is_some_and(|shown| shown != size) {
+            crate::graphics::clear();
+            crate::graphics::cell_size::refresh();
+        }
+        shown_size = Some(size);
         session.update_line_changes();
         let guide = session.which_key(Instant::now());
         let screen = Screen {
@@ -97,6 +130,13 @@ fn event_loop(terminal: &mut DefaultTerminal, mut session: Session) -> io::Resul
         };
         let mut layout = ScreenLayout::default();
         terminal.draw(|frame| layout = ui::render(frame, &screen))?;
+        // the images go to the terminal after the frame, and only what changed; the terminal
+        // draws them over text, so none while a popup or panel is over the windows
+        if layout.shows_images() {
+            crate::graphics::sync(&session.editor().image_placements());
+        } else {
+            crate::graphics::hide();
+        }
         let mode = session.cursor_mode();
         if shown_mode != Some(mode) {
             execute!(io::stdout(), cursor_style(mode))?;
@@ -114,6 +154,8 @@ fn event_loop(terminal: &mut DefaultTerminal, mut session: Session) -> io::Resul
 /// Hands the terminal back to the shell and stops yked, as Ctrl-Z does to other programs; when
 /// the shell continues it (`fg`), takes the terminal again and redraws all of it.
 fn suspend(terminal: &mut DefaultTerminal) -> io::Result<()> {
+    // images do not survive the alternate screen going away; the next frame sends them again
+    crate::graphics::clear();
     execute!(io::stdout(), DisableMouseCapture, DisableBracketedPaste)?;
     ratatui::try_restore()?;
     execute!(io::stdout(), Show, SetCursorStyle::DefaultUserShape)?;
@@ -138,17 +180,23 @@ fn suspend(terminal: &mut DefaultTerminal) -> io::Result<()> {
 /// when the leader's guide is due.
 fn handle_next_event(session: &mut Session, layout: &ScreenLayout) -> io::Result<()> {
     loop {
-        let refresh = if session.is_busy() {
+        // an image the worker decodes shows as soon as it is ready, not at the next key
+        let refresh = if session.is_busy() || crate::graphics::payload::is_decoding() {
             Some(BACKGROUND_REFRESH)
         } else {
             session.is_watching().then_some(WATCH_REFRESH)
         };
         let guide = session.which_key_wait(Instant::now());
-        let wait = refresh.into_iter().chain(guide).min();
+        // an animation on screen is drawn again when its next frame is due
+        let frame = crate::graphics::next_frame_in();
+        let wait = refresh.into_iter().chain(guide).chain(frame).min();
         if let Some(wait) = wait
             && !event::poll(wait)?
         {
-            if session.tick() || guide.is_some() {
+            if session.tick() | crate::graphics::payload::take_finished()
+                || guide.is_some()
+                || frame.is_some()
+            {
                 return Ok(());
             }
             continue;
@@ -246,5 +294,28 @@ fn cursor_style(mode: Mode) -> SetCursorStyle {
         | Mode::MergeView
         | Mode::GitPanel
         | Mode::MarkdownPreview => SetCursorStyle::SteadyBlock,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    /// A panic in any thread must run the restore hook, so the terminal is handed back.
+    /// The panic hook is process-wide; only a failing test panics at the same time, and the
+    /// original hook is put back before the assertion.
+    #[test]
+    fn a_panic_restores_the_terminal() {
+        let restored = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&restored);
+        let previous = std::panic::take_hook();
+        // silence the panic print while our hook is chained in front of it
+        std::panic::set_hook(Box::new(|_| {}));
+        on_panic_restore(move || flag.store(true, Ordering::Relaxed));
+        let _ = std::thread::spawn(|| panic!("test panic")).join();
+        std::panic::set_hook(previous);
+        assert!(restored.load(Ordering::Relaxed));
     }
 }

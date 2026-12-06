@@ -6,6 +6,7 @@ license = "MIT"
 
 [dependencies]
 ignore = "0.4.34"
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"], optional = true }
 libc = "0.2.191"
 notify-debouncer-mini = "0.7.0"
 nucleo-matcher = "0.3.1"
@@ -13,6 +14,7 @@ nucleo-matcher = "0.3.1"
 pulldown-cmark = { version = "0.13.6", default-features = false }
 ratatui = "0.30.2"
 regex = "1.13.1"
+resvg = { version = "0.50.0", default-features = false, features = ["text", "system-fonts", "raster-images"], optional = true }
 # only \n breaks lines (no lone \r or unicode separators), matching vim and git
 ropey = { version = "1.6.1", default-features = false, features = ["simd"] }
 similar = "3.2.1"
@@ -36,6 +38,7 @@ unicode-width = "0.2.3"
 default = [
     "lang-rust", "lang-go", "lang-python", "lang-javascript", "lang-typescript", "lang-json",
     "lang-toml", "lang-bash", "lang-yaml", "lang-markdown", "lang-html", "lang-css",
+    "images", "svg",
 ]
 # one feature per language grammar; leave some out for a smaller binary
 lang-rust = ["dep:tree-sitter-rust"]
@@ -51,6 +54,11 @@ lang-yaml = ["dep:tree-sitter-yaml"]
 lang-markdown = ["dep:tree-sitter-md"]
 lang-html = ["dep:tree-sitter-html"]
 lang-css = ["dep:tree-sitter-css"]
+# showing files the terminal cannot decode itself (the kitty protocol carries PNG alone)
+images = ["dep:image"]
+# SVG, which is vector and so is rendered at the size it is shown; its <image> elements are
+# decoded by image
+svg = ["images", "dep:resvg"]
 
 [profile.release]
 opt-level = 3

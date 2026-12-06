@@ -133,6 +133,18 @@ refuses a tag with no section or an empty one rather than publishing notes nobod
   word, links follow with `gx`, `<CR>` or a click, table columns honour their alignment, and
   the page opens where the text's cursor was.
 
+- **Pictures in the terminal**: an image the terminal can draw (kitty graphics protocol:
+  Kitty, Ghostty, WezTerm) shows where a Markdown page has it, at its own size or scaled to
+  the room, sharp while it scrolls; a `.png`, `.jpg`, `.gif`, `.webp` or `.bmp` file opens as
+  an image. JPEG, GIF, WebP, BMP and SVG are decoded by yked and scaled to the cells they are
+  shown in, on a worker thread, so drawing never waits; `<Tab>` on an `.svg` file shows the
+  drawing instead of its markup, filling the window however small its own size. On a page,
+  an SVG with only a `viewBox` fills the width, as in a browser. An SVG only yked can draw in part — one whose `<image>` it may
+  not read, or whose words no font on the machine can set — is not drawn at all, and its text
+  stays, rather than a page with a hole in it. Animated GIFs and WebPs play, in their tab and
+  on a page. Terminals without the protocol keep the
+  `[image: name]` text.
+
 - **Markdown preview rendering**: GitHub alerts, footnotes, definition lists, superscript and
   subscript, wikilinks, math, common HTML tags, web addresses as links, wrapped table cells
   and code lines, a code block's language, distinct heading levels; a link's target shows in

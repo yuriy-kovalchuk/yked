@@ -1,3 +1,6 @@
+//! yked's way in: the arguments (`yked [FILE | FOLDER...]`) and the buffers and project they
+//! open, then `app::run` takes over the terminal.
+
 mod action;
 mod app;
 mod branches;
@@ -11,6 +14,7 @@ mod file_dialog;
 mod find_in_files;
 mod git;
 mod git_panel;
+mod graphics;
 mod help;
 mod input;
 mod merge_view;

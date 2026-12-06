@@ -1,3 +1,6 @@
+//! `Editor`: the mode, the registers, the search and the `:` commands (`run`), and `apply`, the
+//! one place a key changes it. Split by topic into the files below.
+
 mod block;
 mod command;
 mod confirm;

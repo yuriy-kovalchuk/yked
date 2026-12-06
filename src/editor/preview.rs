@@ -2,17 +2,27 @@
 //! cursor that `hjkl` and the mouse move and a selection that `y` copies.
 
 use std::cell::{Cell, RefCell};
+use std::path::Path;
 
 use super::viewport::{SCROLL_OFF, margin};
 use super::{Editor, Flash};
 use crate::action::Scroll;
 use crate::editor::Direction;
+use crate::graphics::Placement;
 use crate::text::{Buffer, Cursor, Position};
+use crate::ui::PageImage;
 use crate::vim::register::Register;
 use crate::vim::{Mode, Motion, MotionContext, Range, TextObject, WordKind};
 
 /// The extensions that have a preview.
 const MARKDOWN_EXTENSIONS: [&str; 2] = ["md", "markdown"];
+
+/// Whether `<Tab>` can show this file as a picture: an SVG whose markup the terminal can
+/// draw. Its text stays editable either way.
+fn shows_a_picture(path: &Path) -> bool {
+    path.extension().is_some_and(|extension| extension == "svg")
+        && crate::graphics::payload::info(path).is_some()
+}
 
 /// A link on the page: where it was drawn (line, and chars of it) and where it goes.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -44,6 +54,10 @@ pub struct Preview {
     pub cursor: Cell<Position>,
     /// Where a selection began, and whether it takes whole lines (`V`), while there is one.
     pub selection: Option<(Position, bool)>,
+    /// The images drawing last put on screen, in cells, for the terminal to show.
+    pub images: RefCell<Vec<Placement>>,
+    /// The page's images as last drawn: their lines and heights, for moving over them.
+    pub page_images: RefCell<Vec<PageImage>>,
     /// The first line shown; drawing keeps the cursor in view.
     pub top: Cell<usize>,
     /// The buffer revision and width `lines` were drawn for.
@@ -107,7 +121,23 @@ impl Editor {
         self.view.preview.is_some()
     }
 
-    /// `<Tab>`: a Markdown file's tab shows its rendered page, or its text again.
+    /// The images the terminal should show: every window's preview images, or an image
+    /// file tab's own.
+    pub fn image_placements(&self) -> Vec<Placement> {
+        let mut placements = Vec::new();
+        for id in self.layout().windows() {
+            let content = self.window(id);
+            if let Some(preview) = &content.view.preview {
+                placements.extend(preview.images.borrow().clone());
+            } else if let Some(placement) = content.view.image.borrow().as_ref() {
+                placements.push(placement.clone());
+            }
+        }
+        placements
+    }
+
+    /// `<Tab>`: a Markdown file's tab shows its rendered page, an SVG's its picture, and
+    /// either shows its text again.
     pub(super) fn toggle_preview(&mut self) {
         if let Some(preview) = self.view.preview.take() {
             // moved on the page: the text opens at the line that part of the page came from
@@ -119,19 +149,28 @@ impl Editor {
             }
             return;
         }
-        let is_markdown = self
-            .doc
-            .buffer
-            .path()
-            .and_then(|path| path.extension()?.to_str())
-            .is_some_and(|extension| MARKDOWN_EXTENSIONS.contains(&extension));
-        if is_markdown {
+        if self.view.picture.get() {
+            self.view.picture.set(false);
+            return;
+        }
+        let Some(path) = self.doc.buffer.path() else {
+            self.jump_forward();
+            return;
+        };
+        if MARKDOWN_EXTENSIONS.contains(
+            &path
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .unwrap_or_default(),
+        ) {
             let preview = Preview::default();
             preview.opening_at.set(Some(self.view.cursor.pos.line));
             self.view.preview = Some(preview);
             self.show_message(
                 "Page: / search   gx follow a link   v y copy   <Tab> back to the text".to_string(),
             );
+        } else if shows_a_picture(path) {
+            self.view.picture.set(true);
         } else {
             self.jump_forward();
         }
@@ -149,7 +188,14 @@ impl Editor {
             Direction::Up => Position::new(line.saturating_sub(1), col),
             Direction::Down => Position::new(line + 1, col),
         };
-        preview.cursor.set(preview.clamped(moved));
+        let line = match direction {
+            Direction::Up => skip_over_images(&preview.page_images.borrow(), moved.line, -1),
+            Direction::Down => skip_over_images(&preview.page_images.borrow(), moved.line, 1),
+            _ => moved.line,
+        };
+        preview
+            .cursor
+            .set(preview.clamped(Position::new(line, moved.col)));
     }
 
     /// The target of the link at the page's cursor (`gx`, or a click on it).
@@ -328,18 +374,19 @@ impl Editor {
         match scroll {
             Scroll::HalfPage { down } => {
                 let lines = signed(count.unwrap_or(height / 2).max(1), down);
-                let last = preview.lines.borrow().len().saturating_sub(1);
-                let line = cursor.line.saturating_add_signed(lines).min(last);
-                preview
-                    .cursor
-                    .set(preview.clamped(Position::new(line, cursor.col)));
+                self.preview_cursor_to(cursor.line, lines, cursor.col);
                 self.preview_scroll(lines, height);
             }
             Scroll::Page { down } => {
                 let page = height.saturating_sub(2).max(1) * count.unwrap_or(1);
+                self.preview_cursor_to(cursor.line, signed(page, down), cursor.col);
                 self.preview_scroll(signed(page, down), height);
             }
-            Scroll::Line { down } => self.preview_scroll(signed(count.unwrap_or(1), down), height),
+            Scroll::Line { down } => {
+                let lines = signed(count.unwrap_or(1), down);
+                self.preview_cursor_to(cursor.line, lines, cursor.col);
+                self.preview_scroll(lines, height);
+            }
             Scroll::CursorToTop | Scroll::CursorToMiddle | Scroll::CursorToBottom => {
                 let above = match scroll {
                     Scroll::CursorToTop => margin(SCROLL_OFF, height),
@@ -349,6 +396,19 @@ impl Editor {
                 preview.top.set(cursor.line.saturating_sub(above));
             }
         }
+    }
+
+    /// Moves the preview cursor by `lines`, keeping its column; drawing keeps the view on it.
+    fn preview_cursor_to(&mut self, line: usize, lines: isize, col: usize) {
+        let Some(preview) = &self.view.preview else {
+            return;
+        };
+        let last = preview.lines.borrow().len().saturating_sub(1);
+        let line = line.saturating_add_signed(lines).min(last);
+        let line = skip_over_images(&preview.page_images.borrow(), line, lines.signum());
+        preview
+            .cursor
+            .set(preview.clamped(Position::new(line, col)));
     }
 
     /// The mouse wheel in the preview: the page moves and the cursor stays on screen.
@@ -365,6 +425,27 @@ impl Editor {
             .cursor
             .set(preview.clamped(Position::new(line, preview.cursor.get().col)));
     }
+}
+
+/// The line a move lands on: the rows of an image's line above its text are not text, so a
+/// move into them passes over them — to the line after going down, to the line before going
+/// up. The text beside an image is a line like any other.
+fn skip_over_images(images: &[PageImage], line: usize, direction: isize) -> usize {
+    let mut line = line;
+    // images of different heights side by side: past all of them
+    while let Some(image) = images.iter().find(|image| image.skip.contains(&line)) {
+        let next = if direction > 0 {
+            image.skip.end
+        } else {
+            image.skip.start.wrapping_sub(1)
+        };
+        if next == usize::MAX {
+            // nothing above the first image's rows: stay on its line's text
+            return image.skip.end;
+        }
+        line = next;
+    }
+    line
 }
 
 #[cfg(test)]
@@ -413,6 +494,24 @@ mod tests {
         assert_eq!(text.cursor().pos, Position::new(1, 0));
     }
 
+    #[cfg(feature = "svg")]
+    #[test]
+    fn tab_switches_an_svg_to_its_picture_and_back() {
+        let dir = crate::testing::TempDir::new("svg-picture");
+        let path = dir.join("a.svg");
+        std::fs::write(
+            &path,
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"/>"##,
+        )
+        .unwrap();
+        let mut editor = Editor::for_test(Buffer::open(&path).unwrap());
+        assert!(!editor.view.picture.get(), "the markup is what it shows");
+        type_keys(&mut editor, "<Tab>");
+        assert!(editor.view.picture.get());
+        type_keys(&mut editor, "<Tab>");
+        assert!(!editor.view.picture.get());
+    }
+
     #[test]
     fn scroll_keys_move_the_page() {
         let page: Vec<String> = (0..100).map(|n| format!("line {n}")).collect();
@@ -431,7 +530,7 @@ mod tests {
         type_keys(&mut editor, "<C-y>");
         assert_eq!(top(&editor), 21);
         type_keys(&mut editor, "zz");
-        assert_eq!(top(&editor), 12);
+        assert_eq!(top(&editor), 11);
         // the text's own view stays where it was
         assert_eq!(editor.view().viewport.get().top, 0);
     }
@@ -557,6 +656,81 @@ mod tests {
         assert_eq!(editor.registers.get(None).unwrap().text, "• one\n• two\n");
         type_keys(&mut editor, "v<Esc>");
         assert!(editor.view.preview.as_ref().unwrap().selection.is_none());
+    }
+
+    #[test]
+    fn moving_over_an_image_skips_its_rows() {
+        let mut editor = previewing(&["Title", "a", "b", "c", "d", "e"]);
+        editor
+            .view
+            .preview
+            .as_mut()
+            .unwrap()
+            .page_images
+            .borrow_mut()
+            .push(crate::ui::PageImage {
+                path: std::path::PathBuf::from("a.png"),
+                line: 1,
+                col: 0,
+                width: 9,
+                height: 3,
+                skip: 1..4,
+                natural: false,
+            });
+        // down from line 0 lands on the image's first row: the move skips to after it
+        type_keys(&mut editor, "j");
+        assert_eq!(cursor(&editor).line, 4);
+        // up from line 4 lands on the image's last row: the move skips to before it
+        type_keys(&mut editor, "k");
+        assert_eq!(cursor(&editor).line, 0);
+        // a one-line scroll that lands inside one skips the same way
+        editor
+            .view
+            .preview
+            .as_ref()
+            .unwrap()
+            .cursor
+            .set(Position::new(0, 0));
+        type_keys(&mut editor, "<C-e>");
+        assert_eq!(cursor(&editor).line, 4, "scrolled over the image");
+    }
+
+    #[test]
+    fn the_text_beside_an_image_is_a_line_the_cursor_stops_on() {
+        let mut editor = previewing(&["Title", "", "", "beside", "after"]);
+        let image = |path: &str, line, height| crate::ui::PageImage {
+            path: std::path::PathBuf::from(path),
+            line,
+            col: 0,
+            width: 9,
+            height,
+            skip: 1..3,
+            natural: false,
+        };
+        // a tall and a short image side by side, standing on line 3 with text beside them
+        let images = &editor.view.preview.as_ref().unwrap().page_images;
+        images
+            .borrow_mut()
+            .extend([image("a.png", 2, 2), image("b.png", 1, 3)]);
+        type_keys(&mut editor, "j");
+        assert_eq!(
+            cursor(&editor).line,
+            3,
+            "past the rows above the text, onto it"
+        );
+        type_keys(&mut editor, "j");
+        assert_eq!(cursor(&editor).line, 4);
+        type_keys(&mut editor, "kk");
+        assert_eq!(cursor(&editor).line, 0, "past both images' rows");
+    }
+
+    #[test]
+    fn j_in_the_preview_moves_the_cursor() {
+        let mut editor = previewing(&["Title", "• one", "• two"]);
+        type_keys(&mut editor, "j");
+        assert_eq!(cursor(&editor), Position::new(1, 0));
+        type_keys(&mut editor, "5j");
+        assert_eq!(cursor(&editor).line, 2, "kept on the last line");
     }
 
     #[test]

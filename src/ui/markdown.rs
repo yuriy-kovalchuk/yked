@@ -3,6 +3,7 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::LazyLock;
@@ -13,7 +14,7 @@ use pulldown_cmark::{
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use regex::Regex;
-use unicode_width::UnicodeWidthStr;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use super::diff::code_line;
 use crate::editor::PageLink;
@@ -58,7 +59,27 @@ pub struct Rendered {
     pub links: Vec<PageLink>,
     /// Each heading's anchor, as links name it (`#getting-started`), and its line.
     pub anchors: Vec<(String, usize)>,
+    /// The images the terminal can show, where on the page they go and how big in cells.
+    pub images: Vec<PageImage>,
 }
+
+/// An image the terminal shows: its file, the page line and column it starts on, and its
+/// cells.
+#[derive(Clone, Debug)]
+pub struct PageImage {
+    pub path: PathBuf,
+    pub line: usize,
+    pub col: usize,
+    pub width: usize,
+    pub height: usize,
+    /// The page lines a cursor move passes over: the rows of its line with no text.
+    pub skip: Range<usize>,
+    /// Shown at its own size in pixels rather than stretched over its cells.
+    pub natural: bool,
+}
+
+/// The char that stands for an image's cells in the text being laid out.
+const IMAGE: char = '\u{fffc}';
 
 /// A rendered page, shared between drawing and the cache.
 type Page = Rc<Rendered>;
@@ -69,27 +90,92 @@ type Piece = (Span<'static>, Option<String>);
 thread_local! {
     /// Each previewed file's page as last rendered, with the buffer revision and width it was
     /// rendered for: a long file takes a while, and the page only changes with those.
-    static PAGES: RefCell<HashMap<PathBuf, (usize, usize, Page)>> = RefCell::default();
+    static PAGES: RefCell<PageCache> = RefCell::default();
 }
 
-/// `buffer`'s page at `width` columns, rendered again only when the text or width changed.
-pub fn page(buffer: &Buffer, width: usize) -> Page {
+/// More rendered pages than this are not kept: opening more files evicts the least recently
+/// used one, so the cache cannot grow through a whole session.
+const MAX_CACHED_PAGES: usize = 8;
+
+#[derive(Default)]
+struct PageCache {
+    pages: HashMap<PathBuf, PageEntry>,
+    stamp: u64,
+}
+
+struct PageEntry {
+    revision: usize,
+    width: usize,
+    /// The cell size its images were measured in.
+    cell: (u32, u32),
+    /// When it was last drawn; the lowest is evicted when the cache is full.
+    stamp: u64,
+    page: Page,
+}
+
+/// `buffer`'s page at `width` columns, rendered again only when the text, width or cell size
+/// changed; images the terminal can show, confined to the project at `root`.
+pub fn page(buffer: &Buffer, width: usize, root: Option<&Path>) -> Page {
     let path = buffer.path().map(Path::to_path_buf).unwrap_or_default();
     let revision = buffer.revision();
-    PAGES.with_borrow_mut(|pages| {
-        if let Some((at, at_width, lines)) = pages.get(&path)
-            && (*at, *at_width) == (revision, width)
+    let cell = crate::graphics::cell_size::get();
+    PAGES.with_borrow_mut(|cache| {
+        if let Some(entry) = cache.pages.get_mut(&path)
+            && entry.revision == revision
+            && entry.width == width
+            && entry.cell == cell
         {
-            return Rc::clone(lines);
+            cache.stamp += 1;
+            entry.stamp = cache.stamp;
+            return Rc::clone(&entry.page);
         }
-        let lines = Rc::new(render(&buffer.text(), width));
-        pages.insert(path, (revision, width, Rc::clone(&lines)));
-        lines
+        let base = buffer.path().map(crate::graphics::folder_of);
+        let page = Rc::new(render_with(
+            root,
+            base,
+            crate::graphics::enabled(),
+            &buffer.text(),
+            width,
+        ));
+        cache.stamp += 1;
+        cache.pages.insert(
+            path,
+            PageEntry {
+                revision,
+                width,
+                cell,
+                stamp: cache.stamp,
+                page: Rc::clone(&page),
+            },
+        );
+        if cache.pages.len() > MAX_CACHED_PAGES
+            && let Some(oldest) = cache
+                .pages
+                .iter()
+                .min_by_key(|(_, entry)| entry.stamp)
+                .map(|(path, _)| path.clone())
+        {
+            cache.pages.remove(&oldest);
+        }
+        page
     })
 }
 
-/// `text` rendered to `width` columns.
+/// `text` rendered to `width` columns, without images; for tests.
+#[cfg(test)]
 pub fn render(text: &str, width: usize) -> Rendered {
+    render_with(None, None, false, text, width)
+}
+
+/// `text` rendered for a file at `base`, showing images the terminal can, confined to the
+/// project at `root`.
+fn render_with(
+    root: Option<&Path>,
+    base: Option<&Path>,
+    images: bool,
+    text: &str,
+    width: usize,
+) -> Rendered {
     let options = Options::ENABLE_TABLES
         | Options::ENABLE_TASKLISTS
         | Options::ENABLE_STRIKETHROUGH
@@ -103,12 +189,16 @@ pub fn render(text: &str, width: usize) -> Rendered {
         | Options::ENABLE_MATH;
     let mut renderer = Renderer {
         width,
+        root,
+        base,
+        images,
         ..Renderer::default()
     };
     let line_starts: Vec<usize> = std::iter::once(0)
         .chain(text.match_indices('\n').map(|(at, _)| at + 1))
         .collect();
-    for (event, range) in Parser::new_ext(text, options).into_offset_iter() {
+    let events = Parser::new_ext(text, options).into_offset_iter().collect();
+    for (event, range) in plain_definitions(text, events) {
         renderer.source = line_starts.partition_point(|&start| start <= range.start) - 1;
         renderer.event(event);
     }
@@ -122,6 +212,92 @@ pub fn render(text: &str, width: usize) -> Rendered {
     page
 }
 
+/// The parser takes any line starting with `:` under a paragraph for a definition, so in a
+/// vim editor's notes `:qa` on a line of its own became one. A definition starts with `:`
+/// and a space (as in Pandoc); a list with any other is put back as the paragraphs a browser,
+/// which knows no definition lists, shows: a definition right under its line joins it, one
+/// after a blank line is a paragraph of its own, both with their `:` again.
+fn plain_definitions<'a>(
+    text: &str,
+    events: Vec<(Event<'a>, Range<usize>)>,
+) -> Vec<(Event<'a>, Range<usize>)> {
+    let is_definition = |range: &Range<usize>| {
+        let source = text[range.clone()].trim_start();
+        source.starts_with(": ") || source.starts_with(":\t")
+    };
+    let mut out = Vec::with_capacity(events.len());
+    let mut events = events.into_iter().peekable();
+    while let Some((event, range)) = events.next() {
+        if !matches!(event, Event::Start(Tag::DefinitionList)) {
+            out.push((event, range));
+            continue;
+        }
+        let mut list = vec![(event, range)];
+        let mut depth = 1;
+        while depth > 0
+            && let Some((event, range)) = events.next()
+        {
+            match event {
+                Event::Start(Tag::DefinitionList) => depth += 1,
+                Event::End(TagEnd::DefinitionList) => depth -= 1,
+                _ => {}
+            }
+            list.push((event, range));
+        }
+        let whole = list[0].1.clone();
+        let keeps = list.iter().all(|(event, range)| {
+            !matches!(event, Event::Start(Tag::DefinitionListDefinition)) || is_definition(range)
+        });
+        if keeps {
+            out.extend(list);
+            continue;
+        }
+        // the list's own tags go; its terms and definitions become paragraphs
+        let mut open = false;
+        let mut list = list.into_iter().peekable();
+        while let Some((event, range)) = list.next() {
+            let at = range.clone();
+            match event {
+                Event::Start(Tag::DefinitionList) | Event::End(TagEnd::DefinitionList) => {}
+                Event::Start(Tag::DefinitionListTitle) => {
+                    if open {
+                        out.push((Event::End(TagEnd::Paragraph), at.clone()));
+                    }
+                    out.push((Event::Start(Tag::Paragraph), at));
+                    open = true;
+                }
+                Event::End(TagEnd::DefinitionListTitle | TagEnd::DefinitionListDefinition) => {}
+                Event::Start(Tag::DefinitionListDefinition) => {
+                    let colon = Event::Text(":".into());
+                    if matches!(list.peek(), Some((Event::Start(Tag::Paragraph), _))) {
+                        // after a blank line: its own paragraph, the colon first in it
+                        if open {
+                            out.push((Event::End(TagEnd::Paragraph), at.clone()));
+                            open = false;
+                        }
+                        out.extend(list.next());
+                        out.push((colon, at));
+                    } else {
+                        // right under a line: the same paragraph, on the next line
+                        if open {
+                            out.push((Event::SoftBreak, at.clone()));
+                        } else {
+                            out.push((Event::Start(Tag::Paragraph), at.clone()));
+                            open = true;
+                        }
+                        out.push((colon, at));
+                    }
+                }
+                event => out.push((event, range)),
+            }
+        }
+        if open {
+            out.push((Event::End(TagEnd::Paragraph), whole));
+        }
+    }
+    out
+}
+
 /// A table being read: its rows of cells, the first row the header, and each column's
 /// alignment (`:--`, `:-:`, `--:`).
 #[derive(Default)]
@@ -133,8 +309,18 @@ struct Table {
 }
 
 #[derive(Default)]
-struct Renderer {
+struct Renderer<'a> {
     width: usize,
+    /// The project images are confined to; `None` shows no images.
+    root: Option<&'a Path>,
+    /// The Markdown file's folder, which relative image paths start from.
+    base: Option<&'a Path>,
+    /// Whether the terminal can show images.
+    images: bool,
+    /// The image whose alt text is being skipped, because a slot was reserved for it.
+    skip_image: bool,
+    /// The images in `inline`, in order, waiting for their place on the page.
+    flowing: Vec<PageImage>,
     page: Rendered,
     /// The line of the text the event being read starts on.
     source: usize,
@@ -171,12 +357,12 @@ struct Renderer {
     is_metadata: bool,
 }
 
-impl Renderer {
+impl Renderer<'_> {
     fn event(&mut self, event: Event) {
         match event {
             Event::Start(tag) => self.start(tag),
             Event::End(tag) => self.end(tag),
-            Event::Text(text) if self.is_metadata => drop(text),
+            Event::Text(text) if self.is_metadata || self.skip_image => drop(text),
             Event::Text(text) => match &mut self.code {
                 Some((_, code)) => code.push_str(&text),
                 None => self.text(&text),
@@ -213,6 +399,14 @@ impl Renderer {
     }
 
     fn start(&mut self, tag: Tag) {
+        if let Tag::Image { dest_url, .. } = &tag
+            && let Some(slot) = self.image_slot(dest_url, None, None)
+        {
+            // the terminal draws the image in its cells; its alt text is not shown
+            self.push_image(slot);
+            self.skip_image = true;
+            return;
+        }
         let style = match &tag {
             Tag::Emphasis => Some(Style::new().add_modifier(Modifier::ITALIC)),
             Tag::Strong => Some(Style::new().add_modifier(Modifier::BOLD)),
@@ -332,8 +526,12 @@ impl Renderer {
                 self.link = None;
             }
             TagEnd::Image => {
-                self.push("]".to_string(), Style::new());
-                self.styles.pop();
+                if self.skip_image {
+                    self.skip_image = false;
+                } else {
+                    self.push("]".to_string(), Style::new());
+                    self.styles.pop();
+                }
             }
             TagEnd::Heading(level) => {
                 self.styles.pop();
@@ -342,9 +540,10 @@ impl Renderer {
                     .iter()
                     .map(|(span, _)| span.content.as_ref())
                     .collect();
+                let title = title.replace(IMAGE, "");
                 self.page
                     .anchors
-                    .push((anchor(&title), self.page.lines.len()));
+                    .push((anchor(title.trim()), self.page.lines.len()));
                 let lines = self.wrap_inline();
                 let underline = match level {
                     HeadingLevel::H1 => Some("═"),
@@ -353,7 +552,7 @@ impl Renderer {
                 };
                 let longest = lines.iter().map(|line| width(line)).max().unwrap_or(0);
                 for line in lines {
-                    self.emit(line);
+                    self.emit_flow(line);
                 }
                 if let Some(underline) = underline {
                     let rule = underline.repeat(longest.saturating_sub(self.indent_width()));
@@ -402,7 +601,11 @@ impl Renderer {
     }
 
     /// Text in the open styles plus `style`.
-    fn push(&mut self, text: String, style: Style) {
+    fn push(&mut self, mut text: String, style: Style) {
+        // the char marks an image's cells: in the text it would be taken for one
+        if text.contains(IMAGE) {
+            text = text.replace(IMAGE, "");
+        }
         let style = self
             .styles
             .iter()
@@ -520,8 +723,17 @@ impl Renderer {
         match (name.as_str(), is_closing, style) {
             ("br", ..) => self.html_break(),
             ("img", false, _) => {
-                let alt = attribute(tag, "alt").unwrap_or_default();
-                self.push(format!("[image: {alt}]"), QUIET_STYLE);
+                let slot = attribute(tag, "src").and_then(|src| {
+                    let size = |name| attribute(tag, name);
+                    self.image_slot(&src, size("width"), size("height"))
+                });
+                match slot {
+                    Some(slot) => self.push_image(slot),
+                    None => {
+                        let alt = attribute(tag, "alt").unwrap_or_default();
+                        self.push(format!("[image: {alt}]"), QUIET_STYLE);
+                    }
+                }
             }
             ("summary", false, Some(style)) => {
                 self.html_break();
@@ -586,7 +798,145 @@ impl Renderer {
             return;
         }
         for line in self.wrap_inline() {
-            self.emit(line);
+            self.emit_flow(line);
+        }
+    }
+
+    /// The image as a slot on the page, when the terminal can show it: its file inside the
+    /// project and its size in cells, at its own size or the one HTML's `width` and `height`
+    /// give, as a browser shows it. `None` keeps the `[image: alt]` text.
+    fn image_slot(
+        &self,
+        src: &str,
+        width: Option<String>,
+        height: Option<String>,
+    ) -> Option<PageImage> {
+        // a table's cells are laid out as text
+        if !self.images || self.table.is_some() {
+            return None;
+        }
+        let src = src.trim().trim_start_matches('<').trim_end_matches('>');
+        if src.is_empty() || src.contains("://") {
+            // remote images are not fetched
+            return None;
+        }
+        let base = self.base?;
+        let full = base.join(src).canonicalize().ok()?;
+        // like preview links: only the project's files are shown; alone, a file shows only
+        // images from its own folder
+        let root = self.root.or(self.base)?.canonicalize().ok()?;
+        if !full.starts_with(root) {
+            return None;
+        }
+        let payload = crate::graphics::payload::info(&full)?;
+        let room_px = self.room() as u64 * u64::from(crate::graphics::cell_size::get().0);
+        let (natural_w, natural_h) = (u64::from(payload.width), u64::from(payload.height));
+        // a side the HTML leaves out keeps the image's proportions
+        let (shown_w, shown_h) = match (
+            width.and_then(|value| html_pixels(&value, room_px)),
+            height.and_then(|value| html_pixels(&value, 0)),
+        ) {
+            (Some(w), Some(h)) => (w, h),
+            (Some(w), None) => (w, natural_h * w / natural_w),
+            (None, Some(h)) => (natural_w * h / natural_h, h),
+            // an SVG with a shape but no size fills the room, as a browser shows it
+            (None, None) if !payload.sized => (room_px, natural_h * room_px / natural_w),
+            (None, None) => (natural_w, natural_h),
+        };
+        let (shown_w, shown_h) = (
+            u32::try_from(shown_w).ok()?.max(1),
+            u32::try_from(shown_h).ok()?.max(1),
+        );
+        // at its own size when it fits; scaled by the HTML or to the room, over whole cells
+        let (width, height, natural) = if (shown_w, shown_h) == (payload.width, payload.height) {
+            crate::graphics::fit(shown_w, shown_h, self.room(), None)
+        } else {
+            let (width, height) = crate::graphics::cells(shown_w, shown_h, self.room(), None);
+            (width, height, false)
+        };
+        Some(PageImage {
+            path: full,
+            line: 0,
+            col: 0,
+            width,
+            height,
+            skip: 0..0,
+            natural,
+        })
+    }
+
+    /// An image into the text being read, as one unbreakable word as wide as the image, so
+    /// it flows with the words around it as in a browser; `emit_flow` gives it its place.
+    fn push_image(&mut self, image: PageImage) {
+        if self.inline.is_empty() {
+            self.block_source = self.source;
+        }
+        let cells = IMAGE.to_string().repeat(image.width);
+        self.inline.push((Span::raw(cells), self.link.clone()));
+        self.flowing.push(image);
+    }
+
+    /// One wrapped line out. A line with images is as tall as its tallest, as in a browser:
+    /// the images stand on its last row, beside its text, and rows above it are left blank
+    /// for them to cover.
+    fn emit_flow(&mut self, pieces: Vec<Piece>) {
+        let count = pieces
+            .iter()
+            .map(|(span, _)| span.content.matches(IMAGE).count())
+            .sum::<usize>();
+        if count == 0 {
+            self.emit(pieces);
+            return;
+        }
+        let mut images: Vec<PageImage> = Vec::new();
+        let mut cells = count;
+        while cells > 0 && !self.flowing.is_empty() {
+            let image = self.flowing.remove(0);
+            cells = cells.saturating_sub(image.width);
+            images.push(image);
+        }
+        let has_text = pieces.iter().any(|(span, _)| {
+            span.content
+                .chars()
+                .any(|c| c != IMAGE && !c.is_whitespace())
+        });
+        let tallest = images.iter().map(|image| image.height).max().unwrap_or(1);
+        // the rows above the text; a list item's marker waits for the text's row
+        let marker = self.marker.take();
+        for _ in 1..tallest {
+            self.emit(Vec::new());
+        }
+        self.marker = marker;
+        let row = self.page.lines.len();
+        self.emit(pieces);
+        // the cursor passes over the rows without text
+        let skip = row + 1 - tallest..if has_text { row } else { row + 1 };
+        let mut images = images.into_iter();
+        let mut left = 0;
+        let mut col = 0;
+        for span in &mut self.page.lines[row].spans {
+            if !span.content.contains(IMAGE) {
+                col += span.content.width();
+                continue;
+            }
+            for c in span.content.chars() {
+                if c == IMAGE {
+                    if left == 0
+                        && let Some(mut image) = images.next()
+                    {
+                        // standing on the text's row
+                        image.line = row + 1 - image.height;
+                        image.col = col;
+                        image.skip = skip.clone();
+                        left = image.width;
+                        self.page.images.push(image);
+                    }
+                    left = left.saturating_sub(1);
+                }
+                col += c.width().unwrap_or(0);
+            }
+            // the image covers its cells: under it they are blank
+            span.content = span.content.replace(IMAGE, " ").into();
         }
     }
 
@@ -848,6 +1198,17 @@ fn attribute(tag: &str, name: &str) -> Option<String> {
     Some(decode_entities(&value[..value.find(quote)?]))
 }
 
+/// An HTML `width` or `height` in pixels: `300`, `300px`, or `50%` of `whole` pixels (a
+/// height's percent is of nothing a page knows, so `whole` is 0 and it is left out).
+fn html_pixels(value: &str, whole: u64) -> Option<u64> {
+    let value = value.trim();
+    let pixels = match value.strip_suffix('%') {
+        Some(percent) => whole * percent.trim().parse::<u64>().ok()? / 100,
+        None => value.trim_end_matches("px").trim().parse().ok()?,
+    };
+    (pixels > 0).then_some(pixels)
+}
+
 /// The few HTML entities raw HTML in Markdown uses.
 fn decode_entities(text: &str) -> String {
     text.replace("&nbsp;", " ")
@@ -962,6 +1323,20 @@ fn wrap(pieces: &[Piece], width: usize) -> Vec<Vec<Piece>> {
             used = 0;
             continue;
         }
+        // an image is never cut: it goes to the next line whole
+        if span.content.starts_with(IMAGE) {
+            let image_width = span.content.width();
+            if used > 0 && used + image_width > width {
+                lines.push(Vec::new());
+                used = 0;
+            }
+            lines
+                .last_mut()
+                .expect("there is a line")
+                .push((span.clone(), link.clone()));
+            used += image_width;
+            continue;
+        }
         for word in span.content.split_inclusive(' ') {
             let word_width = word.trim_end().width();
             if used > 0 && used + word_width > width {
@@ -1004,6 +1379,7 @@ fn split_at_width(text: &str, width: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::graphics::payload::png_bytes;
 
     fn all(text: &str, width: usize) -> Vec<Line<'static>> {
         render(text, width).lines
@@ -1014,6 +1390,228 @@ mod tests {
             .iter()
             .map(|line| line.to_string().trim_end().to_string())
             .collect()
+    }
+
+    #[test]
+    fn the_page_cache_stays_bounded() {
+        let dir = crate::testing::TempDir::new("md-cache");
+        let path = |n: usize| dir.join(format!("{n}.md"));
+        for n in 0..(MAX_CACHED_PAGES + 2) {
+            std::fs::write(path(n), format!("# page {n}\n")).unwrap();
+        }
+        for n in 0..(MAX_CACHED_PAGES + 2) {
+            page(&Buffer::open(&path(n)).unwrap(), 40, None);
+        }
+        let cached = PAGES.with_borrow(|cache| cache.pages.keys().cloned().collect::<Vec<_>>());
+        assert_eq!(cached.len(), MAX_CACHED_PAGES);
+        // the least recently used pages went first, the newest stayed
+        assert!(cached.contains(&path(MAX_CACHED_PAGES + 1)));
+        assert!(!cached.contains(&path(0)));
+    }
+
+    #[test]
+    fn an_image_the_terminal_can_show_reserves_its_room() {
+        let dir = crate::testing::TempDir::new("md-image");
+        std::fs::write(dir.join("logo.png"), png_bytes(80, 40)).unwrap();
+        let page = render_with(Some(&dir), Some(&dir), true, "![logo](logo.png)\n", 40);
+        assert_eq!(page.images.len(), 1);
+        let slot = &page.images[0];
+        assert_eq!(slot.path, dir.join("logo.png").canonicalize().unwrap());
+        // 80×40 px at the default 9×18 cells: at its own size, in the 9×3 cells that hold it
+        assert_eq!((slot.width, slot.height, slot.natural), (9, 3, true));
+        assert_eq!(page.lines.len(), 3);
+        assert_eq!(page.sources, [0, 0, 0]);
+    }
+
+    /// An image's line, column, width and height on the page.
+    type Placed = (usize, usize, usize, usize);
+
+    /// `text` rendered with the images in `dir`: where each image went, and the lines,
+    /// their trailing blanks cut.
+    fn flowed(dir: &Path, text: &str, width: usize) -> (Vec<Placed>, Vec<String>) {
+        let page = render_with(Some(dir), Some(dir), true, text, width);
+        let images = page
+            .images
+            .iter()
+            .map(|image| (image.line, image.col, image.width, image.height))
+            .collect();
+        let lines = page
+            .lines
+            .iter()
+            .map(|line| line.to_string().trim_end().to_string())
+            .collect();
+        (images, lines)
+    }
+
+    /// A temp folder with `a.png` (72×36 px: 8×2 cells of 9×18) and `tall.png` (72×72 px:
+    /// 8×4), sizes that fill their cells.
+    fn image_folder(name: &str) -> crate::testing::TempDir {
+        let dir = crate::testing::TempDir::new(name);
+        std::fs::write(dir.join("a.png"), png_bytes(72, 36)).unwrap();
+        std::fs::write(dir.join("tall.png"), png_bytes(72, 72)).unwrap();
+        dir
+    }
+
+    #[test]
+    fn images_flow_with_the_text_as_in_a_browser() {
+        let dir = image_folder("md-image-flow");
+        // the line break between two images is a space: side by side, on one row of text
+        let (images, lines) = flowed(&dir, "![a](a.png)\n![b](a.png)\n", 40);
+        assert_eq!(images, [(0, 0, 8, 2), (0, 9, 8, 2)]);
+        assert_eq!(lines, ["", ""]);
+        // text after an image goes beside it, on its last row
+        let (images, lines) = flowed(&dir, "![a](a.png)\nbeside it\n", 40);
+        assert_eq!(images, [(0, 0, 8, 2)]);
+        assert_eq!(lines, ["", "         beside it"]);
+        // and so does text before it
+        let (images, lines) = flowed(&dir, "before ![a](a.png) after\n", 40);
+        assert_eq!(images, [(0, 7, 8, 2)]);
+        assert_eq!(lines, ["", "before          after"]);
+        // a hard break puts what follows on the next line
+        let (images, lines) = flowed(&dir, "![a](a.png)\\\nunder it\n", 40);
+        assert_eq!(images, [(0, 0, 8, 2)]);
+        assert_eq!(lines, ["", "", "under it"]);
+    }
+
+    #[test]
+    fn images_side_by_side_stand_on_one_line() {
+        let dir = image_folder("md-image-baseline");
+        // the line is as tall as its tallest image; the shorter one stands on the same row
+        let (images, lines) = flowed(&dir, "![t](tall.png) ![a](a.png) text\n", 40);
+        assert_eq!(images, [(0, 0, 8, 4), (2, 9, 8, 2)]);
+        assert_eq!(lines.len(), 4);
+        assert_eq!(lines[3], "                  text");
+        let page = render_with(Some(&dir), Some(&dir), true, "![t](tall.png) text\n", 40);
+        assert_eq!(
+            page.images[0].skip,
+            0..3,
+            "the text's row is not passed over"
+        );
+        let page = render_with(Some(&dir), Some(&dir), true, "![t](tall.png)\n", 40);
+        assert_eq!(page.images[0].skip, 0..4, "an image alone has no text row");
+    }
+
+    #[test]
+    fn an_image_that_does_not_fit_goes_to_the_next_line_whole() {
+        let dir = image_folder("md-image-wrap");
+        let (images, lines) = flowed(&dir, "some words ![a](a.png)\n", 14);
+        assert_eq!(images, [(1, 0, 8, 2)]);
+        assert_eq!(lines, ["some words", "", ""]);
+    }
+
+    #[test]
+    fn an_image_in_a_list_or_a_link_keeps_its_marker_and_its_target() {
+        let dir = image_folder("md-image-item");
+        let (images, lines) = flowed(&dir, "- ![a](a.png) item\n", 40);
+        assert_eq!(images, [(0, 2, 8, 2)]);
+        assert_eq!(lines, ["", "•          item"]);
+        let page = render_with(
+            Some(&dir),
+            Some(&dir),
+            true,
+            "[![a](a.png)](https://x.dev)\n",
+            40,
+        );
+        let link = &page.links[0];
+        assert_eq!(
+            (link.line, link.cols.clone()),
+            (1, 0..8),
+            "the image's cells follow it"
+        );
+    }
+
+    #[test]
+    fn an_html_image_is_shown_at_the_size_it_asks_for() {
+        let dir = image_folder("md-image-html");
+        // 40 px wide keeps the proportions: 40×20 px is 4×1 cells, 36×18 px
+        let (images, _) = flowed(&dir, "<img src=\"a.png\" width=\"40\">\n", 40);
+        assert_eq!(images, [(0, 0, 4, 1)]);
+        // a percent is of the room: 50% of 40 cells is 180 px, 20 cells
+        let (images, _) = flowed(&dir, "<img src=\"a.png\" width=\"50%\" alt=\"a\">\n", 40);
+        assert_eq!(images[0].2, 20);
+        // with nothing to show, its alt text
+        let (images, lines) = flowed(&dir, "<img src=\"gone.png\" alt=\"logo\">\n", 40);
+        assert!(images.is_empty());
+        assert_eq!(lines, ["[image: logo]"]);
+        assert_eq!(html_pixels("300px", 0), Some(300));
+        assert_eq!(html_pixels("50%", 0), None);
+    }
+
+    #[test]
+    fn a_heading_with_an_image_keeps_its_anchor() {
+        let dir = image_folder("md-image-heading");
+        let page = render_with(Some(&dir), Some(&dir), true, "# ![a](a.png) Project\n", 40);
+        assert_eq!(page.images.len(), 1);
+        assert_eq!(page.anchors[0].0, "project");
+    }
+
+    #[test]
+    fn laying_out_a_page_encodes_none_of_its_images() {
+        let dir = image_folder("md-image-lazy");
+        let page = render_with(Some(&dir), Some(&dir), true, "![a](a.png)\n", 40);
+        assert_eq!(page.images.len(), 1);
+        // its size came from its first bytes; the image goes out only when it is shown
+        assert!(!crate::graphics::payload::is_encoded(&page.images[0].path));
+    }
+
+    #[test]
+    fn images_that_cannot_be_shown_stay_text() {
+        let dir = crate::testing::TempDir::new("md-image-text");
+        // the file is missing, it is remote, and it is outside the project
+        for text in [
+            "![logo](missing.png)\n",
+            "![logo](https://example.com/a.png)\n",
+            "![logo](/etc/hostname)\n",
+        ] {
+            let page = render_with(Some(&dir), Some(&dir), true, text, 40);
+            assert!(page.images.is_empty(), "{text}");
+            assert!(
+                page.lines
+                    .iter()
+                    .any(|line| line.to_string().contains("[image: logo]"))
+            );
+        }
+        // and without a terminal that can show images, every image is text
+        let page = render_with(Some(&dir), Some(&dir), false, "![logo](missing.png)\n", 40);
+        assert!(page.images.is_empty());
+    }
+
+    #[cfg(feature = "svg")]
+    #[test]
+    fn an_svg_that_could_only_be_drawn_partly_stays_text() {
+        let dir = crate::testing::TempDir::new("md-svg-part");
+        // the drawing asks for a picture outside its folder, which yked will not read
+        std::fs::write(
+            dir.join("hole.svg"),
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="72" height="36">
+                    <image href="../secret.png" width="72" height="36"/></svg>"##,
+        )
+        .unwrap();
+        // no cells are reserved for it, so the page has no blank where it should be
+        let page = render_with(Some(&dir), Some(&dir), true, "![hole](hole.svg)\n", 40);
+        assert!(page.images.is_empty(), "cells were reserved it cannot fill");
+        assert!(
+            page.lines
+                .iter()
+                .any(|line| line.to_string().contains("[image: hole]")),
+            "the text is not there: {} lines",
+            page.lines.len()
+        );
+    }
+
+    #[cfg(feature = "svg")]
+    #[test]
+    fn an_svg_with_a_shape_but_no_size_fills_the_width_as_in_a_browser() {
+        let dir = crate::testing::TempDir::new("md-svg-fill");
+        let shape = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 24"/>"#;
+        std::fs::write(dir.join("shape.svg"), shape).unwrap();
+        let sized = r#"<svg xmlns="http://www.w3.org/2000/svg" width="48" height="24"/>"#;
+        std::fs::write(dir.join("sized.svg"), sized).unwrap();
+        let text = "![a](shape.svg)\n\n![b](sized.svg)\n";
+        let page = render_with(Some(&dir), Some(&dir), true, text, 40);
+        let widths: Vec<_> = page.images.iter().map(|image| image.width).collect();
+        // the room is 40 columns; 48 px at 9 px a cell is 6
+        assert_eq!(widths, [40, 6]);
     }
 
     #[test]
@@ -1028,9 +1626,9 @@ mod tests {
                 .join("\n")
         };
         std::fs::write(&path, "first\n").unwrap();
-        let before = page(&Buffer::open(&path).unwrap(), 40);
+        let before = page(&Buffer::open(&path).unwrap(), 40, None);
         std::fs::write(&path, "second\n").unwrap();
-        let after = page(&Buffer::open(&path).unwrap(), 40);
+        let after = page(&Buffer::open(&path).unwrap(), 40, None);
         assert!(text(&before).contains("first"));
         assert!(text(&after).contains("second"), "got {:?}", text(&after));
     }
@@ -1192,6 +1790,25 @@ mod tests {
         assert_eq!(
             (lines[0].spans[0].style.fg, lines[1].spans[0].style.fg),
             (yellow, yellow)
+        );
+    }
+
+    #[test]
+    fn a_colon_line_without_a_space_is_text_as_in_a_browser() {
+        // a vim command on a line of its own defines nothing: only ": " starts a definition
+        assert_eq!(rendered("Quit with\n\n:qa\n", 30), ["Quit with", "", ":qa"]);
+        assert_eq!(
+            rendered("![a](a.jpeg)\n\n:qa\n", 30),
+            ["[image: a]", "", ":qa"]
+        );
+        // right under a line, it is part of that paragraph
+        assert_eq!(rendered("term\n:qa\n:wq\n", 30), ["term :qa :wq"]);
+        // what follows is untouched
+        assert_eq!(rendered("a\n\n:qa\n\nb\n", 30), ["a", "", ":qa", "", "b"]);
+        // and a real definition still is one
+        assert_eq!(
+            rendered("Term\n: what it means\n", 30),
+            ["Term", "  → what it means"]
         );
     }
 

@@ -1,11 +1,12 @@
 //! One open file (its text and highlighting), and a view of it: the cursor and scroll position
 //! of one tab showing it. Two splits on one file share the document, each with its own view.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::path::Path;
 
 use super::Viewport;
+use crate::graphics::Placement;
 use crate::syntax::{HighlightSpan, Language, Syntax};
 use crate::text::{Buffer, Cursor, Position, TextChange};
 
@@ -46,6 +47,10 @@ pub struct View {
     pub center_cursor: Cell<bool>,
     /// A Markdown tab's rendered page, while the tab shows it instead of the text.
     pub preview: Option<super::Preview>,
+    /// An SVG tab shows its picture instead of its markup (`<Tab>`).
+    pub picture: Cell<bool>,
+    /// An image file this view shows instead of text, in screen cells, while drawing.
+    pub image: RefCell<Option<Placement>>,
     /// The last Visual selection: its anchor, cursor and mode, for `gv`.
     pub(super) last_visual: Option<(Position, Position, crate::vim::Mode)>,
     /// Where INSERT mode was last left, for `gi`.

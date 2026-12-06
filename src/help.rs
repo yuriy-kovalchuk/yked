@@ -1,7 +1,7 @@
 //! `:help`: every key and command, grouped the way a newcomer learns them.
 //!
-//! RULES.md: whenever a key or `:` command is added or changed, update this table. The tests
-//! below fail when a key binding or `:` command is missing from it.
+//! AGENTS.md section 4: whenever a key or `:` command is added or changed, update this table.
+//! The tests below fail when a key binding or `:` command is missing from it.
 
 /// A topic: a few lines on how it works, then its keys.
 pub struct Section {
@@ -1340,12 +1340,13 @@ pub const SECTIONS: &[Section] = &[
             "move on it (w b e 0 $ gg G f t ...), and you can copy from it. On a link, the message",
             "line shows where it goes; a click follows it. A double click selects a word. <Tab>",
             "again goes back to the text, at the part of the page you moved to.",
+            "An .svg file's <Tab> shows the drawing instead of the markup, which stays as it was.",
         ],
         entries: &[
             entry(&["<Tab>"], "show the rendered page / the text again")
                 .steps(
                     "read a Markdown file as it will look",
-                    "on a .md file, <Tab> shows the page with headings, lists and tables; <Tab> again shows the text",
+                    "on a .md file, <Tab> shows the page with headings, lists and tables, and <Tab> again shows the text; on an .svg file it shows the drawing, and <Tab> again the markup",
                 ),
             entry(
                 &["h", "j", "k", "l"],
@@ -2519,6 +2520,26 @@ pub const SECTIONS: &[Section] = &[
                 "replace {old} with {new} on this line (g: every match, c: ask about each)",
             )
             .text("replace text on the current line", "|a a", ":s/a/b/g<CR>", "|b b"),
+            entry(
+                &[":s/{old}/{new}/gc"],
+                "ask at each match: y replace, n skip, a all the rest, q stop, l this one, then stop",
+            )
+            .text(
+                "replace only some of the matches",
+                "|a a a",
+                ":s/a/b/gc<CR>yny",
+                "|b a b",
+            ),
+            entry(
+                &["\\u", "\\U", "\\l", "\\L", "\\e", "~"],
+                "in {new}: next letter / the rest upper case, lower case likewise, \\e stops; ~ the last {new}",
+            )
+            .text(
+                "capitalise words while replacing them",
+                "|one two",
+                ":s/\\w\\+/\\u&/g<CR>",
+                "|One Two",
+            ),
             entry(&[":%s/{old}/{new}/g"], "the same on every line")
                 .text(
                     "rename something throughout the file",
@@ -2964,8 +2985,8 @@ mod tests {
             .collect()
     }
 
-    /// RULES.md: every key binding, in every mode, must be in the help, in a section for
-    /// that mode.
+    /// AGENTS.md section 4: every key binding, in every mode, must be in the help, in a
+    /// section for that mode.
     #[test]
     fn every_key_binding_is_in_the_help() {
         let mut missing: Vec<String> = default_keymap()
@@ -2989,7 +3010,8 @@ mod tests {
         );
     }
 
-    /// RULES.md: every `:` command must be in the help, and the help names only real ones.
+    /// AGENTS.md section 4: every `:` command must be in the help, and the help names only
+    /// real ones.
     #[test]
     fn every_command_is_in_the_help_and_every_listed_one_exists() {
         let documented = documented();

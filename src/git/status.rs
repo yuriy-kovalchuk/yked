@@ -157,8 +157,16 @@ fn entry(record: &[u8]) -> Option<(u8, &[u8], FileStatus)> {
     let kind = *record.first()?;
     // fields before the path: ordinary 8, renamed 9, unmerged 10, then the path itself
     let (fields, status) = match kind {
-        b'?' => return Some((kind, record.get(2..)?, FileStatus::Untracked)),
-        b'!' => return Some((kind, record.get(2..)?, FileStatus::Ignored)),
+        b'?' | b'!' => {
+            // no status fields: the path follows the kind and one space
+            let path = record.get(2..)?;
+            let status = if kind == b'?' {
+                FileStatus::Untracked
+            } else {
+                FileStatus::Ignored
+            };
+            return (!path.is_empty()).then_some((kind, path, status));
+        }
         b'1' => (8, None),
         b'2' => (9, Some(FileStatus::Renamed)),
         b'u' => (10, Some(FileStatus::Conflict)),
@@ -167,6 +175,9 @@ fn entry(record: &[u8]) -> Option<(u8, &[u8], FileStatus)> {
     let mut parts = record.splitn(fields + 1, |&byte| byte == b' ');
     let changes = parts.nth(1)?;
     let path = parts.nth(fields - 2)?;
+    if path.is_empty() {
+        return None;
+    }
     let status = status.unwrap_or(match changes {
         // what counts is the file on disk against the last commit, so a difference sitting only
         // in git's index is no change: staged as new and then deleted on disk leaves nothing
@@ -250,6 +261,17 @@ mod tests {
         assert_eq!(status.of(&path("new")), Some(FileStatus::Untracked));
         assert_eq!(status.of(&path("docs/drafts")), Some(FileStatus::Untracked));
         assert_eq!(status.of(Path::new(ROOT)), None);
+    }
+
+    #[test]
+    fn garbage_records_are_ignored() {
+        // empty records, unknown kinds, too few fields, empty paths, a broken header, invalid UTF-8
+        let garbage: &[u8] =
+            b"1 too few fields\0\0garbage\0u short\0? \0!\0?\xff\0# broken\0\xff\xfe\0";
+        let status = Status::parse(Path::new(ROOT), garbage);
+        assert!(status.changes().is_empty());
+        assert!(status.files.is_empty());
+        assert_eq!(status.branch, "");
     }
 
     #[test]

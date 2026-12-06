@@ -54,20 +54,26 @@ fn run_in(
     if let Some(index) = index {
         command.env("GIT_INDEX_FILE", index);
     }
-    let Some(input) = input else {
-        return output(command.output()?);
-    };
+    match input {
+        None => output(command.output()?),
+        Some(input) => run_with_input(command, input),
+    }
+}
+
+/// Runs `command` with `input` on its stdin. The write runs on its own thread: a command
+/// that fills its stdout pipe before reading stdin must not deadlock against this write.
+fn run_with_input(mut command: Command, input: &str) -> io::Result<Vec<u8>> {
     let mut child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
-    child
-        .stdin
-        .take()
-        .expect("stdin is piped")
-        .write_all(input.as_bytes())?;
-    output(child.wait_with_output()?)
+    let mut stdin = child.stdin.take().expect("stdin is piped");
+    let input = input.to_owned();
+    let writer = std::thread::spawn(move || stdin.write_all(input.as_bytes()));
+    let result = output(child.wait_with_output()?)?;
+    writer.join().expect("the stdin writer thread ran")?;
+    Ok(result)
 }
 
 fn git(dir: &Path, args: &[&str]) -> Command {
@@ -350,6 +356,23 @@ fn read_on_request(root: &Path, requests: &Receiver<()>, results: &Sender<Status
 mod tests {
     use super::*;
     use crate::testing::git_repository as repository;
+
+    #[test]
+    fn a_command_that_fills_stdout_before_reading_stdin_does_not_deadlock() {
+        // writes more than a pipe holds to stdout, then reads all of stdin; the stdin write
+        // must run alongside the output read, or both sides block forever
+        let mut command = Command::new("sh");
+        command.args(["-c", "head -c 200000 /dev/zero; cat > /dev/null"]);
+        let input = "x".repeat(200_000);
+        let (sender, receiver) = mpsc::channel();
+        std::thread::spawn(move || sender.send(run_with_input(command, &input)));
+        // a deadlock would hang the test forever; fail instead
+        let result = receiver
+            .recv_timeout(Duration::from_secs(30))
+            .expect("the command did not deadlock")
+            .unwrap();
+        assert_eq!(result.len(), 200_000);
+    }
 
     #[test]
     fn status_of_a_real_repository() {

@@ -214,8 +214,8 @@ pub enum LineCommand {
     Substitute(Substitute),
 }
 
-/// The commands by their usual names, for checking that `:help` lists them all (RULES.md).
-/// Keep it in step with `parse`.
+/// The commands by their usual names, for checking that `:help` lists them all (AGENTS.md
+/// section 4). Keep it in step with `parse`.
 #[cfg(test)]
 pub const NAMES: [&str; 39] = [
     "ene",
@@ -709,6 +709,16 @@ mod tests {
         assert_eq!(parse("qa!"), Ok(ExCommand::QuitAll { force: true }));
         assert_eq!(parse("wq"), Ok(ExCommand::WriteQuit));
         assert_eq!(parse("x"), Ok(ExCommand::Exit));
+    }
+
+    #[test]
+    fn garbage_is_rejected() {
+        for input in [
+            "", " ", "!", "!!", "%%", "5x", "1,2,3", "$$$", "g/", "g/x", "q junk", "noh x", "\\",
+            "\u{fffd}",
+        ] {
+            assert!(parse(input).is_err(), "parse({input:?}) should fail");
+        }
     }
 
     #[test]

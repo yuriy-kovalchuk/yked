@@ -91,11 +91,12 @@ impl History {
     /// The changes as text for an undo file: the last id, how many changes can be undone
     /// and redone, then each change (its id, the cursor before it, its edits) and each edit
     /// (where, then the removed and inserted text, each as its length in bytes, `:`, the
-    /// bytes). Only the last `MAX_KEPT` undoable changes are written.
+    /// bytes). Only the last `MAX_KEPT` changes of each line are written.
     pub fn to_text(&self) -> String {
         let done = &self.done[self.done.len().saturating_sub(MAX_KEPT)..];
-        let mut text = format!("{}\n{} {}\n", self.next_id, done.len(), self.undone.len());
-        for change in done.iter().chain(&self.undone) {
+        let undone = &self.undone[self.undone.len().saturating_sub(MAX_KEPT)..];
+        let mut text = format!("{}\n{} {}\n", self.next_id, done.len(), undone.len());
+        for change in done.iter().chain(undone) {
             let Position { line, col } = change.cursor_before;
             text += &format!("{} {line} {col} {}\n", change.id, change.edits.len());
             for edit in &change.edits {
@@ -118,6 +119,10 @@ impl History {
         let next_id = reader.number('\n')?;
         let done_count = reader.number(' ')?;
         let undone_count = reader.number('\n')?;
+        // the counts are untrusted: a corrupt file must not loop towards OOM or overflow
+        if done_count > MAX_KEPT || undone_count > MAX_KEPT {
+            return None;
+        }
         let mut changes = Vec::new();
         for _ in 0..done_count + undone_count {
             let id = reader.number(' ')?;
@@ -238,6 +243,34 @@ mod tests {
         assert_eq!((edits.len(), cursor), (2, Position::new(2, 3)));
         assert!(History::from_text(&text[..text.len() - 1]).is_none());
         assert!(History::from_text(&format!("{text}x")).is_none());
+    }
+
+    #[test]
+    fn an_undo_file_with_too_many_changes_is_rejected() {
+        // counts past MAX_KEPT would loop towards OOM; near usize::MAX they would overflow
+        for counts in [
+            format!("{} 0", MAX_KEPT + 1),
+            format!("0 {}", MAX_KEPT + 1),
+            format!("{} 1", usize::MAX),
+        ] {
+            assert!(History::from_text(&format!("1\n{counts}\n")).is_none());
+        }
+    }
+
+    #[test]
+    fn the_redo_line_is_capped_like_the_undo_line() {
+        let mut history = History::default();
+        for _ in 0..(MAX_KEPT + 5) {
+            history.record(insert(0, "a"));
+            history.commit(Position::default());
+        }
+        for _ in 0..(MAX_KEPT + 5) {
+            history.undo();
+        }
+        let text = history.to_text();
+        let counts = text.split('\n').nth(1).unwrap();
+        assert_eq!(counts, format!("0 {MAX_KEPT}"));
+        assert!(History::from_text(&text).is_some());
     }
 
     #[test]

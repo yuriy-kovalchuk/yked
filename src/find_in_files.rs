@@ -5,6 +5,8 @@
 use std::borrow::Cow;
 use std::cell::{Cell, Ref, RefCell};
 use std::collections::HashMap;
+use std::fs::File;
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -519,17 +521,14 @@ fn search_file(root: &Path, path: &Path, regex: &Regex, open_texts: &OpenTexts) 
         .then(|| path.canonicalize().ok())
         .flatten()
         .and_then(|full| open_texts.get(&full));
-    let text = match unsaved {
-        Some(text) => Cow::Borrowed(text.as_str()),
-        None => {
-            let Ok(bytes) = std::fs::read(path) else {
-                return Vec::new();
-            };
-            if bytes.iter().take(BINARY_CHECK_BYTES).any(|&byte| byte == 0) {
-                return Vec::new();
-            }
-            Cow::Owned(String::from_utf8_lossy(&bytes).into_owned())
-        }
+    let lines: Box<dyn Iterator<Item = std::io::Result<Cow<'_, str>>>> = match unsaved {
+        Some(text) => Box::new(std::iter::once(Ok(Cow::Borrowed(text.as_str())))),
+        None => Box::new(
+            file_lines(path)
+                .into_iter()
+                .flatten()
+                .map(|line| line.map(Cow::Owned)),
+        ),
     };
     let relative = path
         .strip_prefix(root)
@@ -537,8 +536,9 @@ fn search_file(root: &Path, path: &Path, regex: &Regex, open_texts: &OpenTexts) 
         .to_string_lossy()
         .replace('\\', "/");
     let mut matches = Vec::new();
-    for (line, content) in text.lines().enumerate() {
-        for found in regex.find_iter(content).filter(|found| !found.is_empty()) {
+    for (line, content) in lines.enumerate() {
+        let Ok(content) = content else { break };
+        for found in regex.find_iter(&content).filter(|found| !found.is_empty()) {
             let start = content[..found.start()].chars().count();
             let end = start + found.as_str().chars().count();
             matches.push(TextMatch {
@@ -552,6 +552,49 @@ fn search_file(root: &Path, path: &Path, regex: &Regex, open_texts: &OpenTexts) 
         }
     }
     matches
+}
+
+/// A text file's lines read one at a time, so a large file costs no whole copy; lossy, as a
+/// whole read was.
+struct FileLines {
+    reader: BufReader<File>,
+    line: Vec<u8>,
+}
+
+impl Iterator for FileLines {
+    type Item = std::io::Result<String>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.line.clear();
+        match self.reader.read_until(b'\n', &mut self.line) {
+            Ok(0) => None,
+            Ok(_) => {
+                let text = String::from_utf8_lossy(&self.line);
+                let text = text.strip_suffix('\n').unwrap_or(&text);
+                Some(Ok(text.strip_suffix('\r').unwrap_or(text).to_string()))
+            }
+            Err(error) => Some(Err(error)),
+        }
+    }
+}
+
+/// The file on disk as lines; `None` when it is unreadable or its first bytes look binary.
+fn file_lines(path: &Path) -> Option<FileLines> {
+    let mut file = File::open(path).ok()?;
+    let mut head = Vec::new();
+    file.by_ref()
+        .take(BINARY_CHECK_BYTES as u64)
+        .read_to_end(&mut head)
+        .ok()?;
+    if head.contains(&0) {
+        return None;
+    }
+    // the head bytes are part of the first line, so start over from the front
+    file.seek(SeekFrom::Start(0)).ok()?;
+    Some(FileLines {
+        reader: BufReader::new(file),
+        line: Vec::new(),
+    })
 }
 
 #[cfg(test)]
@@ -601,6 +644,26 @@ mod tests {
                 ("src/sum.rs".to_string(), 0, 7, 10),
                 ("src/sum.rs".to_string(), 1, 3, 6),
             ]
+        );
+    }
+
+    #[test]
+    fn a_match_beyond_the_binary_check_bytes_is_found() {
+        let root = project("long-line");
+        std::fs::write(
+            root.join("src/long.rs"),
+            format!("{}needle\n", "x".repeat(BINARY_CHECK_BYTES)),
+        )
+        .unwrap();
+        // the head bytes read for the binary check must not skip the line they belong to
+        assert_eq!(
+            found(&root, "needle", Options::default()),
+            [(
+                "src/long.rs".to_string(),
+                0,
+                BINARY_CHECK_BYTES,
+                BINARY_CHECK_BYTES + 6
+            )]
         );
     }
 

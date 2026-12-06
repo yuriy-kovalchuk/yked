@@ -340,6 +340,10 @@ impl Session {
             self.git = Some(watch);
             if let Some(error) = error {
                 self.editor.show_message(error);
+            } else if let Some(root) = self.git.as_ref().map(GitWatch::root)
+                && let Some(warning) = crate::git::trust::warning(root)
+            {
+                self.editor.show_message(warning);
             }
         }
         self
@@ -5046,6 +5050,15 @@ mod tests {
         assert_eq!(session.editor().buffer().text(), "on disk");
         let kept = crate::recovery::Recovery::new(dir.path().join("kept"));
         assert!(!kept.has(&dir.path().join("a.txt")));
+    }
+
+    #[test]
+    fn a_repository_that_can_run_programs_warns_when_it_opens() {
+        let dir = crate::testing::git_repository("trust-warn", &[("a.txt", "a\n")]);
+        crate::git::run(dir.path(), &["config", "core.sshCommand", "ssh"]).unwrap();
+        let session = on_repository(dir.path(), Buffer::from_text("a\n"));
+        let status = session.editor().status().unwrap_or_default();
+        assert!(status.contains("can run programs"), "{status}");
     }
 
     #[test]

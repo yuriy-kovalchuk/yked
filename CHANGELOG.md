@@ -87,6 +87,9 @@ refuses a tag with no section or an empty one rather than publishing notes nobod
 - **The git watcher skips ignored folders**: a change inside one git ignores (a build writing
   `target/`) no longer reads `git status`; 10 000 such writes read it zero times. Editing an
   ignore file takes effect at once.
+- **Trusted folders**: yked warns when it opens a repository whose local config can run
+  programs — `core.sshCommand`, hooks (`.git/hooks` or `core.hooksPath`) and `.gitattributes`
+  filters — because a repository found online can carry them.
 
 ### Fixed
 

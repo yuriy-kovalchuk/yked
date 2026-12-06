@@ -78,6 +78,12 @@ refuses a tag with no section or an empty one rather than publishing notes nobod
   a section's keys work in, keys coloured by kind, filter matches highlighted, long lines
   wrapped; it opens at the section about where you are.
 
+### Fixed
+
+- **yked no longer works while idle.** Reading a folder, which the Project tree and `git status`
+  do, counted as a change to it, so each read caused the next: in a git repository an idle
+  yked ran `git status` without end and used most of a CPU core. Only real changes count now.
+
 ## [0.1.0-alpha.3] - 2026-12-05
 
 ### Added

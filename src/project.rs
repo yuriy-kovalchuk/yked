@@ -5,16 +5,12 @@ use std::collections::HashSet;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
-use std::time::Duration;
 
 use crate::text::moved_within;
-use notify_debouncer_mini::notify::{RecommendedWatcher, RecursiveMode};
-use notify_debouncer_mini::{DebounceEventResult, Debouncer, new_debouncer};
+use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 
 /// The folder that is never shown or searched.
 const GIT_FOLDER: &str = ".git";
-/// How long files must stay still before the tree reads its folders again.
-const SETTLE: Duration = Duration::from_millis(200);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Entry {
@@ -80,18 +76,21 @@ pub struct ProjectTree {
 }
 
 /// The folders the tree shows (the root and every open folder), each watched on its own, so
-/// a big folder nobody opened (`target/`) costs nothing.
+/// a big folder nobody opened (`target/`) costs nothing. Changes that come together (a build
+/// writing many files) are read once: the session takes them at most every quarter second.
 struct Watch {
     changes: Receiver<()>,
-    debouncer: Debouncer<RecommendedWatcher>,
+    watcher: RecommendedWatcher,
     watched: HashSet<PathBuf>,
 }
 
 impl Watch {
     fn start() -> Option<Self> {
         let (sender, changes) = mpsc::channel();
-        let debouncer = new_debouncer(SETTLE, move |events: DebounceEventResult| {
-            if events.is_ok_and(|events| !events.is_empty()) {
+        let watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
+            // a folder only read (as reading the tree does) is no change: counting it would
+            // read the folders again and again
+            if event.is_ok_and(|event| !event.kind.is_access()) {
                 // nobody listens once the tree has gone; nothing left to do then
                 let _ = sender.send(());
             }
@@ -99,14 +98,14 @@ impl Watch {
         .ok()?;
         Some(Self {
             changes,
-            debouncer,
+            watcher,
             watched: HashSet::new(),
         })
     }
 
     /// Watches exactly `folders`.
     fn follow(&mut self, folders: HashSet<PathBuf>) {
-        let watcher = self.debouncer.watcher();
+        let watcher = &mut self.watcher;
         for gone in self.watched.difference(&folders) {
             // a folder deleted outside is no longer watched anyway
             let _ = watcher.unwatch(gone);
@@ -667,6 +666,21 @@ mod tests {
         assert!(wait_for(&mut tree, "docs"), "{:?}", rows(&tree));
         std::fs::write(root.join("src/added.rs"), "").unwrap();
         assert!(wait_for(&mut tree, "added.rs"), "{:?}", rows(&tree));
+    }
+
+    #[test]
+    fn reading_the_folders_it_shows_is_not_a_change() {
+        // reading a folder opens it, which the watcher hears of; if that counted, every reload
+        // would cause the next one, forever
+        let root = sample("quiet");
+        let mut tree = ProjectTree::open(&root).unwrap();
+        tree.open_selected().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(600));
+        let changes = |tree: &ProjectTree| tree.watch.as_ref().unwrap().changes.try_iter().count();
+        changes(&tree);
+        tree.reload().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(600));
+        assert_eq!(changes(&tree), 0);
     }
 
     #[test]

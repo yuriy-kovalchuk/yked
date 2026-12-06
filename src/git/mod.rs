@@ -27,8 +27,7 @@ use std::process::{Command, Output, Stdio};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::Duration;
 
-use notify_debouncer_mini::notify::{RecommendedWatcher, RecursiveMode};
-use notify_debouncer_mini::{DebounceEventResult, Debouncer, new_debouncer};
+use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 
 /// The file mode git records for an ordinary file.
 const REGULAR_FILE: &str = "100644";
@@ -268,7 +267,7 @@ pub struct GitWatch {
     status: Option<Status>,
     results: Receiver<Status>,
     /// Kept so the watching goes on; dropping it stops the watcher and then the worker.
-    _watcher: Option<Debouncer<RecommendedWatcher>>,
+    _watcher: Option<RecommendedWatcher>,
 }
 
 impl GitWatch {
@@ -322,24 +321,24 @@ impl GitWatch {
     }
 }
 
-fn watch(
-    root: &Path,
-    refresh: Sender<()>,
-) -> notify_debouncer_mini::notify::Result<Debouncer<RecommendedWatcher>> {
-    let mut debouncer = new_debouncer(SETTLE, move |events: DebounceEventResult| {
-        if events.is_ok_and(|events| !events.is_empty()) {
+fn watch(root: &Path, refresh: Sender<()>) -> notify::Result<RecommendedWatcher> {
+    let mut watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
+        // a file only read (as git status reads them all) is no change: counting it would
+        // read status again and again
+        if event.is_ok_and(|event| !event.kind.is_access()) {
             // nobody listens once the session has gone; nothing left to do then
             let _ = refresh.send(());
         }
     })?;
-    debouncer.watcher().watch(root, RecursiveMode::Recursive)?;
-    Ok(debouncer)
+    watcher.watch(root, RecursiveMode::Recursive)?;
+    Ok(watcher)
 }
 
 /// Reads status each time it is asked to, until nobody asks or listens any more. Requests
-/// that pile up while git runs are served by one read.
+/// that pile up while git runs, or come within SETTLE of each other, are served by one read.
 fn read_on_request(root: &Path, requests: &Receiver<()>, results: &Sender<Status>) {
     while requests.recv().is_ok() {
+        std::thread::sleep(SETTLE);
         while requests.try_recv().is_ok() {}
         // a failed read (a rebase holding the index) keeps the last status; the next change
         // reads again
@@ -410,6 +409,19 @@ mod tests {
             watch.status().unwrap().of(&dir.join("a.txt")),
             Some(FileStatus::Modified)
         );
+    }
+
+    #[test]
+    fn reading_status_is_not_a_change() {
+        // git status opens the repository's folders, which the watcher hears of; if that
+        // counted, every read would cause the next one, forever
+        let dir = repository("quiet", &[("a.txt", "a\n")]);
+        let (mut watch, _) = GitWatch::open(&dir).unwrap();
+        watch.wait();
+        std::thread::sleep(Duration::from_secs(1));
+        watch.results.try_iter().count();
+        std::thread::sleep(Duration::from_secs(1));
+        assert_eq!(watch.results.try_iter().count(), 0);
     }
 
     fn commit_of(dir: &Path, names: &[&str], message: &str, amend: bool) {

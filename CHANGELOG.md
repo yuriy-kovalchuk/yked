@@ -7,6 +7,8 @@ refuses a tag with no section or an empty one rather than publishing notes nobod
 
 ## [Unreleased]
 
+## [0.1.0-alpha.5] - 2026-12-23
+
 ### Added
 
 - **Graphite**, a new theme and the default: a near-black editor between soft grey panels.
@@ -20,11 +22,9 @@ refuses a tag with no section or an empty one rather than publishing notes nobod
 - **Leaving a Markdown preview without `<Tab>`**: the window keys (`Ctrl+H` ... `Ctrl+L`,
   `Ctrl+W ...`), `H` / `L`, `[b` / `]b` and every `<Space>` key work on the page, which stays
   rendered; those about a word or a line take the page's.
-
 - **Copying code blocks from a Markdown preview**: `y` with nothing selected copies the whole
   block at the cursor as the file has it. A selection inside a block no longer takes its margin,
   padding or language along.
-
 - **A card about a line** (`<Space>ghb`): the commit that last changed it, with its message and
   what the line was before; `<CR>` opens it in the Git panel, `y` copies its hash.
 
@@ -49,7 +49,6 @@ refuses a tag with no section or an empty one rather than publishing notes nobod
 - **Settings** and the `<Space>` key guide redrawn; a long guide goes on in another column.
 - **The status bar's label** names the popup that is open (`SETTINGS`, `HELP` ...) instead of
   `SEARCH` for all of them.
-- **The project tree** has the open file selected from the start, not after the first key.
 - **Aborting** a merge or rebase from the Conflicts dialog asks first.
 - **Diff viewer**: `j` / `k` go from change to change instead of scrolling a line, long
   unchanged stretches are folded (`z` shows the whole file), `h` / `l` move long lines sideways,
@@ -58,8 +57,7 @@ refuses a tag with no section or an empty one rather than publishing notes nobod
   and keeps resolved files listed, ticked. `j` / `k` move.
 - **Merge window**: `y` yours, `t` theirs, `b` both, `x` neither, `u` takes a choice back, `<CR>`
   saves; `j` / `k` go from change to change and `h` / `l` move long lines. Leaving asks first
-  once you made choices. A narrow terminal has the result below the two sides. The mouse wheel
-  scrolls it, not the list behind it.
+  once you made choices. A narrow terminal has the result below the two sides.
 - **Git panel** (`<Space>gg`): the log has the panel's width, and under it the selected commit
   shows whole: its message, its files as a tree with added and removed lines, and the selected
   file's diff. Branches and tags are short labels, commits tell their age. `<CR>` goes further
@@ -93,6 +91,12 @@ refuses a tag with no section or an empty one rather than publishing notes nobod
   underlined; the underline greys, and the tree's title lights up, while the tree has focus.
 - **Closing the last tab goes to the project tree**, shown again if it was hidden.
 - The status bar shows the file as `project › folder › file`.
+
+### Fixed
+
+- **The project tree** has the open file selected from the start, not after the first key.
+- **A rendered Markdown page** takes the new theme's colours when the theme changes.
+- **The mouse wheel** scrolls the merge window, not the list of conflicts behind it.
 
 ## [0.1.0-alpha.4] - 2026-12-07
 
@@ -399,7 +403,8 @@ executable and put it on your `PATH`. Check it against `SHA256SUMS`, or its `.si
 bundle with `cosign verify-blob`. On macOS the binary is not notarized yet: after downloading
 it with a browser, run `xattr -d com.apple.quarantine yked-aarch64-apple-darwin-*` once.
 
-[Unreleased]: https://github.com/yuriy-kovalchuk/yked/compare/v0.1.0-alpha.4...HEAD
+[Unreleased]: https://github.com/yuriy-kovalchuk/yked/compare/v0.1.0-alpha.5...HEAD
+[0.1.0-alpha.5]: https://github.com/yuriy-kovalchuk/yked/releases/tag/v0.1.0-alpha.5
 [0.1.0-alpha.4]: https://github.com/yuriy-kovalchuk/yked/releases/tag/v0.1.0-alpha.4
 [0.1.0-alpha.3]: https://github.com/yuriy-kovalchuk/yked/releases/tag/v0.1.0-alpha.3
 [0.1.0-alpha.2]: https://github.com/yuriy-kovalchuk/yked/releases/tag/v0.1.0-alpha.2

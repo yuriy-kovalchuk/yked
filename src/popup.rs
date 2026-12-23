@@ -3,6 +3,7 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::blame_card::BlameCard;
 use crate::branches::Branches;
 use crate::command_picker::CommandPicker;
 use crate::conflicts::Conflicts;
@@ -130,6 +131,8 @@ pub enum Popup {
     Settings(SettingsPanel),
     /// `<Space>us` → the theme's row: every theme to take from.
     Theme(ThemePicker),
+    /// `<Space>ghb`: who last changed the cursor's line, and how.
+    Blame(Box<BlameCard>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -241,7 +244,7 @@ impl QueryInput for Popup {
             Popup::Commands(picker) => picker.typed(),
             Popup::Theme(picker) => picker.typed(),
             // no text of its own
-            Popup::Conflicts(_) | Popup::Settings(_) => "",
+            Popup::Conflicts(_) | Popup::Settings(_) | Popup::Blame(_) => "",
         }
     }
 
@@ -254,7 +257,7 @@ impl QueryInput for Popup {
             Popup::File(dialog) => dialog.cursor(),
             Popup::Commands(picker) => picker.cursor(),
             Popup::Theme(picker) => picker.cursor(),
-            Popup::Conflicts(_) | Popup::Settings(_) => 0,
+            Popup::Conflicts(_) | Popup::Settings(_) | Popup::Blame(_) => 0,
         }
     }
 
@@ -267,7 +270,7 @@ impl QueryInput for Popup {
             Popup::File(dialog) => dialog.set_cursor(at),
             Popup::Commands(picker) => picker.set_cursor(at),
             Popup::Theme(picker) => picker.set_cursor(at),
-            Popup::Conflicts(_) | Popup::Settings(_) => {}
+            Popup::Conflicts(_) | Popup::Settings(_) | Popup::Blame(_) => {}
         }
     }
 
@@ -281,7 +284,7 @@ impl QueryInput for Popup {
             Popup::Commands(picker) => picker.edit_query(edit),
             Popup::Theme(picker) => picker.edit_query(edit),
             // the session gives its letters their meaning
-            Popup::Conflicts(_) | Popup::Settings(_) => {}
+            Popup::Conflicts(_) | Popup::Settings(_) | Popup::Blame(_) => {}
         }
     }
 
@@ -307,6 +310,7 @@ impl Popup {
             Popup::Commands(_) => "HISTORY",
             Popup::Settings(_) => "SETTINGS",
             Popup::Theme(_) => "THEMES",
+            Popup::Blame(_) => "BLAME",
         }
     }
 
@@ -323,7 +327,7 @@ impl Popup {
             Popup::Commands(picker) => picker.move_by(rows),
             Popup::Settings(panel) => panel.move_by(rows),
             Popup::Theme(picker) => picker.move_by(rows),
-            Popup::File(_) => {}
+            Popup::File(_) | Popup::Blame(_) => {}
         }
     }
 
@@ -340,7 +344,7 @@ impl Popup {
             Popup::Commands(picker) => picker.select(row),
             Popup::Settings(panel) => panel.select(row),
             Popup::Theme(picker) => picker.select(row),
-            Popup::File(_) => {}
+            Popup::File(_) | Popup::Blame(_) => {}
         }
     }
 
@@ -357,7 +361,8 @@ impl Popup {
             | Popup::File(_)
             | Popup::Commands(_)
             | Popup::Settings(_)
-            | Popup::Theme(_) => None,
+            | Popup::Theme(_)
+            | Popup::Blame(_) => None,
             Popup::Replace(find) => Some(find),
         }
     }
@@ -374,7 +379,8 @@ impl Popup {
             | Popup::File(_)
             | Popup::Commands(_)
             | Popup::Settings(_)
-            | Popup::Theme(_) => None,
+            | Popup::Theme(_)
+            | Popup::Blame(_) => None,
             Popup::Replace(find) => Some(find),
         }
     }
@@ -397,7 +403,8 @@ impl Popup {
             | Popup::File(_)
             | Popup::Commands(_)
             | Popup::Settings(_)
-            | Popup::Theme(_) => {}
+            | Popup::Theme(_)
+            | Popup::Blame(_) => {}
         }
     }
 
@@ -425,7 +432,8 @@ impl Popup {
             | Popup::File(_)
             | Popup::Commands(_)
             | Popup::Settings(_)
-            | Popup::Theme(_) => None,
+            | Popup::Theme(_)
+            | Popup::Blame(_) => None,
         }
     }
 }

@@ -3,6 +3,7 @@
 
 mod action;
 mod app;
+mod blame_card;
 mod branches;
 mod change_tree;
 mod clipboard;

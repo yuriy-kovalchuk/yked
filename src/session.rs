@@ -5,6 +5,7 @@
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
 use ratatui::crossterm::event::KeyCode;
@@ -12,6 +13,7 @@ use ratatui::crossterm::event::KeyCode;
 use crate::action::{
     Action, CommitAction, DiffAction, GitAction, MergeAction, PopupAction, ProjectAction,
 };
+use crate::blame_card::{self, BlameCard};
 use crate::branches::{Branches, Request, Row};
 use crate::command_picker::CommandPicker;
 use crate::commit::{self, CommitPanel, Pane as CommitPane};
@@ -223,8 +225,41 @@ pub struct Session {
     annotations: HashMap<PathBuf, Blame>,
     /// The commit the annotations were read at; a new one reads them again.
     annotated_at: String,
+    /// Files whose blame git is reading in the background.
+    blame_reads: Vec<BlameRead>,
     /// When the first key of the sequence being typed was pressed, for the leader's guide.
     sequence_started: Instant,
+}
+
+/// What a file's blame is read for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BlameFor {
+    /// To show the column.
+    Column,
+    /// The column shows already, but there is a new commit.
+    Update,
+    /// The card about one line.
+    Card,
+}
+
+struct BlameRead {
+    /// The file, as its buffer names it.
+    path: PathBuf,
+    purpose: BlameFor,
+    receiver: Receiver<std::io::Result<Blame>>,
+}
+
+impl BlameRead {
+    fn start(root: &Path, path: &Path, purpose: BlameFor) -> Self {
+        let (sender, receiver) = mpsc::channel();
+        let (root, file) = (root.to_path_buf(), canonical(path));
+        std::thread::spawn(move || drop(sender.send(Blame::read(&root, &file))));
+        Self {
+            path: path.to_path_buf(),
+            purpose,
+            receiver,
+        }
+    }
 }
 
 impl Session {
@@ -271,6 +306,7 @@ impl Session {
             git_panel: None,
             annotations: HashMap::new(),
             annotated_at: String::new(),
+            blame_reads: Vec::new(),
         }
     }
 
@@ -387,15 +423,11 @@ impl Session {
         };
         if status.commit != self.annotated_at {
             self.annotated_at = status.commit.clone();
-            let root = git.root();
-            self.annotations
-                .retain(|path, blame| match Blame::read(root, &canonical(path)) {
-                    Ok(fresh) => {
-                        *blame = fresh;
-                        true
-                    }
-                    Err(_) => false,
-                });
+            for path in self.annotations.keys() {
+                self.blame_reads.retain(|read| read.path != *path);
+                let read = BlameRead::start(git.root(), path, BlameFor::Update);
+                self.blame_reads.push(read);
+            }
         }
         for window in self.editor.layout().windows() {
             let buffer = self.editor.window(window).document.buffer();
@@ -416,48 +448,121 @@ impl Session {
         &self.annotations
     }
 
-    /// `<Space>ghB`: annotates the file with git blame, or stops; `<Space>ghb`: the cursor
-    /// line's commit in the message line.
+    /// `<Space>ga`: annotates the file with git blame, or stops; `<Space>ghb`: a card about the
+    /// cursor's line. Git reads the file's history in the background.
     fn blame(&mut self, is_whole_file: bool) {
         let Some(path) = self.editor.buffer().path().map(Path::to_path_buf) else {
+            self.editor
+                .show_message("Blame: the file isn't saved yet".to_string());
             return;
         };
-        if is_whole_file && self.annotations.remove(&path).is_some() {
-            return;
+        let is_shown = self.annotations.contains_key(&path);
+        if is_whole_file {
+            let reads = self.blame_reads.len();
+            self.blame_reads.retain(|read| read.path != path);
+            if self.annotations.remove(&path).is_some() || self.blame_reads.len() < reads {
+                return;
+            }
         }
         let Some(root) = self.git_root().map(Path::to_path_buf) else {
             self.editor
                 .show_message("Blame: not in a git repository".to_string());
             return;
         };
-        let mut blame = match Blame::read(&root, &canonical(&path)) {
-            Ok(blame) => blame,
-            Err(error) => {
-                self.editor.show_message(format!("Blame: {error}"));
+        let purpose = if is_whole_file {
+            BlameFor::Column
+        } else {
+            let line = self.editor.cursor().pos.line;
+            let card = BlameCard::new(path.clone(), line);
+            self.open_popup(Popup::Blame(Box::new(card)));
+            if is_shown {
+                self.fill_blame_card(None);
                 return;
             }
+            BlameFor::Card
         };
-        let buffer = self.editor.buffer();
-        blame.follow(buffer.revision(), || format!("{}\n", buffer.text()));
-        if is_whole_file {
-            self.annotations.insert(path, blame);
-            self.editor.show_message(
-                "Annotations: a click on one shows its commit; newer changes are brighter"
-                    .to_string(),
-            );
+        self.blame_reads
+            .push(BlameRead::start(&root, &path, purpose));
+    }
+
+    /// The card, from the blame just `read` or else the column's.
+    fn fill_blame_card(&mut self, read: Option<Blame>) {
+        let Some(root) = self.git_root().map(Path::to_path_buf) else {
             return;
-        }
-        let message = match blame.line(self.editor.cursor().pos.line) {
-            Some(commit) => format!(
-                "{} {}, {}: {}",
-                commit.short_hash(),
-                commit.author,
-                commit.date,
-                commit.summary
-            ),
-            None => "Not committed yet".to_string(),
         };
-        self.editor.show_message(message);
+        let revision = self.editor.buffer().revision();
+        let text = self.edited_text();
+        let Some(Popup::Blame(card)) = &mut self.popup else {
+            return;
+        };
+        let mut read = read;
+        let blame = read.as_mut().or(self.annotations.get_mut(&card.path));
+        if let Some(blame) = blame {
+            blame.follow(revision, || text.clone());
+            card.fill(&root, blame, &text);
+        }
+    }
+
+    /// Takes in the blames git has read; true when there was one.
+    fn take_blames(&mut self) -> bool {
+        let mut done = Vec::new();
+        self.blame_reads
+            .retain(|read| match read.receiver.try_recv() {
+                Ok(blame) => {
+                    done.push((read.path.clone(), read.purpose, blame));
+                    false
+                }
+                Err(TryRecvError::Empty) => true,
+                Err(TryRecvError::Disconnected) => false,
+            });
+        let is_news = !done.is_empty();
+        for (path, purpose, blame) in done {
+            let is_awaited = purpose != BlameFor::Card
+                || matches!(&self.popup, Some(Popup::Blame(card)) if card.path == path);
+            match blame {
+                _ if !is_awaited => {}
+                Ok(blame) if purpose == BlameFor::Card => self.fill_blame_card(Some(blame)),
+                Ok(blame) => {
+                    self.annotations.insert(path, blame);
+                    if purpose == BlameFor::Column {
+                        self.editor.show_message(
+                            "Blame: click a label for its commit, <Space>ghb for the cursor's line"
+                                .to_string(),
+                        );
+                    }
+                }
+                Err(error) => {
+                    self.annotations.remove(&path);
+                    if purpose == BlameFor::Card {
+                        self.close_popup();
+                    }
+                    if purpose != BlameFor::Update {
+                        self.editor.show_message(format!("Blame: {error}"));
+                    }
+                }
+            }
+        }
+        is_news
+    }
+
+    /// `<CR>` on the blame card: its commit in the Git panel, or the diff for a line not
+    /// committed yet.
+    fn open_blamed(&mut self) {
+        let Some(Popup::Blame(card)) = &self.popup else {
+            return;
+        };
+        match &card.content {
+            blame_card::Content::Commit { commit, .. } => {
+                let hash = commit.hash.clone();
+                self.close_popup();
+                self.show_commit(&hash);
+            }
+            blame_card::Content::Edited(Some(_)) => {
+                self.close_popup();
+                self.preview_hunk();
+            }
+            blame_card::Content::Edited(None) | blame_card::Content::Loading => {}
+        }
     }
 
     /// `]h` / `[h`: the cursor goes to the start of the next or previous changed block,
@@ -626,7 +731,8 @@ impl Session {
 
     pub fn is_busy(&self) -> bool {
         // copied text is lit up for a moment, and the screen must be drawn when it goes out
-        if self.remote.is_some() || self.editor.flash().is_some() {
+        let is_reading = self.remote.is_some() || !self.blame_reads.is_empty();
+        if is_reading || self.editor.flash().is_some() {
             return true;
         }
         if self.is_commit_shown && self.commit.is_counting()
@@ -646,6 +752,7 @@ impl Session {
     pub fn wait_for_background(&mut self) {
         let deadline = Instant::now() + Duration::from_secs(10);
         while (self.remote.is_some()
+            || !self.blame_reads.is_empty()
             || (self.is_commit_shown && self.commit.is_counting())
             || self.git_panel.as_ref().is_some_and(GitPanel::is_loading)
             || matches!(&self.popup, Some(Popup::Branches(it)) if it.is_comparing()))
@@ -666,6 +773,9 @@ impl Session {
     /// Takes in what background work has found; true when there is something new to draw.
     pub fn tick(&mut self) -> bool {
         if self.editor.expire_flash(Instant::now()) {
+            return true;
+        }
+        if self.take_blames() {
             return true;
         }
         if let Some(task) = &mut self.remote {
@@ -1079,6 +1189,17 @@ impl Session {
                         && self.focus == Focus::Popup =>
                 {
                     self.conflicts_key(c)
+                }
+                Action::InsertChar('y')
+                    if matches!(self.popup, Some(Popup::Blame(_)))
+                        && self.focus == Focus::Popup =>
+                {
+                    if let Some(Popup::Blame(card)) = &self.popup
+                        && let blame_card::Content::Commit { commit, .. } = &card.content
+                    {
+                        let what = format!("the hash of {}", commit.short_hash());
+                        self.editor.copy(commit.hash.clone(), &what);
+                    }
                 }
                 // the settings panel has no typed text: j and k move in it
                 Action::InsertChar(c @ ('j' | 'k'))
@@ -1658,6 +1779,10 @@ impl Session {
             }
             // back to the settings panel, which draws the theme now in force
             self.open_popup(Popup::Settings(SettingsPanel::new(&self.settings)));
+            return;
+        }
+        if let (Some(Popup::Blame(_)), PopupAction::Open) = (&self.popup, action) {
+            self.open_blamed();
             return;
         }
         if let (Some(Popup::Theme(_)), PopupAction::Close) = (&self.popup, action) {
@@ -2824,11 +2949,16 @@ impl Session {
         let Some(hash) = commit.map(|commit| commit.hash.clone()) else {
             return;
         };
+        self.show_commit(&hash);
+    }
+
+    /// The Git panel with commit `hash` selected.
+    fn show_commit(&mut self, hash: &str) {
         self.open_git(false);
         let Some(panel) = &mut self.git_panel else {
             return;
         };
-        if !panel.select_commit(&hash) {
+        if !panel.select_commit(hash) {
             let short = &hash[..hash.len().min(8)];
             self.editor
                 .show_message(format!("Git: commit {short} isn't in the log"));
@@ -4595,17 +4725,35 @@ mod tests {
         crate::testing::commit_all(&dir, "change two");
         let mut session = on_repository(&dir, Buffer::open(&dir.join("a.txt")).unwrap());
 
+        let card = |session: &Session| -> String {
+            let Some(Popup::Blame(card)) = session.popup() else {
+                panic!("the card is open: {:?}", session.editor().status());
+            };
+            match &card.content {
+                blame_card::Content::Commit { message, .. } => message.clone(),
+                blame_card::Content::Edited(_) => "edited".to_string(),
+                blame_card::Content::Loading => "loading".to_string(),
+            }
+        };
         session.press("<Esc>j ghb");
-        let message = session.editor().status().unwrap_or_default().to_string();
-        assert!(
-            message.contains("t, ") && message.ends_with(": change two"),
-            "{message}"
-        );
+        assert_eq!(card(&session), "loading");
+        session.wait_for_background();
+        assert_eq!(card(&session), "change two");
+        // y copies the hash, <CR> goes to the commit
+        session.press("y");
+        let status = session.editor().status().unwrap_or_default();
+        assert!(status.starts_with("Copied the hash of "), "{status}");
+        session.press("<CR>");
+        assert!(session.popup().is_none());
+        let panel = session.git_panel().unwrap();
+        assert_eq!(panel.selected_commit().unwrap().subject, "change two");
+        session.press("q");
 
-        // the column: each line's date and author, none for a line typed since
-        session.press(" ghBOnew<Esc>");
+        // the column: a label for each run of lines, also those typed since
+        session.press(" gaOnew<Esc>");
+        session.wait_for_background();
         session.update_line_changes();
-        let backend = ratatui::backend::TestBackend::new(60, 6);
+        let backend = ratatui::backend::TestBackend::new(100, 6);
         let mut terminal = ratatui::Terminal::new(backend).unwrap();
         terminal
             .draw(|frame| {
@@ -4618,26 +4766,60 @@ mod tests {
             .unwrap();
         let buffer = terminal.backend().buffer();
         let row = |y: u16| crate::testing::screen_row(buffer, y);
-        let date = |y| row(y).chars().take(10).collect::<String>();
-        assert!(
-            row(1).starts_with(&format!("{} yked ", date(1))),
-            "{}",
-            row(1)
-        );
-        assert!(date(1).starts_with("20"), "{}", row(1));
-        assert!(
-            row(2).trim_start().starts_with("2"),
-            "the typed line: {}",
-            row(2)
-        );
-        assert!(
-            row(3).contains(" t ") && row(3).contains("TWO"),
-            "{}",
-            row(3)
-        );
+        assert!(row(1).starts_with("▎yked  just now"), "{}", row(1));
+        assert!(row(2).starts_with("▎not committed "), "{}", row(2));
+        assert!(row(3).starts_with("▎t     just now"), "{}", row(3));
+        assert!(row(3).contains("TWO"), "{}", row(3));
+
+        // the card now has its blame at hand, also for the line typed
+        session.press(" ghb");
+        assert_eq!(card(&session), "edited");
+        session.press("<CR>");
+        assert!(session.diff_view().is_some());
+        session.press("q");
 
         session.press(" ghB");
         assert!(session.annotations().is_empty(), "again: hidden");
+        // hidden while git still reads: it doesn't come back
+        session.press(" ga ga");
+        session.wait_for_background();
+        assert!(session.annotations().is_empty());
+    }
+
+    #[test]
+    fn annotations_are_read_again_after_a_commit() {
+        let dir = crate::testing::git_repository("blame-commit", &[("a.txt", "one\n")]);
+        let mut session = on_repository(&dir, Buffer::open(&dir.join("a.txt")).unwrap());
+        session.press("<Esc> gaotwo<Esc>:w<CR>");
+        session.wait_for_background();
+        let summary = |session: &Session| {
+            let blame = session.annotations().values().next().unwrap();
+            blame.line(1).map(|commit| commit.summary.clone())
+        };
+        session.update_line_changes();
+        assert_eq!(summary(&session), None);
+        crate::testing::commit_all(&dir, "add two");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while summary(&session).is_none() && Instant::now() < deadline {
+            session.tick();
+            session.update_line_changes();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(summary(&session).as_deref(), Some("add two"));
+    }
+
+    #[test]
+    fn blame_says_why_there_is_none() {
+        let dir = crate::testing::git_repository("blame-none", &[("a.txt", "one\n")]);
+        std::fs::write(dir.join("new.txt"), "new\n").unwrap();
+        let mut session = on_repository(&dir, Buffer::open(&dir.join("new.txt")).unwrap());
+        for keys in ["<Esc> ghb", " ga"] {
+            session.press(keys);
+            session.wait_for_background();
+            assert!(session.popup().is_none() && session.annotations().is_empty());
+            let status = session.editor().status().unwrap_or_default();
+            assert!(status.starts_with("Blame: "), "{status}");
+        }
     }
 
     #[test]
@@ -5676,8 +5858,9 @@ mod tests {
         crate::testing::commit_all(&dir, "add two");
         let mut session = on_repository(&dir, Buffer::open(&dir.join("a.txt")).unwrap());
         session.press("<Esc> ghB");
+        session.wait_for_background();
         let tip = session.editor().status().unwrap_or_default();
-        assert!(tip.contains("a click on one shows its commit"), "{tip}");
+        assert!(tip.contains("click a label for its commit"), "{tip}");
         let window = session.editor().active_window();
         let target = MouseTarget::Annotation(window, 0);
         session.handle_mouse(MouseKind::Press, target, Instant::now(), 10);
@@ -5935,9 +6118,19 @@ mod tests {
         }
 
         // git keys act on the line the page's cursor came from
-        let message = |session: &Session| session.editor().status().unwrap_or("").to_string();
-        assert_eq!(message(&on_page("/changed<CR> ghb")), "Not committed yet");
-        assert_ne!(message(&on_page("/first<CR> ghb")), "Not committed yet");
+        let is_edited = |keys: &str| {
+            let mut session = on_page(keys);
+            session.wait_for_background();
+            match session.popup() {
+                Some(Popup::Blame(card)) => {
+                    assert!(!matches!(card.content, blame_card::Content::Loading));
+                    matches!(card.content, blame_card::Content::Edited(_))
+                }
+                _ => panic!("the blame card is open"),
+            }
+        };
+        assert!(is_edited("/changed<CR> ghb"));
+        assert!(!is_edited("/first<CR> ghb"));
         assert_eq!(on_page("/changed<CR> ghp").focus(), Focus::Diff);
         let rolled_back = on_page("/changed<CR> ghr");
         assert_eq!(rolled_back.editor().buffer().text(), text.trim_end());

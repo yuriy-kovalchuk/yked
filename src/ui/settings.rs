@@ -168,7 +168,7 @@ fn theme_value_width(name_width: usize) -> usize {
 }
 
 /// `text` cut to `room` cells, an ellipsis marking the cut.
-fn fit(text: &str, room: usize) -> String {
+pub(super) fn fit(text: &str, room: usize) -> String {
     if text.width() <= room {
         return text.to_string();
     }

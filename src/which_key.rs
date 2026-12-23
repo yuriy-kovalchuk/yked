@@ -24,7 +24,7 @@ const GROUPS: [(&str, &str); 8] = [
 ];
 
 /// Short names for what each leader and window sequence does (the help says more).
-const LABELS: [(&str, &str); 63] = [
+const LABELS: [(&str, &str); 64] = [
     ("<Space><Space>", "Search Everywhere"),
     ("<Space>/", "Find in Files"),
     ("<Space>-", "Split Below"),
@@ -38,6 +38,7 @@ const LABELS: [(&str, &str); 63] = [
     ("<Space>bd", "Close Tab"),
     ("<Space>bo", "Close Other Tabs"),
     ("<Space>qq", "Quit All"),
+    ("<Space>ga", "Blame File"),
     ("<Space>gb", "Branches, Tags, Remotes"),
     ("<Space>gc", "Commit"),
     ("<Space>gd", "Diff File"),

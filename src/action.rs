@@ -492,8 +492,8 @@ pub enum Action {
     },
     /// Keys in the Git panel; the session carries these out.
     Git(GitAction),
-    /// `<Space>ghB`: who last changed each line, beside the line numbers (again: hide it);
-    /// `<Space>ghb`: the commit of the cursor's line, in the message line.
+    /// `<Space>ga` / `<Space>ghB`: who last changed each line, beside the line numbers (again:
+    /// hide it); `<Space>ghb`: a card about the cursor's line.
     Blame {
         is_whole_file: bool,
     },

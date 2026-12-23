@@ -1606,12 +1606,12 @@ pub const SECTIONS: &[Section] = &[
                     "<Space>ghR rolls back every change in the file; u undoes it",
                 ),
             entry(
-                &["<Space>ghB"],
-                "Annotate with Git Blame: date and author of each line's last change (again: hide)",
+                &["<Space>ga", "<Space>ghB"],
+                "git blame beside the lines: who last changed them and how long ago (again: hide)",
             )
             .steps(
                 "find out who changed a line and when",
-                "<Space>ghB shows the date and author beside each line; again hides them",
+                "<Space>ga labels each run of lines; those of the cursor line's commit are lit",
             ),
             entry(
                 &["click"],
@@ -1623,11 +1623,11 @@ pub const SECTIONS: &[Section] = &[
             ),
             entry(
                 &["<Space>ghb"],
-                "the commit that last changed the cursor's line",
+                "a card about the cursor's line: its last commit, and what the line was before",
             )
             .steps(
                 "see why a line looks the way it does",
-                "<Space>ghb shows the commit, its author and message for the cursor's line",
+                "<Space>ghb opens the card; <CR> goes to the commit in the Git panel, y copies its hash",
             ),
             entry(
                 &["<Space>gd"],

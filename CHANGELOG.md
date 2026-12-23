@@ -25,8 +25,15 @@ refuses a tag with no section or an empty one rather than publishing notes nobod
   block at the cursor as the file has it. A selection inside a block no longer takes its margin,
   padding or language along.
 
+- **A card about a line** (`<Space>ghb`): the commit that last changed it, with its message and
+  what the line was before; `<CR>` opens it in the Git panel, `y` copies its hash.
+
 ### Changed
 
+- **Git blame beside the lines** (`<Space>ga`, or `<Space>ghB` as before): one label for each run
+  of lines, saying who and how long ago, a bar along them, and the lines of the cursor line's
+  commit lit. As wide as the names need, narrower in a small window; git reads the file's
+  history in the background.
 - **Search Everywhere** (`<Space><Space>`) redrawn: the files shown lately come first, the
   selected file (or the code around a match) is previewed, names have their git colour and
   letter, and the keys are along the bottom, in place of the tips. A match far along its line is

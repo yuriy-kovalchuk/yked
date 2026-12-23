@@ -786,7 +786,7 @@ fn bind_diff(keymap: &mut Keymap) {
         &chars(&format!("{LEADER}ghp")),
         actions([Action::PreviewHunk]),
     );
-    for (keys, is_whole_file) in [("ghb", false), ("ghB", true)] {
+    for (keys, is_whole_file) in [("ghb", false), ("ghB", true), ("ga", true)] {
         keymap.bind(
             Mode::Normal,
             &chars(&format!("{LEADER}{keys}")),

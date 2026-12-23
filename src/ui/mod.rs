@@ -1,5 +1,6 @@
 //! Drawing the editor. Reads state, never changes it (apart from where the view is scrolled).
 
+mod blame;
 mod branches;
 mod change_tree;
 mod command_picker;
@@ -35,7 +36,7 @@ use std::path::{Path, PathBuf};
 use ratatui::Frame;
 use ratatui::crossterm::event::KeyCode;
 use ratatui::layout::{Constraint, Layout, Rect};
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Clear, Paragraph};
 use ropey::{Rope, RopeSlice};
@@ -64,15 +65,9 @@ const GUTTER_PADDING: usize = 2;
 const INDENT_SAMPLE: usize = 200;
 /// Columns the editor keeps when the Project tool window's edge is dragged right.
 const MIN_EDITOR_WIDTH: u16 = 20;
-/// The git blame column: a date and the start of a name.
-const ANNOTATION_WIDTH: usize = 22;
 /// Where the link at a Markdown preview's cursor goes, in the message line.
 fn link_hint_style() -> Style {
     Style::new().fg(theme::active().muted)
-}
-/// Annotations from a file's newest change to its oldest: warm and bright, then greyer.
-fn annotation_ages() -> [Color; 5] {
-    theme::active().annotation_ages
 }
 const UNPRINTABLE: char = '\u{fffd}';
 /// `<Space>uW`: how a space and a tab look, faint over the text's own colours.
@@ -581,6 +576,7 @@ pub fn render(frame: &mut Frame, screen: &Screen) -> ScreenLayout {
         Some(Popup::Commands(picker)) => Some(command_picker::render(frame, picker, frame.area())),
         Some(Popup::Settings(panel)) => with_keys(settings::render(frame, panel, frame.area())),
         Some(Popup::Theme(picker)) => with_keys(theme_picker::render(frame, picker, frame.area())),
+        Some(Popup::Blame(card)) => with_keys(blame::render(frame, card, cursor_at, main_area)),
         None => layout.popup_rows,
     };
     layout.popup_rows = popup_rows;
@@ -599,20 +595,6 @@ pub fn render(frame: &mut Frame, screen: &Screen) -> ScreenLayout {
         || popup.is_some()
         || merge.is_some();
     layout
-}
-
-/// Who last changed `line` and when, coloured by how old the change is among the file's;
-/// blank for a line not committed yet.
-fn annotation(blame: Option<&Blame>, line: usize, width: usize) -> Span<'static> {
-    let Some((blame, commit)) = blame.and_then(|blame| Some((blame, blame.line(line)?))) else {
-        return Span::raw(" ".repeat(width));
-    };
-    let text = format!("{} {}", commit.date, commit.author);
-    let text: String = text.chars().take(width.saturating_sub(1)).collect();
-    let last = annotation_ages().len() - 1;
-    let step = (blame.age(commit) * last as f32).round() as usize;
-    let style = Style::new().fg(annotation_ages()[step.min(last)]);
-    Span::styled(format!("{text:<width$}"), style)
 }
 
 /// The gutter mark beside `line` for the changes since the last commit:
@@ -777,7 +759,8 @@ fn render_window(
         return (window, None);
     }
     let blame = buffer.path().and_then(|path| annotations?.get(path));
-    let annotation_width = if blame.is_some() { ANNOTATION_WIDTH } else { 0 };
+    let blame = blame.map(|blame| (blame, blame::Column::new(blame, text_area.width)));
+    let annotation_width = blame.map_or(0, |(_, column)| column.width());
     let gutter_width = annotation_width + buffer.line_count().to_string().len() + GUTTER_PADDING;
     let [gutter_area, body_area] =
         Layout::horizontal([Constraint::Length(gutter_width as u16), Constraint::Fill(1)])
@@ -835,9 +818,14 @@ fn render_window(
         .path()
         .and_then(|path| Some(line_changes?.of(path)))
         .unwrap_or_default();
+    // the lines of the commit that made the cursor's are lit
+    let current_commit = blame
+        .filter(|_| is_active)
+        .and_then(|(blame, _)| Some(blame.line(cursor.line)?.hash.as_str()));
     let numbers: Vec<Line> = rows
         .iter()
-        .map(|&(line, _)| {
+        .enumerate()
+        .map(|(index, &(line, _))| {
             let row = folds.row_of(line);
             let style = if row == cursor_row {
                 current_line_number_style()
@@ -855,12 +843,16 @@ fn render_window(
                 shown,
                 width = gutter_width - GUTTER_PADDING - annotation_width
             );
-            Line::from(vec![
-                annotation(blame, line, annotation_width),
+            let above = index.checked_sub(1).map(|above| rows[above].0);
+            let mut spans = blame.map_or_else(Vec::new, |(blame, column)| {
+                column.cell(blame, line, above, current_commit)
+            });
+            spans.extend([
                 Span::styled(number, style),
                 change_marker(hunks, line),
                 Span::raw(" "),
-            ])
+            ]);
+            Line::from(spans)
         })
         .collect();
     let selection = editor.selection().filter(|_| is_active);
@@ -1618,6 +1610,7 @@ mod tests {
     use crate::text::Buffer;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
+    use ratatui::style::Color;
     use ropey::Rope;
 
     fn shown(line: RopeSlice, left: usize, width: usize) -> String {
@@ -2650,32 +2643,61 @@ cd",
                  author-tz +0000\nsummary s\n\tx\n"
             )
         };
-        let output = [commit('a', 1, 1000), commit('b', 2, 2000)].concat();
+        let output = [
+            commit('a', 1, 1000),
+            commit('b', 2, 2000),
+            commit('a', 3, 1000),
+            commit('a', 4, 1000),
+        ]
+        .concat();
         let blame = crate::git::blame::from_porcelain(&output);
-        let old = annotation(Some(&blame), 0, ANNOTATION_WIDTH);
-        let new = annotation(Some(&blame), 1, ANNOTATION_WIDTH);
-        assert_eq!(old.style.fg, Some(annotation_ages()[4]), "the oldest: grey");
-        assert_eq!(
-            new.style.fg,
-            Some(annotation_ages()[0]),
-            "the newest: bright"
-        );
-        assert!(old.content.starts_with("1970-01-01 ann"));
-
         let path = std::path::Path::new("/nowhere/a.txt");
-        let editor = editor_after(Buffer::open(path).unwrap(), "ix<CR>x<Esc>");
+        let editor = editor_after(Buffer::open(path).unwrap(), "ix<CR>x<CR>x<CR>x<Esc>");
         let annotations = HashMap::from([(path.to_path_buf(), blame)]);
-        let mut terminal = Terminal::new(TestBackend::new(60, 6)).unwrap();
-        let mut layout = ScreenLayout::default();
-        terminal
-            .draw(|frame| {
-                let screen = Screen {
-                    annotations: Some(&annotations),
-                    ..Screen::of(&editor)
-                };
-                layout = render(frame, &screen);
-            })
-            .unwrap();
+        let on_the_second = editor_after(Buffer::open(path).unwrap(), "ix<CR>x<CR>x<CR>x<Esc>2G");
+        let drawn_on = |editor: &Editor, width: u16| {
+            let mut terminal = Terminal::new(TestBackend::new(width, 8)).unwrap();
+            let mut layout = ScreenLayout::default();
+            terminal
+                .draw(|frame| {
+                    let screen = Screen {
+                        annotations: Some(&annotations),
+                        ..Screen::of(editor)
+                    };
+                    layout = render(frame, &screen);
+                })
+                .unwrap();
+            (terminal.backend().buffer().clone(), layout)
+        };
+        let drawn = |width| drawn_on(&editor, width);
+        let (screen, layout) = drawn(100);
+        let row = |screen: &ratatui::buffer::Buffer, y| crate::testing::screen_row(screen, y);
+        let ages = theme::active().annotation_ages;
+        assert!(row(&screen, 1).starts_with("▎ann  "), "{}", row(&screen, 1));
+        assert!(row(&screen, 1).contains(" years "), "{}", row(&screen, 1));
+        let oldest = drawn_on(&on_the_second, 100).0[(1, 1)].fg;
+        assert_eq!(oldest, ages[4], "the oldest: grey");
+        assert_eq!(screen[(1, 2)].fg, ages[0], "the newest: bright");
+        // the same commit's next line has its bar, not its name again
+        assert!(row(&screen, 3).starts_with("▎ann"));
+        assert!(row(&screen, 4).starts_with("▎   "), "{}", row(&screen, 4));
+        // the cursor is on the last line: its commit is lit wherever it is
+        let lit = screen[(1, 4)].bg;
+        assert_eq!([screen[(1, 1)].bg, screen[(1, 3)].bg], [lit, lit]);
+        assert_ne!(screen[(1, 2)].bg, lit);
+        assert_eq!(screen[(0, 1)].fg, theme::active().link);
+        // narrower: the age alone, then only the bar
+        assert!(
+            row(&drawn(60).0, 1).starts_with("▎5"),
+            "{}",
+            row(&drawn(60).0, 1)
+        );
+        assert!(
+            row(&drawn(40).0, 1).starts_with("▎ 3"),
+            "{}",
+            row(&drawn(40).0, 1)
+        );
+
         let window = editor.active_window();
         // the annotation column comes first, then the line numbers and the text
         assert_eq!(

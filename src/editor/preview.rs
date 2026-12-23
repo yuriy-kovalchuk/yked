@@ -465,6 +465,22 @@ impl Editor {
         };
     }
 
+    /// `text`, called `what`, to the clipboard.
+    pub fn copy(&mut self, text: String, what: &str) {
+        let content = Register {
+            text,
+            linewise: false,
+            block: false,
+        };
+        self.status = match self.registers.store(None, content, true) {
+            Err(message) => Some(message),
+            Ok(()) => self
+                .registers
+                .take_warning()
+                .or(Some(format!("Copied {what}"))),
+        };
+    }
+
     /// `<Esc>` in the preview: no selection.
     pub(super) fn preview_cancel(&mut self) {
         if let Some(preview) = &mut self.view.preview {

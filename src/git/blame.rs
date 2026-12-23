@@ -5,10 +5,13 @@
 use std::collections::HashMap;
 use std::io;
 use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use similar::{DiffOp, TextDiff};
+use unicode_width::UnicodeWidthStr;
 
 use super::run;
+use crate::text::counted;
 
 /// The commit that last changed some lines.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -20,11 +23,40 @@ pub struct BlameCommit {
     /// When it was made, in seconds since 1970; None if git's answer couldn't be read.
     pub time: Option<i64>,
     pub summary: String,
+    /// The file's name in it, from the repository's top folder.
+    file: String,
+    /// The commit and the name the file had before; None when this one added it.
+    previous: Option<(String, String)>,
 }
 
 impl BlameCommit {
     pub fn short_hash(&self) -> &str {
         &self.hash[..self.hash.len().min(8)]
+    }
+
+    /// How long ago it was made: `3 days ago`; empty if its time couldn't be read.
+    pub fn age(&self) -> String {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH);
+        let now = now.map_or(0, |now| now.as_secs() as i64);
+        self.time.map_or_else(String::new, |time| ago(now - time))
+    }
+
+    /// Whether it added the file.
+    pub fn is_first(&self) -> bool {
+        self.previous.is_none()
+    }
+
+    /// The file before this commit and after it; None if it isn't text git can give.
+    pub fn texts(&self, root: &Path) -> Option<(String, String)> {
+        let show = |commit: &str, file: &str| {
+            let text = run(root, &["show", &format!("{commit}:{file}")]).ok()?;
+            String::from_utf8(text).ok()
+        };
+        let before = match &self.previous {
+            Some((commit, file)) => show(commit, file)?,
+            None => String::new(),
+        };
+        Some((before, show(&self.hash, &self.file)?))
     }
 }
 
@@ -32,6 +64,8 @@ pub struct Blame {
     commits: Vec<BlameCommit>,
     /// For each line of the committed text, its commit (an index into `commits`).
     committed: Vec<usize>,
+    /// For each line of the committed text, its line in that commit.
+    lines_there: Vec<usize>,
     /// The committed text, to follow edits.
     text: String,
     /// For each line of the text now, the committed line it still is; None once edited.
@@ -63,6 +97,24 @@ impl Blame {
         Some(&self.commits[self.committed[committed]])
     }
 
+    /// The same, with the line it was in that commit.
+    pub fn origin(&self, line: usize) -> Option<(&BlameCommit, usize)> {
+        let committed = (*self.origins.get(line)?)?;
+        let commit = &self.commits[self.committed[committed]];
+        Some((commit, self.lines_there[committed]))
+    }
+
+    /// The file at the last commit.
+    pub fn committed_text(&self) -> &str {
+        &self.text
+    }
+
+    /// Columns the longest author's name takes.
+    pub fn author_width(&self) -> usize {
+        let names = self.commits.iter().map(|commit| commit.author.width());
+        names.max().unwrap_or(0)
+    }
+
     /// How old `commit` is among this file's: 0.0 for its newest change, 1.0 for its oldest.
     pub fn age(&self, commit: &BlameCommit) -> f32 {
         // a commit whose time couldn't be read counts as new, and sets no end of the range
@@ -90,19 +142,23 @@ pub fn from_porcelain(output: &str) -> Blame {
 fn parse(output: &str) -> Blame {
     let mut commits: Vec<BlameCommit> = Vec::new();
     let mut known: HashMap<String, usize> = HashMap::new();
-    let mut committed = Vec::new();
+    let (mut committed, mut lines_there) = (Vec::new(), Vec::new());
+    let mut line_there = 0;
     let mut text = String::new();
     let mut current = 0;
     let mut time = None;
     for line in output.lines() {
         if let Some(content) = line.strip_prefix('\t') {
             committed.push(current);
+            lines_there.push(line_there);
             text.push_str(content);
             text.push('\n');
             continue;
         }
         let (key, value) = line.split_once(' ').unwrap_or((line, ""));
         if key.len() == 40 && key.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            let number = value.split(' ').next().and_then(|n| n.parse().ok());
+            line_there = number.unwrap_or(1_usize).saturating_sub(1);
             current = *known.entry(key.to_string()).or_insert_with(|| {
                 commits.push(BlameCommit {
                     hash: key.to_string(),
@@ -110,6 +166,8 @@ fn parse(output: &str) -> Blame {
                     date: String::new(),
                     time: None,
                     summary: String::new(),
+                    file: String::new(),
+                    previous: None,
                 });
                 commits.len() - 1
             });
@@ -126,6 +184,12 @@ fn parse(output: &str) -> Blame {
                 commit.time = time;
             }
             "summary" => commit.summary = value.to_string(),
+            "filename" => commit.file = value.to_string(),
+            "previous" => {
+                commit.previous = value
+                    .split_once(' ')
+                    .map(|(hash, file)| (hash.to_string(), file.to_string()));
+            }
             _ => {}
         }
     }
@@ -133,6 +197,7 @@ fn parse(output: &str) -> Blame {
     Blame {
         commits,
         committed,
+        lines_there,
         text,
         origins,
         revision: None,
@@ -157,6 +222,26 @@ fn origins(base: &str, current: &str) -> Vec<Option<usize>> {
         }
     }
     origins
+}
+
+/// `3 weeks ago`, in the largest unit there are at least two of (or one, for the smallest).
+fn ago(seconds: i64) -> String {
+    let (minute, hour, day) = (60, 3600, 86_400);
+    let units = [
+        (365 * day, "year"),
+        (30 * day, "month"),
+        (7 * day, "week"),
+        (day, "day"),
+        (hour, "hour"),
+        (minute, "minute"),
+    ];
+    let unit = units
+        .iter()
+        .find(|(length, _)| seconds >= 2 * length)
+        .or(units.last().filter(|(length, _)| seconds >= *length));
+    unit.map_or("just now".to_string(), |(length, name)| {
+        format!("{} ago", counted((seconds / length) as usize, name))
+    })
 }
 
 /// The day of `seconds` since 1970 in time zone `zone` (`+0100`), as `YYYY-MM-DD`.
@@ -188,6 +273,47 @@ fn date(seconds: i64, zone: &str) -> String {
 mod tests {
     use super::*;
     use crate::testing::{commit_all, git_repository};
+
+    #[test]
+    fn ages_are_in_the_unit_that_says_enough() {
+        let day = 86_400;
+        let ages = [
+            (-5, "just now"),
+            (59, "just now"),
+            (60, "1 minute ago"),
+            (119 * 60, "119 minutes ago"),
+            (2 * 3600, "2 hours ago"),
+            (day, "24 hours ago"),
+            (13 * day, "13 days ago"),
+            (21 * day, "3 weeks ago"),
+            (90 * day, "3 months ago"),
+            (800 * day, "2 years ago"),
+        ];
+        for (seconds, age) in ages {
+            assert_eq!(ago(seconds), age);
+        }
+    }
+
+    #[test]
+    fn a_commit_gives_the_file_before_and_after_it() {
+        let dir = git_repository("blame-texts", &[("a.txt", "one\ntwo\n3\n4\n5\n")]);
+        git_mv(&dir);
+        std::fs::write(dir.join("b.txt"), "zero\none\nTWO\n3\n4\n5\n").unwrap();
+        commit_all(&dir, "rename and change");
+        let blame = Blame::read(&dir, &dir.join("b.txt")).unwrap();
+        let (commit, line) = blame.origin(2).unwrap();
+        assert_eq!((commit.is_first(), line), (false, 2));
+        let (before, after) = commit.texts(&dir).unwrap();
+        assert_eq!(before, "one\ntwo\n3\n4\n5\n", "under its old name");
+        assert_eq!(after, "zero\none\nTWO\n3\n4\n5\n");
+        // a line that moved down since is told where it was
+        let (commit, line) = blame.origin(1).unwrap();
+        assert_eq!((commit.is_first(), line), (true, 0));
+    }
+
+    fn git_mv(dir: &Path) {
+        run(dir, &["mv", "a.txt", "b.txt"]).unwrap();
+    }
 
     #[test]
     fn dates_are_the_authors_day() {

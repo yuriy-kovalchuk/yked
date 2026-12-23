@@ -57,7 +57,7 @@ pub fn run(buffers: Vec<Buffer>, project: Option<ProjectTree>) -> io::Result<()>
             .with_prompt_history(home.join("history"));
     }
     // the theme the project (or the global settings file) names, drawn from the first frame
-    crate::ui::theme::set(crate::ui::theme::named_or_darcula(
+    crate::ui::theme::set(crate::ui::theme::named_or_default(
         session.settings().theme(),
     ));
     let mut terminal = ratatui::init();
@@ -274,7 +274,7 @@ fn mouse_target(
     {
         return MouseTarget::GitEdge {
             divider,
-            at: mouse.column,
+            at: divider.position(mouse.column, mouse.row),
         };
     }
     if kind == MouseKind::Drag && session.is_selecting_text() {
@@ -298,6 +298,7 @@ fn cursor_style(mode: Mode) -> SetCursorStyle {
         | Mode::OperatorPending
         | Mode::ProjectTree
         | Mode::CommitFiles
+        | Mode::CommitDiff
         | Mode::DiffView
         | Mode::MergeView
         | Mode::GitPanel

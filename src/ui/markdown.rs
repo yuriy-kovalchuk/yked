@@ -18,7 +18,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use super::diff::code_line;
 use super::theme;
-use crate::editor::PageLink;
+use crate::editor::{CodeBlock, PageLink};
 use crate::syntax;
 use crate::text::Buffer;
 
@@ -72,6 +72,7 @@ pub struct Rendered {
     /// For each line, the line of the Markdown text it comes from.
     pub sources: Vec<usize>,
     pub links: Vec<PageLink>,
+    pub code_blocks: Vec<CodeBlock>,
     /// Each heading's anchor, as links name it (`#getting-started`), and its line.
     pub anchors: Vec<(String, usize)>,
     /// The images the terminal can show, where on the page they go and how big in cells.
@@ -104,7 +105,8 @@ type Piece = (Span<'static>, Option<String>);
 
 thread_local! {
     /// Each previewed file's page as last rendered, with the buffer revision and width it was
-    /// rendered for: a long file takes a while, and the page only changes with those.
+    /// rendered for: a long file takes a while, and the page only changes with those (and the
+    /// theme).
     static PAGES: RefCell<PageCache> = RefCell::default();
 }
 
@@ -121,6 +123,8 @@ struct PageCache {
 struct PageEntry {
     revision: usize,
     width: usize,
+    /// The theme its colours are from.
+    theme: &'static str,
     /// The cell size its images were measured in.
     cell: (u32, u32),
     /// When it was last drawn; the lowest is evicted when the cache is full.
@@ -128,16 +132,18 @@ struct PageEntry {
     page: Page,
 }
 
-/// `buffer`'s page at `width` columns, rendered again only when the text, width or cell size
-/// changed; images the terminal can show, confined to the project at `root`.
+/// `buffer`'s page at `width` columns, rendered again only when the text, width, theme or cell
+/// size changed; images the terminal can show, confined to the project at `root`.
 pub fn page(buffer: &Buffer, width: usize, root: Option<&Path>) -> Page {
     let path = buffer.path().map(Path::to_path_buf).unwrap_or_default();
     let revision = buffer.revision();
     let cell = crate::graphics::cell_size::get();
+    let theme = theme::active().name;
     PAGES.with_borrow_mut(|cache| {
         if let Some(entry) = cache.pages.get_mut(&path)
             && entry.revision == revision
             && entry.width == width
+            && entry.theme == theme
             && entry.cell == cell
         {
             cache.stamp += 1;
@@ -158,6 +164,7 @@ pub fn page(buffer: &Buffer, width: usize, root: Option<&Path>) -> Page {
             PageEntry {
                 revision,
                 width,
+                theme,
                 cell,
                 stamp: cache.stamp,
                 page: Rc::clone(&page),
@@ -1054,16 +1061,23 @@ impl Renderer<'_> {
         let highlights = syntax::highlight_code(&language, &code);
         let width = self.room().saturating_sub(1).max(1);
         let more = code_block_style().patch(quiet_style());
+        let first = self.page.lines.len();
+        let mut rows = Vec::new();
         for (index, text) in code.lines().enumerate() {
             let colours = highlights.get(index).map_or(&[][..], Vec::as_slice);
             // wide enough for every char (a tab is at most 8 columns); its padding goes
             let room = text.chars().count() * 8 + 1;
-            let mut spans = code_line(text, colours, code_block_style(), &[], room).spans;
+            let mut spans = code_line(text, colours, code_block_style(), &[], 0, room).spans;
             spans.pop();
+            // nor the cell the line break is drawn as
+            if let Some(last) = spans.last_mut() {
+                last.content.to_mut().pop();
+            }
             self.block_source = self.code_start + index;
             for (part, piece) in cut(&spans, width).into_iter().enumerate() {
                 let lead = if part == 0 { " " } else { "↪" };
                 let mut line = vec![Span::styled(lead, more)];
+                let length: usize = piece.iter().map(|span| span.content.chars().count()).sum();
                 let mut padding = width - piece.iter().map(Span::width).sum::<usize>();
                 line.extend(piece);
                 let label = (index == 0 && part == 0 && !language.is_empty())
@@ -1074,9 +1088,20 @@ impl Renderer<'_> {
                 }
                 line.push(Span::styled(" ".repeat(padding), code_block_style()));
                 line.extend(label.map(|label| Span::styled(label, more)));
+                let drawn: usize = line.iter().map(|span| span.content.chars().count()).sum();
                 self.emit(plain(line));
+                // the quote bars and the list's indent come before the block's own margin
+                let row = self.page.lines.last().map_or(0, |line| {
+                    line.spans
+                        .iter()
+                        .map(|span| span.content.chars().count())
+                        .sum()
+                });
+                let start = row - drawn + 1;
+                rows.push((index, start..start + length));
             }
         }
+        self.page.code_blocks.push(CodeBlock { first, rows, code });
         self.blank();
     }
 
@@ -1939,5 +1964,17 @@ mod tests {
                 "   │ three four"
             ]
         );
+    }
+
+    #[test]
+    fn another_theme_renders_the_page_again() {
+        let dir = crate::testing::TempDir::new("markdown-theme");
+        let path = dir.join("a.md");
+        std::fs::write(&path, "# Title\n").unwrap();
+        let buffer = Buffer::open(&path).unwrap();
+        let before = page(&buffer, 40, None);
+        assert!(Rc::ptr_eq(&before, &page(&buffer, 40, None)));
+        theme::set(theme::named_or_default("nord"));
+        assert!(!Rc::ptr_eq(&before, &page(&buffer, 40, None)));
     }
 }

@@ -1,16 +1,26 @@
-//! The Find in Files popup: the query with its Cc / W / .* toggles, the
-//! matching lines (file and line number on the right), and a preview of the selected match.
+//! The Replace in Files popup: the query with its Cc / W / .* toggles, the replacement, the
+//! matching lines (file and line number on the right), the selected match's line before and
+//! after, and the
+//! popup's keys along the bottom.
 
 use ratatui::Frame;
+use ratatui::crossterm::event::KeyCode;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
+use super::conflicts::Drawn;
+use super::diff::{added_style, code_line, removed_style};
+use super::search::{
+    ClickableKey, NOTHING, PREVIEW_MIN_HEIGHT, ROOMY_HEIGHT, TOGGLES, accent_style, other_scope,
+    render_clickable_keys, render_nothing, render_question, tab_style,
+};
 use super::theme;
 use super::theme::{border_style, dim_hint_style as hint_style};
 use super::{Found, line_styles, scrolled_to, search_match_style, selection_style, visible_line};
-use crate::find_in_files::{Field, FindInFiles, TextMatch};
+use crate::find_in_files::{Field, FindInFiles, Options, Preview, TextMatch};
+use crate::input::Key;
 use crate::popup::QueryInput;
 use crate::text::Position;
 use crate::text::counted;
@@ -28,75 +38,94 @@ fn toggle_on_style() -> Style {
 fn match_line_style() -> Style {
     Style::new().bg(theme::active().dim_row_background)
 }
-fn key_style() -> Style {
-    Style::new()
-        .fg(theme::active().function)
-        .add_modifier(Modifier::BOLD)
-}
-fn tip_style() -> Style {
-    Style::new().fg(theme::active().text_dim)
-}
-fn tips_title_style() -> Style {
-    Style::new()
-        .fg(theme::active().keyword)
-        .add_modifier(Modifier::BOLD)
-}
+/// Chars shown after a match that is brought into view.
+const MATCH_CONTEXT: usize = 8;
 const SEARCH_ICON: &str = "\u{f002}";
 
-/// Draws the popup over `screen`; returns the area of its result rows and the first shown.
-pub fn render(frame: &mut Frame, find: &FindInFiles, screen: Rect) -> (Rect, usize) {
+/// Draws the popup over `screen`; returns where its result rows and its keys are.
+pub fn render(frame: &mut Frame, find: &FindInFiles, screen: Rect) -> Drawn {
     let area = popup_area(screen);
-    let inner = super::popup_frame(
-        frame,
-        area,
-        if find.replacement().is_some() {
-            " Replace in Files "
-        } else {
-            " Find in Files "
-        },
-    );
-    let replace_rows = u16::from(find.replacement().is_some());
-    let rest = inner.height.saturating_sub(4 + replace_rows);
-    let [header, input, replace, rule, results, file_rule, preview] = Layout::vertical([
+    let inner = super::popup_frame(frame, area, "");
+    let gap = u16::from(inner.height >= ROOMY_HEIGHT);
+    let [title, _, query, replacement, rule, body, footer] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Length(gap),
         Constraint::Length(1),
         Constraint::Length(1),
-        Constraint::Length(replace_rows),
         Constraint::Length(1),
-        Constraint::Length(rest / 2),
+        Constraint::Fill(1),
+        Constraint::Length(1),
+    ])
+    .areas(inner);
+    let tab = Span::styled(" Replace in Files ", tab_style());
+    let room = usize::from(title.width).saturating_sub(tab.width() + 2);
+    frame.render_widget(Paragraph::new(Line::from(vec![Span::raw(" "), tab])), title);
+    frame.render_widget(Paragraph::new(scope_and_toggles(find, room)), title);
+    render_inputs(frame, find, query, replacement);
+    super::search::render_rule(frame, rule);
+    let keys = if find.is_confirming {
+        let answers = [
+            ("Enter", "replace", Key::plain(KeyCode::Enter)),
+            ("Esc", "keep them", Key::plain(KeyCode::Esc)),
+        ];
+        let question = format!("Replace {}?", matches_in_files(find));
+        render_question(frame, &question, &answers, footer)
+    } else {
+        render_clickable_keys(frame, &hints(find), footer)
+    };
+    if find.matches().is_empty() {
+        let is_done = !find.query().is_empty() && find.error().is_none() && !find.is_searching();
+        if is_done {
+            render_nothing(frame, NOTHING, "There is nothing to replace", body);
+        }
+        return ((body, 0), keys);
+    }
+    if body.height < PREVIEW_MIN_HEIGHT {
+        return ((body, render_results(frame, find, body)), keys);
+    }
+    let [results, file_rule, code] = Layout::vertical([
+        Constraint::Length(body.height / 2),
         Constraint::Length(1),
         Constraint::Fill(1),
     ])
-    .areas(inner);
+    .areas(body);
+    let top = render_results(frame, find, results);
+    render_match(frame, find, file_rule, code);
+    ((results, top), keys)
+}
 
-    render_header(frame, find, header);
-    render_input(frame, find, input, replace);
-    frame.render_widget(
-        Paragraph::new("─".repeat(rule.width.into())).style(border_style()),
-        rule,
-    );
-    if shows_tips(find) {
-        // nothing to list or preview yet: the tips take both places
-        let both = Rect::new(
-            results.x,
-            results.y,
-            results.width,
-            preview.bottom() - results.y,
-        );
-        render_tips(frame, find, both);
-        return (results, 0);
+fn hints(find: &FindInFiles) -> Vec<ClickableKey> {
+    let mut keys = vec![
+        ("Tab", "field", Key::plain(KeyCode::Tab)),
+        ("Ctrl+R", "replace", Key::ctrl('r')),
+        ("Ctrl+A", "all", Key::ctrl('a')),
+        ("Enter", "open", Key::plain(KeyCode::Enter)),
+    ];
+    if let Some(scope) = other_scope(find) {
+        keys.push(("Ctrl+D", scope, Key::ctrl('d')));
     }
-    let shown = render_results(frame, find, results);
+    for ((name, does), key) in TOGGLES.into_iter().zip(['t', 'e', 'g']) {
+        keys.push((name, does, Key::ctrl(key)));
+    }
+    keys.push(("Esc", "close", Key::plain(KeyCode::Esc)));
+    keys
+}
+
+/// The selected match's path on `rule`, and the code around it in `area`.
+pub(super) fn render_match(frame: &mut Frame, find: &FindInFiles, rule: Rect, area: Rect) {
     let path = find
         .selected_match()
         .map_or("", |found| found.relative.as_str());
     let label = format!("─ {path} ");
     let line = format!(
         "{label}{}",
-        "─".repeat(usize::from(file_rule.width).saturating_sub(label.chars().count()))
+        "─".repeat(usize::from(rule.width).saturating_sub(label.chars().count()))
     );
-    frame.render_widget(Paragraph::new(line).style(border_style()), file_rule);
-    render_preview(frame, find, preview);
-    (results, shown)
+    frame.render_widget(Paragraph::new(line).style(border_style()), rule);
+    if let (Some(found), Some(preview)) = (find.selected_match(), find.preview()) {
+        let after = find.replaced_selection();
+        render_code(frame, &preview, Some(found), after.as_deref(), area);
+    }
 }
 
 /// Most of the screen.
@@ -106,109 +135,105 @@ fn popup_area(screen: Rect) -> Rect {
     super::popup_area(screen, width, height, |free| free / 2)
 }
 
-fn render_header(frame: &mut Frame, find: &FindInFiles, area: Rect) {
-    let options = find.options();
-    let toggle = |label: &'static str, is_on: bool| {
-        let style = if is_on {
-            toggle_on_style()
-        } else {
-            hint_style()
-        };
-        Span::styled(format!(" {label} "), style)
+/// A toggle's name, lit while it is on.
+fn chip(label: &str, is_on: bool) -> Span<'static> {
+    let style = if is_on {
+        toggle_on_style()
+    } else {
+        hint_style()
     };
-    let toggles = Line::from(vec![
-        toggle("Cc", options.match_case),
-        Span::raw(" "),
-        toggle("W", options.whole_words),
-        Span::raw(" "),
-        toggle(".*", options.regex),
-        Span::raw(" "),
-    ])
-    .right_aligned();
-    // the scope, as "In Project | Directory" chips; Ctrl+D switches
-    let directory = find.directory_scope();
-    let mut scope = vec![Span::raw(" "), toggle("In Project", directory.is_none())];
-    if find.has_directory() {
-        let kind = if find.scope_is_file() {
-            "File"
-        } else {
-            "Directory"
-        };
-        let label = directory.map_or_else(|| kind.to_string(), |path| format!("{kind}: {path}"));
-        let style = if find.directory_scope().is_some() {
-            toggle_on_style()
-        } else {
-            hint_style()
-        };
-        scope.push(Span::raw(" "));
-        scope.push(Span::styled(format!(" {label} "), style));
-        scope.push(Span::styled("  Ctrl+D", hint_style()));
-    }
-    frame.render_widget(Paragraph::new(Line::from(scope)), area);
-    frame.render_widget(Paragraph::new(toggles), area);
+    Span::styled(format!(" {label} "), style)
 }
 
-/// The query, and in Replace in Files the replacement below it; the cursor goes to the one
-/// keys reach.
-fn render_input(frame: &mut Frame, find: &FindInFiles, area: Rect, replace_area: Rect) {
-    let prompt = format!(" {SEARCH_ICON} ");
-    let field = find.field();
-    // the query line, the window keeping the cursor in sight while the query is the field
-    let (shown_prompt, shown_text, column) = super::input_window(
-        usize::from(area.width),
-        &prompt,
-        find.query(),
-        if field == Field::Query {
-            find.cursor()
+/// The search's scope (while it isn't the whole project, cut at its start to `room`) and its
+/// Cc / W / .* toggles, at the right edge.
+pub(super) fn scope_and_toggles(find: &FindInFiles, room: usize) -> Line<'static> {
+    let mut line = toggles(find.options());
+    if let Some(scope) = find.directory_scope() {
+        // the project's own top folder has no name relative to it
+        let scope = if scope.is_empty() { "./".into() } else { scope };
+        // the chip's two spaces and the one after it
+        let room = room.saturating_sub(line.width() + 3);
+        let length = scope.chars().count();
+        let shown: String = if length > room {
+            let end = scope.chars().skip(length + 1 - room.max(1));
+            std::iter::once('…').chain(end).collect()
         } else {
-            0
-        },
-    );
-    frame.render_widget(
-        Paragraph::new(Line::from(vec![
-            Span::styled(shown_prompt, hint_style()),
-            Span::raw(shown_text),
-        ])),
-        area,
-    );
-    frame.render_widget(
-        Paragraph::new(Line::from(status(find)).right_aligned()),
-        area,
-    );
-    let (mut row, mut cursor_column) = (area, column);
-    if let Some(replacement) = find.replacement() {
-        let (shown_prefix, shown_replacement, column) = super::input_window(
-            usize::from(replace_area.width),
-            " ↳ ",
+            scope
+        };
+        line.spans
+            .splice(0..0, [chip(&shown, true), Span::raw(" ")]);
+    }
+    line
+}
+
+/// The Cc / W / .* toggles, at the right edge.
+fn toggles(options: Options) -> Line<'static> {
+    Line::from(vec![
+        chip("Cc", options.match_case),
+        Span::raw(" "),
+        chip("W", options.whole_words),
+        Span::raw(" "),
+        chip(".*", options.regex),
+        Span::raw(" "),
+    ])
+    .right_aligned()
+}
+
+/// The query with what it found, and the replacement below it; the cursor goes to the one
+/// keys reach.
+fn render_inputs(frame: &mut Frame, find: &FindInFiles, query: Rect, replacement: Rect) {
+    let fields = [
+        (
+            Field::Query,
+            SEARCH_ICON,
+            find.query(),
+            "Type text to find",
+            query,
+        ),
+        (
+            Field::Replacement,
+            "↳",
+            find.replacement().unwrap_or_default(),
+            "Type what to put in its place",
             replacement,
-            if field == Field::Replacement {
-                find.cursor()
-            } else {
-                0
-            },
-        );
-        let room =
-            usize::from(replace_area.width).saturating_sub(4 + shown_replacement.chars().count());
-        frame.render_widget(
-            Paragraph::new(Line::from(vec![
-                Span::styled(shown_prefix, hint_style()),
-                Span::raw(shown_replacement),
-            ])),
-            replace_area,
-        );
-        let hint = "Tab field   Ctrl+R replace   Ctrl+A replace all ";
-        if hint.chars().count() <= room {
-            frame.render_widget(
-                Paragraph::new(Line::styled(hint, hint_style()).right_aligned()),
-                replace_area,
-            );
-        }
-        if field == Field::Replacement {
-            row = replace_area;
-            cursor_column = column;
+        ),
+    ];
+    for (field, icon, text, hint, area) in fields {
+        let has_keys = find.field() == field;
+        // the window keeps the cursor in sight
+        let cursor = if has_keys { find.cursor() } else { 0 };
+        let prompt = format!("  {icon} ");
+        let (prompt, shown, column) =
+            super::input_window(usize::from(area.width), &prompt, text, cursor);
+        let style = if has_keys {
+            accent_style()
+        } else {
+            hint_style()
+        };
+        let text = if text.is_empty() {
+            Span::styled(hint, hint_style())
+        } else {
+            Span::raw(shown)
+        };
+        let line = Line::from(vec![Span::styled(prompt, style), text]);
+        frame.render_widget(Paragraph::new(line), area);
+        if has_keys {
+            frame.set_cursor_position((area.x + column, area.y));
         }
     }
-    frame.set_cursor_position((row.x + cursor_column, row.y));
+    let found = Line::from(status(find)).right_aligned();
+    frame.render_widget(Paragraph::new(found), query);
+}
+
+/// `12 matches in 3 files`.
+fn matches_in_files(find: &FindInFiles) -> String {
+    let count = find.matches().len();
+    format!(
+        "{count} match{} in {}",
+        if count == 1 { "" } else { "es" },
+        counted(find.files_with_matches(), "file")
+    )
 }
 
 /// "Searching…", "12 matches in 3 files", or why the pattern is wrong.
@@ -220,112 +245,9 @@ pub(super) fn status(find: &FindInFiles) -> Span<'static> {
     } else if find.query().is_empty() {
         Span::raw("")
     } else {
-        let files = find.files_with_matches();
-        let count = find.matches().len();
-        let label = format!(
-            "{count} match{} in {} ",
-            if count == 1 { "" } else { "es" },
-            counted(files, "file")
-        );
+        let label = format!("{} ", matches_in_files(find));
         Span::styled(label, hint_style())
     }
-}
-
-/// Whether the results' place shows the tips: before anything is typed, or while the
-/// pattern is wrong.
-pub(super) fn shows_tips(find: &FindInFiles) -> bool {
-    find.query().is_empty() || find.error().is_some()
-}
-
-/// How the search can be changed: each toggle with its key and whether it is on, regex
-/// examples and, in Replace in Files, how replacing works.
-pub(super) fn render_tips(frame: &mut Frame, find: &FindInFiles, area: Rect) {
-    let options = find.options();
-    let toggle = |key: &'static str, label: &'static str, is_on: bool, what: &'static str| {
-        let style = if is_on {
-            toggle_on_style()
-        } else {
-            hint_style()
-        };
-        let state = if is_on { "on " } else { "off" };
-        Line::from(vec![
-            Span::styled(format!("  {key:<8}"), key_style()),
-            Span::styled(format!(" {label:<2} "), style),
-            Span::styled(format!(" {state}  "), hint_style()),
-            Span::styled(what, tip_style()),
-        ])
-    };
-    let mut lines = vec![
-        Line::styled(" Tips", tips_title_style()),
-        toggle(
-            "Ctrl+T",
-            "Cc",
-            options.match_case,
-            "match case; off: lowercase ignores case, a capital makes it exact",
-        ),
-        toggle(
-            "Ctrl+E",
-            "W",
-            options.whole_words,
-            "whole words: id finds `let id`, not idle or uid",
-        ),
-        toggle(
-            "Ctrl+G",
-            ".*",
-            options.regex,
-            "regex; off, everything is searched as typed (a.b( finds just that)",
-        ),
-    ];
-    if find.has_directory() {
-        lines.push(Line::from(vec![
-            Span::styled(format!("  {:<8}", "Ctrl+D"), key_style()),
-            Span::styled(
-                "          the whole project or only this file's folder",
-                tip_style(),
-            ),
-        ]));
-    }
-    let filter = find.filter();
-    lines.extend([
-        toggle(
-            "H",
-            "",
-            filter.shows_hidden,
-            "hidden files (.env, .config/); H / I in the Project tree",
-        ),
-        toggle(
-            "I",
-            "",
-            filter.shows_ignored,
-            "files git ignores (target/, *.log)",
-        ),
-    ]);
-    let example = |text: &'static str| Line::styled(text, tip_style());
-    lines.extend([
-        Line::raw(""),
-        Line::styled(
-            " Regex examples (Rust syntax; no lookarounds or \\1)",
-            tips_title_style(),
-        ),
-        example(r"  fn \w+         a function name       ^\s*//          a line that is a comment"),
-        example(r"  colou?r        color or colour       \d{3,}          three digits or more"),
-        example(r"  (foo|bar)Id    fooId or barId        \.unwrap\(\)    every .unwrap()"),
-    ]);
-    if find.replacement().is_some() {
-        lines.extend([
-            Line::raw(""),
-            Line::styled(" Replacing", tips_title_style()),
-            example(
-                "  Tab moves to the replacement; Ctrl+R replaces the selected match, Ctrl+A all.",
-            ),
-            example(
-                "  With regex: $1 $2 the groups, ${name}, $0 the whole match, $$ a dollar sign.",
-            ),
-            example(r"  search (\w+)=(\w+)  replace $2=$1  turns a=b into b=a"),
-            example("  Write ${1}x, not $1x, when a letter, digit or _ follows the group."),
-        ]);
-    }
-    frame.render_widget(Paragraph::new(lines), area);
 }
 
 /// The result rows; returns the first one shown.
@@ -364,9 +286,16 @@ fn result_line(found: &TextMatch, width: usize) -> Line<'static> {
         .count()
         .min(found.start);
     let room = width.saturating_sub(location.chars().count() + 1);
+    // a match past the room is brought into it, with a little of what follows
+    let end = (found.end + MATCH_CONTEXT).min(chars.len());
+    let from = (end + 2).saturating_sub(room).max(indent).min(found.start);
     let mut spans = vec![Span::raw(" ")];
     let mut used = 1;
-    for (index, &c) in chars.iter().enumerate().skip(indent) {
+    if from > indent {
+        spans.push(Span::styled("…", hint_style()));
+        used += 1;
+    }
+    for (index, &c) in chars.iter().enumerate().skip(from) {
         if used >= room {
             break;
         }
@@ -386,42 +315,60 @@ fn result_line(found: &TextMatch, width: usize) -> Line<'static> {
     Line::from(spans)
 }
 
-/// The code around the selected match, as the editor draws it, the match's line marked.
-fn render_preview(frame: &mut Frame, find: &FindInFiles, area: Rect) {
-    let (Some(found), Some(preview)) = (find.selected_match(), find.preview()) else {
-        return;
-    };
+/// A file's code as the editor draws it: around `found`, whose line is marked, or from its top.
+/// With `after`, that line is shown as going and `after` as coming in its place.
+pub(super) fn render_code(
+    frame: &mut Frame,
+    preview: &Preview,
+    found: Option<&TextMatch>,
+    after: Option<&str>,
+    area: Rect,
+) {
     let buffer = &preview.buffer;
     let height: usize = area.height.into();
-    let top = found.line.saturating_sub(height / 2);
+    let top = found.map_or(0, |found| found.line.saturating_sub(height / 2));
     let visible = top..buffer.line_count().min(top + height);
     let highlights = preview.syntax.as_ref().map_or_else(Vec::new, |syntax| {
         syntax.highlights(buffer, visible.clone())
     });
-    let matched = [(
-        Position::new(found.line, found.start),
-        Position::new(found.line, found.end),
-    )];
+    let matched: Vec<_> = found
+        .map(|found| {
+            let at = |col| Position::new(found.line, col);
+            (at(found.start), at(found.end))
+        })
+        .into_iter()
+        .collect();
     let marks = Found {
         matches: &matched,
         current: None,
     };
-    let gutter = buffer.line_count().to_string().len() + 2;
+    let gutter = buffer.line_count().to_string().len() + 3;
     let text_width = usize::from(area.width).saturating_sub(gutter);
+    let number = |line: usize, sign: &str| {
+        let number = format!("{:>width$} {sign} ", line + 1, width = gutter - 3);
+        Span::styled(number, hint_style())
+    };
     let lines: Vec<Line> = visible
-        .map(|line| {
+        .flat_map(|line| {
+            let is_found = found.is_some_and(|found| found.line == line);
+            let after = after.filter(|_| is_found);
             let styles = line_styles(line, buffer.line_len(line), &highlights, &marks, None);
-            let mut spans = vec![Span::styled(
-                format!("{:>width$}  ", line + 1, width = gutter - 2),
-                hint_style(),
-            )];
+            let mut spans = vec![number(line, if after.is_some() { "-" } else { " " })];
             spans.extend(visible_line(buffer.line(line), 0, text_width, &styles).spans);
-            let shown = Line::from(spans);
-            if line == found.line {
-                shown.patch_style(match_line_style())
-            } else {
-                shown
+            let mut shown = Line::from(spans);
+            if after.is_some() {
+                shown.push_span(" ".repeat(usize::from(area.width).saturating_sub(shown.width())));
+                shown = shown.patch_style(removed_style());
+            } else if is_found {
+                shown = shown.patch_style(match_line_style());
             }
+            let after = after.map(|text| {
+                let mut new = code_line(text, &[], added_style(), &[], 0, text_width);
+                new.spans
+                    .insert(0, number(line, "+").patch_style(added_style()));
+                new
+            });
+            std::iter::once(shown).chain(after)
         })
         .collect();
     frame.render_widget(Paragraph::new(lines), area);
@@ -457,5 +404,29 @@ mod tests {
             .map(|span| span.content.as_ref())
             .collect();
         assert_eq!(marked, "sum");
+    }
+
+    #[test]
+    fn a_match_far_along_its_line_is_brought_into_view() {
+        let text = format!("    {} needle and more text after it", "word ".repeat(20));
+        let start = text.find("needle").unwrap();
+        let found = TextMatch {
+            path: "/p/a.rs".into(),
+            relative: "a.rs".to_string(),
+            line: 0,
+            start,
+            end: start + 6,
+            text,
+        };
+        let line = result_line(&found, 40);
+        let marked: String = line
+            .spans
+            .iter()
+            .filter(|span| span.style == search_match_style())
+            .map(|span| span.content.as_ref())
+            .collect();
+        assert_eq!(marked, "needle");
+        assert!(line.to_string().starts_with(" …"), "{line}");
+        assert_eq!(line.width(), 40);
     }
 }

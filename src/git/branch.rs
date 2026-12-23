@@ -1,6 +1,7 @@
 //! Branches through the installed `git`: listing them, and the branch operations
 //! (checkout, Smart Checkout, new, rename, delete, merge, rebase).
 
+use std::collections::HashMap;
 use std::path::Path;
 
 use super::{revision, run};
@@ -17,9 +18,19 @@ pub struct Branch {
     /// Commits to send to it, and to take from it.
     pub ahead: usize,
     pub behind: usize,
+    /// Whether the remote branch it follows no longer exists.
+    pub is_gone: bool,
+    /// How long ago its last commit was made: `3 days ago`.
+    pub age: String,
 }
 
 impl Branch {
+    /// Its full name, which no tag or other branch shares.
+    pub fn reference(&self) -> String {
+        let kind = if self.is_remote { "remotes" } else { "heads" };
+        format!("refs/{kind}/{}", self.name)
+    }
+
     /// ` ↑1 ↓2`: what pushing and pulling would do; empty when in step or following nothing.
     pub fn counts(&self) -> String {
         if self.upstream.is_empty() {
@@ -84,14 +95,15 @@ impl BranchError {
 
 type Done = Result<(), BranchError>;
 
-/// Every local branch, then every remote one, each by name.
+/// The local branches, the current one first, then the remote ones; of each, those worked on
+/// last come first.
 pub fn branches(root: &Path) -> Result<Vec<Branch>, BranchError> {
-    let format =
-        "%(refname)%00%(refname:short)%00%(upstream:short)%00%(upstream:track,nobracket)%00%(HEAD)";
+    let format = "%(refname)%00%(refname:short)%00%(upstream:short)%00%(upstream:track,nobracket)%00%(HEAD)%00%(committerdate:relative)";
     let output = run(
         root,
         &[
             "for-each-ref",
+            "--sort=-committerdate",
             &format!("--format={format}"),
             "refs/heads",
             "refs/remotes",
@@ -102,7 +114,7 @@ pub fn branches(root: &Path) -> Result<Vec<Branch>, BranchError> {
         .lines()
         .filter_map(|line| {
             let fields: Vec<&str> = line.split('\0').collect();
-            let [reference, name, upstream, track, head] = fields[..] else {
+            let [reference, name, upstream, track, head, age] = fields[..] else {
                 return None;
             };
             // `origin/HEAD` only points at another remote branch
@@ -116,11 +128,97 @@ pub fn branches(root: &Path) -> Result<Vec<Branch>, BranchError> {
                 upstream: upstream.to_string(),
                 ahead: tracked(track, "ahead"),
                 behind: tracked(track, "behind"),
+                is_gone: track == "gone",
+                age: short_age(age),
             })
         })
         .collect();
-    branches.sort_by_key(|branch| branch.is_remote);
+    branches.sort_by_key(|branch| (branch.is_remote, !branch.is_current));
     Ok(branches)
+}
+
+/// `1 year, 2 months ago` as `1 year ago`: enough to tell branches apart.
+pub(super) fn short_age(age: &str) -> String {
+    match age.split_once(',') {
+        Some((most, _)) => format!("{most} ago"),
+        None => age.to_string(),
+    }
+}
+
+/// How far every branch is from the one the others start from.
+#[derive(Debug, Default)]
+pub struct Comparison {
+    /// That branch's full name.
+    pub base: String,
+    /// By full name: the commits only the branch has, and those only the base has.
+    pub counts: HashMap<String, (usize, usize)>,
+}
+
+/// Compares every branch with the base: the remote's default branch, else `main` or `master`,
+/// else the current one. Slow in a long history.
+pub fn compare(root: &Path) -> Option<Comparison> {
+    let text = |args: &[&str]| {
+        let output = run(root, args).ok()?;
+        Some(String::from_utf8_lossy(&output).trim().to_string())
+    };
+    let default = text(&["symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"]);
+    let mut bases = Vec::new();
+    if let Some(remote) = default {
+        // the local copy first: it is what branches are merged into here
+        bases.push(remote.replacen("refs/remotes/origin/", "refs/heads/", 1));
+        bases.push(remote);
+    }
+    bases.extend(["refs/heads/main", "refs/heads/master"].map(str::to_string));
+    bases.extend(text(&["symbolic-ref", "--quiet", "HEAD"]));
+    let base = bases
+        .into_iter()
+        .find(|name| run(root, &["show-ref", "--verify", "--quiet", name]).is_ok())?;
+    let counts = counts_at_once(root, &base).or_else(|| counts_one_by_one(root, &base))?;
+    Some(Comparison { base, counts })
+}
+
+type Counts = HashMap<String, (usize, usize)>;
+
+fn counts_at_once(root: &Path, base: &str) -> Option<Counts> {
+    let format = format!("--format=%(refname)%00%(ahead-behind:{base})");
+    let listed = run(
+        root,
+        &["for-each-ref", &format, "refs/heads", "refs/remotes"],
+    )
+    .ok()?;
+    let listed = String::from_utf8_lossy(&listed);
+    let counts = listed.lines().filter_map(|line| {
+        let (name, counts) = line.split_once('\0')?;
+        let (ahead, behind) = counts.split_once(' ')?;
+        Some((
+            name.to_string(),
+            (ahead.parse().ok()?, behind.parse().ok()?),
+        ))
+    });
+    Some(counts.collect())
+}
+
+/// The same for a git older than 2.41, which can't tell in one go.
+fn counts_one_by_one(root: &Path, base: &str) -> Option<Counts> {
+    let names = [
+        "for-each-ref",
+        "--format=%(refname)",
+        "refs/heads",
+        "refs/remotes",
+    ];
+    let names = run(root, &names).ok()?;
+    let names = String::from_utf8_lossy(&names);
+    let counts = names.lines().filter_map(|name| {
+        let range = format!("{base}...{name}");
+        let counts = run(root, &["rev-list", "--left-right", "--count", &range]).ok()?;
+        let counts = String::from_utf8_lossy(&counts);
+        let (behind, ahead) = counts.trim().split_once('\t')?;
+        Some((
+            name.to_string(),
+            (ahead.parse().ok()?, behind.parse().ok()?),
+        ))
+    });
+    Some(counts.collect())
 }
 
 /// Checks out `branch`; a remote one gets a local branch of the same name following it.
@@ -338,7 +436,7 @@ mod tests {
         std::fs::write(dir.join("b.txt"), "b\n").unwrap();
         std::fs::write(dir.join("a.txt"), "1\n2\nmine\n").unwrap();
         smart_checkout(&dir, &other).unwrap();
-        assert_eq!(names(&dir)[1], ("other".into(), true));
+        assert_eq!(names(&dir)[0], ("other".into(), true));
         assert_eq!(
             std::fs::read_to_string(dir.join("a.txt")).unwrap(),
             "1\n2\nmine\n"
@@ -375,6 +473,8 @@ mod tests {
             upstream: upstream.into(),
             ahead: tracked(track, "ahead"),
             behind: tracked(track, "behind"),
+            is_gone: false,
+            age: String::new(),
         };
         assert_eq!(following("", "").upstream_label(), "", "follows nothing");
         assert_eq!(following("origin/main", "").counts(), "", "in step");
@@ -390,7 +490,73 @@ mod tests {
             upstream: String::new(),
             ahead: 0,
             behind: 0,
+            is_gone: false,
+            age: String::new(),
         };
         assert_eq!(local_name(&remote), "feature/x");
+    }
+
+    #[test]
+    fn the_current_branch_comes_first_then_those_worked_on_last() {
+        let dir = crate::testing::git_repository("branch-order", &[("a.txt", "a\n")]);
+        for (name, date) in [
+            ("old", "2001-01-01"),
+            ("newer", "2020-01-01"),
+            ("mid", "2010-01-01"),
+        ] {
+            run(&dir, &["checkout", "-q", "-b", name, "main"]).unwrap();
+            let text = format!("{name}\n");
+            std::fs::write(dir.join("a.txt"), text).unwrap();
+            run(&dir, &["add", "a.txt"]).unwrap();
+            let status = std::process::Command::new("git")
+                .current_dir(dir.path())
+                .env("GIT_COMMITTER_DATE", format!("{date}T12:00:00"))
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+                .args(["-c", "commit.gpgsign=false", "commit", "-q", "-m", name])
+                .status();
+            assert!(status.unwrap().success());
+        }
+        run(&dir, &["checkout", "-q", "old"]).unwrap();
+        let listed = branches(&dir).unwrap();
+        let names: Vec<&str> = listed.iter().map(|branch| branch.name.as_str()).collect();
+        assert_eq!(names, ["old", "main", "newer", "mid"]);
+        assert!(listed[0].age.ends_with("years ago"), "{}", listed[0].age);
+        assert_eq!(short_age("1 year, 2 months ago"), "1 year ago");
+        assert_eq!(short_age("3 days ago"), "3 days ago");
+    }
+
+    #[test]
+    fn branches_are_compared_with_the_one_they_start_from() {
+        let (dir, _) = crate::testing::git_repository_with_remote("branch-compare");
+        new_branch(&dir, "work", "main").unwrap();
+        std::fs::write(dir.join("a.txt"), "work\n").unwrap();
+        commit_all(&dir, "work");
+        new_branch(&dir, "old", "main").unwrap();
+        checkout(&dir, &local(&dir, "main")).unwrap();
+        std::fs::write(dir.join("b.txt"), "main\n").unwrap();
+        commit_all(&dir, "main moves on");
+
+        let compared = compare(&dir).unwrap();
+        assert_eq!(compared.base, "refs/heads/main");
+        assert_eq!(compared.counts["refs/heads/work"], (1, 1));
+        assert_eq!(compared.counts["refs/heads/old"], (0, 1), "merged");
+        assert_eq!(compared.counts["refs/heads/main"], (0, 0));
+        assert_eq!(compared.counts["refs/remotes/origin/main"], (0, 1));
+        let slowly = counts_one_by_one(&dir, &compared.base).unwrap();
+        for name in [
+            "refs/heads/work",
+            "refs/heads/old",
+            "refs/remotes/origin/main",
+        ] {
+            assert_eq!(slowly[name], compared.counts[name], "{name}");
+        }
+    }
+
+    #[test]
+    fn a_branch_whose_remote_branch_was_deleted_says_so() {
+        let (dir, _) = crate::testing::git_repository_with_remote("branch-gone");
+        assert!(!local(&dir, "main").is_gone);
+        run(&dir, &["update-ref", "-d", "refs/remotes/origin/main"]).unwrap();
+        assert!(local(&dir, "main").is_gone);
     }
 }

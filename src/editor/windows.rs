@@ -391,6 +391,7 @@ impl Editor {
                     doc: blank,
                     view: View::default(),
                 });
+                self.closed_last_tab = true;
             }
         }
         self.check_out();

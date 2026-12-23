@@ -1,67 +1,63 @@
-//! The Commit tool window: the changed files with checkboxes, a message, and
-//! Commit / Amend. It follows the git status; what is ticked stays ticked as status changes.
+//! The Commit window: the message, the changed files and the selected one's diff, a pane each
+//! (`<Tab>`). `<Space>` ticks what goes into the commit: a file, or in the diff a change or a
+//! single line. It follows the git status; what is ticked stays ticked as status changes.
 
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
 
-use crate::git::{self, Change, CommitFile, DiffLine, DiffLineKind, FileStatus, LineId, Status};
+use crate::change_tree::{self, DisplayRow};
+use crate::diff_pane::{DiffPane, Preview};
+use crate::git::{self, Change, CommitFile, DiffLine, FileStatus, LineId, Status};
 use crate::message_box::MessageBox;
-use crate::syntax::{self, LineHighlights};
 use crate::text::counted;
 use crate::text::moved_within;
 
-/// Diff lines kept above a block `]c` jumps to.
-const CHUNK_CONTEXT: usize = 2;
+/// The parts of the window keys go to.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum Pane {
+    #[default]
+    Files,
+    Diff,
+    Message,
+}
+
+/// The lines added and removed, by file.
+type Counts = HashMap<PathBuf, (usize, usize)>;
 
 #[derive(Debug, Default)]
 pub struct CommitPanel {
-    /// Tracked changes first, then unversioned files.
+    /// Tracked changes first, then new files.
     rows: Vec<Change>,
     /// The rows as shown: each group's folders, and the files under them.
     display: Vec<DisplayRow>,
-    /// The display rows before the Unversioned Files group's.
+    /// The display rows before the New files group's.
     tracked_display: usize,
     /// The repository's top folder, to group files under theirs (set by `update`).
-    root: Option<PathBuf>,
-    /// Folder titles closed with `l` / `<CR>`, per group (the same folder can stand in
-    /// both); they stay closed across status updates.
+    root: PathBuf,
+    /// Closed folders, per group (the same folder can stand in both).
     collapsed: HashSet<(bool, PathBuf)>,
     checked: HashSet<PathBuf>,
     /// For a partly ticked file, the changed lines left out of the commit.
     excluded: HashMap<PathBuf, HashSet<LineId>>,
-    /// The changed line of the previewed diff (an index into its lines) that `X` ticks, and
-    /// whose block `x` ticks, after `]c` / `[c` / `J` / `K`.
-    cursor: Option<usize>,
+    /// `<Space>` in the diff ticks a whole change, or a single line after `v`.
+    is_by_line: bool,
     /// Every path seen so far, so only new ones get the default tick.
     known: HashSet<PathBuf>,
+    /// The selected display row.
     selected: usize,
     /// The first row shown; drawing keeps the selection in view.
     pub scroll: Cell<usize>,
     message: MessageBox,
-    is_editing_message: bool,
+    pane: Pane,
     is_amend: bool,
+    /// The last commit's message, as Amend filled it in.
+    amended: Option<String>,
+    counts: Counts,
+    counting: Option<Receiver<Counts>>,
     /// The selected file's diff, shown beside the list.
-    preview: Option<Preview>,
-    /// The first diff line shown; drawing keeps it within the diff.
-    pub preview_top: Cell<usize>,
-}
-
-/// One line of the file list: a folder's title or a file under its folders.
-#[derive(Debug)]
-pub enum DisplayRow {
-    /// A folder holding changed files (or files below it); `path` is its full path (the
-    /// deepest folder of a merged chain), `name` what its title shows.
-    Folder {
-        path: PathBuf,
-        name: String,
-        depth: usize,
-        is_open: bool,
-        /// The files in the folder and below it.
-        count: usize,
-    },
-    /// The file at `rows()[index]`, indented under the folders above it.
-    File { index: usize, depth: usize },
+    pub diff: DiffPane,
 }
 
 impl DisplayRow {
@@ -89,23 +85,7 @@ enum Selection {
     Folder { tracked: bool, path: PathBuf },
 }
 
-/// A folder of the file list: the files directly in it and its subfolders.
-#[derive(Default)]
-struct FolderNode {
-    /// Indices into the panel's rows of the files directly in the folder.
-    files: Vec<usize>,
-    /// Subfolders by their path from the repository root.
-    folders: HashMap<PathBuf, FolderNode>,
-}
-
-impl FolderNode {
-    /// The files in this folder and below it.
-    fn total(&self) -> usize {
-        self.files.len() + self.folders.values().map(FolderNode::total).sum::<usize>()
-    }
-}
-
-/// How much of a changed block goes into the commit: `[x]`, `[-]` or `[ ]`.
+/// How much of a file or folder goes into the commit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tick {
     All,
@@ -113,22 +93,9 @@ pub enum Tick {
     None,
 }
 
-/// What committing one file would record.
-#[derive(Debug)]
-pub struct Preview {
-    pub path: PathBuf,
-    /// The diff's lines, or why there is none (a binary file).
-    pub lines: Result<Vec<DiffLine>, String>,
-    /// Each diff line's syntax colours: removed lines coloured as in the old text, the others
-    /// as in the new one, so each side's strings and comments stay whole.
-    pub highlights: Vec<LineHighlights>,
-    /// How many changed blocks the diff has.
-    pub block_count: usize,
-}
-
 impl CommitPanel {
     /// Takes the files of a new status, keeping ticks and the selection (a file or a folder
-    /// title). New changes are ticked, new unversioned files are not.
+    /// title; the first file at first). Changes are ticked at first, new files are not.
     pub fn update(&mut self, root: &Path, status: &Status) {
         let selected = self.selection();
         let (untracked, tracked): (Vec<&Change>, Vec<&Change>) = status
@@ -144,9 +111,17 @@ impl CommitPanel {
         let paths: HashSet<&PathBuf> = self.rows.iter().map(|change| &change.path).collect();
         self.checked.retain(|path| paths.contains(path));
         self.excluded.retain(|path, _| paths.contains(path));
-        self.root = Some(root.to_path_buf());
+        self.root = root.to_path_buf();
         self.rebuild_display();
-        self.restore_selection(selected);
+        if selected.is_some() {
+            self.restore_selection(selected);
+        } else {
+            let is_file = |row: &DisplayRow| matches!(row, DisplayRow::File { .. });
+            self.selected = self.display.iter().position(is_file).unwrap_or(0);
+        }
+        if self.rows.is_empty() && self.pane == Pane::Diff {
+            self.pane = Pane::Files;
+        }
     }
 
     /// Keeps the selection on the row `key` points at, after `display` was rebuilt.
@@ -172,7 +147,7 @@ impl CommitPanel {
         &self.display
     }
 
-    /// The display rows before the Unversioned Files group's.
+    /// The display rows before the New files group's.
     pub fn tracked_display(&self) -> usize {
         self.tracked_display
     }
@@ -197,71 +172,86 @@ impl CommitPanel {
     fn rebuild_display(&mut self) {
         self.display.clear();
         self.tracked_display = 0;
-        let Some(root) = self.root.clone() else {
-            return;
-        };
         let tracked = self.tracked_count();
-        let tree = folder_tree(&root, &self.rows[..tracked], 0);
-        self.push_group(&root, &tree, Path::new(""), 0, true);
-        self.tracked_display = self.display.len();
-        let tree = folder_tree(&root, &self.rows[tracked..], tracked);
-        self.push_group(&root, &tree, Path::new(""), 0, false);
+        for (is_tracked, range) in [(true, 0..tracked), (false, tracked..self.rows.len())] {
+            let is_closed = |folder: &Path| {
+                let key = (is_tracked, folder.to_path_buf());
+                self.collapsed.contains(&key)
+            };
+            let rows = change_tree::rows(&self.root, &self.rows, range, &is_closed);
+            self.display.extend(rows);
+            if is_tracked {
+                self.tracked_display = self.display.len();
+            }
+        }
     }
 
-    /// The tree's rows: each open folder's title, then its subfolders and its files.
-    /// `prefix` is the folder the node stands in, to name a title from it.
-    fn push_group(
-        &mut self,
-        root: &Path,
-        node: &FolderNode,
-        prefix: &Path,
-        depth: usize,
-        tracked: bool,
-    ) {
-        let mut folders: Vec<(&PathBuf, &FolderNode)> = node.folders.iter().collect();
-        folders.sort_by(|a, b| {
-            let (a, b) = (file_name(a.0), file_name(b.0));
-            a.to_lowercase().cmp(&b.to_lowercase())
-        });
-        for (path, child) in folders {
-            // a folder whose only content is one subfolder merges with it:
-            // one title for the whole chain, at the deepest folder's path
-            let mut deep = child;
-            let mut last = path;
-            while deep.files.is_empty() && deep.folders.len() == 1 {
-                let (only, next) = deep.folders.iter().next().unwrap();
-                last = only;
-                deep = next;
-            }
-            let is_open = !self.collapsed.contains(&(tracked, root.join(last)));
-            self.display.push(DisplayRow::Folder {
-                path: root.join(last),
-                name: last
-                    .strip_prefix(prefix)
-                    .unwrap_or(last)
-                    .to_string_lossy()
-                    .into_owned(),
-                depth,
-                is_open,
-                count: deep.total(),
+    /// Counts each file's added and removed lines on another thread; `poll` takes them in.
+    pub fn count_in_background(&mut self) {
+        let (sender, answer) = mpsc::channel();
+        let (root, rows) = (self.root.clone(), self.rows.clone());
+        // nobody listens to an older count once a newer one was asked for
+        std::thread::spawn(move || drop(sender.send(git::line_counts(&root, &rows))));
+        self.counting = Some(answer);
+    }
+
+    pub fn is_counting(&self) -> bool {
+        self.counting.is_some()
+    }
+
+    /// Takes in the line counts; true when there is something new to draw.
+    pub fn poll(&mut self) -> bool {
+        let Some(answer) = &self.counting else {
+            return false;
+        };
+        match answer.try_recv() {
+            Ok(counts) => self.counts = counts,
+            Err(TryRecvError::Empty) => return false,
+            Err(TryRecvError::Disconnected) => {}
+        }
+        self.counting = None;
+        true
+    }
+
+    /// The lines a file adds and removes, once they are counted.
+    pub fn counts_of(&self, path: &Path) -> Option<(usize, usize)> {
+        self.counts.get(path).copied()
+    }
+
+    /// The lines the files under the folder title at display row `index` add and remove.
+    pub fn folder_counts(&self, index: usize) -> (usize, usize) {
+        let Some(DisplayRow::Folder { path, .. }) = self.display.get(index) else {
+            return (0, 0);
+        };
+        let files = self.group(index < self.tracked_display).iter();
+        files
+            .filter(|change| change.path.starts_with(path))
+            .filter_map(|change| self.counts_of(&change.path))
+            .fold((0, 0), |sum, (added, removed)| {
+                (sum.0 + added, sum.1 + removed)
+            })
+    }
+
+    /// How many files are ticked, and the lines they add and remove without what is left out.
+    pub fn ticked(&self) -> (usize, usize, usize) {
+        let mut total = (0, 0, 0);
+        for change in self.rows.iter().filter(|it| self.is_checked(&it.path)) {
+            let (added, removed) = self.counts_of(&change.path).unwrap_or_default();
+            let left = self.excluded.get(&change.path);
+            let left_new = left.map_or(0, |left| {
+                left.iter()
+                    .filter(|id| matches!(id, LineId::New(_)))
+                    .count()
             });
-            if is_open {
-                self.push_group(root, deep, last, depth + 1, tracked);
-            }
+            let left_old = left.map_or(0, |left| left.len() - left_new);
+            total.0 += 1;
+            total.1 += added.saturating_sub(left_new);
+            total.2 += removed.saturating_sub(left_old);
         }
-        // files by name ignoring case, as folders are
-        let mut files: Vec<(String, usize)> = node
-            .files
-            .iter()
-            .map(|&index| (file_name(&self.rows[index].path).to_lowercase(), index))
-            .collect();
-        files.sort();
-        for (_, index) in files {
-            self.display.push(DisplayRow::File { index, depth });
-        }
+        total
     }
 
-    /// How many rows are tracked changes; the unversioned files follow them.
+    /// How many rows are tracked changes; the new files follow them.
     pub fn tracked_count(&self) -> usize {
         self.rows
             .iter()
@@ -289,15 +279,14 @@ impl CommitPanel {
         }
     }
 
-    /// The Changes group's files (`tracked`), or the Unversioned Files'.
+    /// The Changes group's files (`tracked`), or the new files'.
     fn group(&self, tracked: bool) -> &[Change] {
         let (changes, unversioned) = self.rows.split_at(self.tracked_count());
         if tracked { changes } else { unversioned }
     }
 
-    /// How much of a folder title's files (in its group) goes into the commit: `[x]` when
-    /// all are ticked with all their changes, `[-]` when only some are or any is partly
-    /// ticked, `[ ]` when none is.
+    /// How much of a folder title's files (in its group) goes into the commit: some
+    /// when only some are ticked or any is partly ticked.
     pub fn folder_tick(&self, index: usize) -> Tick {
         let Some(DisplayRow::Folder { path, .. }) = self.display.get(index) else {
             return Tick::None;
@@ -331,37 +320,6 @@ impl CommitPanel {
         self.is_checked(path) && !is_left_out
     }
 
-    /// How much of the previewed file's changed block `block` goes into the commit.
-    pub fn block_tick(&self, block: usize) -> Tick {
-        let Some(preview) = &self.preview else {
-            return Tick::None;
-        };
-        let lines = preview.lines.as_deref().unwrap_or_default();
-        let taken: Vec<bool> = lines
-            .iter()
-            .filter(|line| line.block == Some(block))
-            .map(|line| self.is_line_taken(&preview.path, line))
-            .collect();
-        if taken.iter().all(|&is_taken| is_taken) {
-            Tick::All
-        } else if taken.iter().any(|&is_taken| is_taken) {
-            Tick::Some
-        } else {
-            Tick::None
-        }
-    }
-
-    /// The previewed diff's line `X` ticks (an index into its lines).
-    pub fn current_line(&self) -> Option<usize> {
-        self.cursor
-    }
-
-    /// The previewed file's block `x` ticks: the one holding the current line.
-    pub fn current_chunk(&self) -> Option<usize> {
-        let lines = self.preview.as_ref()?.lines.as_ref().ok()?;
-        lines.get(self.cursor?)?.block
-    }
-
     pub fn selected(&self) -> usize {
         self.selected
     }
@@ -391,8 +349,53 @@ impl CommitPanel {
         &mut self.message
     }
 
+    pub fn pane(&self) -> Pane {
+        self.pane
+    }
+
     pub fn is_editing_message(&self) -> bool {
-        self.is_editing_message
+        self.pane == Pane::Message
+    }
+
+    /// Whether `<Space>` in the diff ticks single lines (`v`).
+    pub fn is_by_line(&self) -> bool {
+        self.is_by_line
+    }
+
+    /// Keys go to `pane` now: typing after the message's last char, or at the diff's first
+    /// change. A diff with none is passed over.
+    pub fn focus(&mut self, pane: Pane) {
+        if pane == Pane::Diff && !self.diff.has_changes() {
+            return;
+        }
+        self.pane = pane;
+        self.is_by_line = false;
+        match pane {
+            Pane::Message => self.message.start_typing(),
+            Pane::Diff if self.diff.current_line().is_none() => self.diff.move_chunk(true),
+            Pane::Diff | Pane::Files => {}
+        }
+    }
+
+    /// `<Tab>`: the files, the diff, the message, and round again.
+    pub fn next_pane(&mut self) {
+        self.focus(match self.pane {
+            Pane::Files if self.diff.has_changes() => Pane::Diff,
+            Pane::Files | Pane::Diff => Pane::Message,
+            Pane::Message => Pane::Files,
+        });
+    }
+
+    /// `<Esc>` in the diff: whole changes again after `v`, else back to the files.
+    pub fn back(&mut self) {
+        if !std::mem::take(&mut self.is_by_line) {
+            self.focus(Pane::Files);
+        }
+    }
+
+    /// `v` in the diff: line by line, or whole changes again.
+    pub fn toggle_by_line(&mut self) {
+        self.is_by_line = !self.is_by_line;
     }
 
     pub fn is_amend(&self) -> bool {
@@ -400,70 +403,45 @@ impl CommitPanel {
     }
 
     pub fn preview(&self) -> Option<&Preview> {
-        self.preview.as_ref()
+        self.diff.preview()
     }
 
     /// Works out the selected file's diff when the selection moved, or always when `force`
     /// is set (the file changed); a new file starts at the top.
     pub fn refresh_preview(&mut self, root: &Path, force: bool) {
         let Some(change) = self.selected_change().cloned() else {
-            self.preview = None;
+            self.diff.clear();
             return;
         };
-        let is_same_file = self
-            .preview
-            .as_ref()
-            .is_some_and(|preview| preview.path == change.path);
+        let is_same_file = self.preview().is_some_and(|it| it.path == change.path);
         if is_same_file && !force {
             return;
         }
-        if !is_same_file {
-            self.preview_top.set(0);
-            self.cursor = None;
-        }
-        let path = change.path.clone();
-        let (lines, highlights) = match git::change_texts(root, &change) {
-            Ok((base, current)) => {
-                let lines = git::unified(&base, &current);
-                let highlights = diff_highlights(&path, &base, &current, &lines);
-                (Ok(lines), highlights)
-            }
-            Err(reason) => (Err(reason), Vec::new()),
-        };
-        let block_count = lines.as_ref().map_or(0, |lines| {
-            lines
-                .iter()
-                .filter_map(|line| line.block)
-                .max()
-                .map_or(0, |last| last + 1)
-        });
-        let changed = |lines: &Result<Vec<DiffLine>, String>| -> Vec<LineId> {
-            let lines = lines.as_deref().unwrap_or_default();
-            lines.iter().filter_map(DiffLine::id).collect()
-        };
-        let was = self.preview.as_ref().map(|preview| changed(&preview.lines));
-        if is_same_file && was != Some(changed(&lines)) {
+        let texts = git::change_texts(root, &change);
+        let path = change.path;
+        if self.diff.show(Preview::new(&path, texts)) {
             // the file changed so its lines moved: what was left out no longer fits
             self.excluded.remove(&path);
-            self.cursor = None;
         }
-        self.preview = Some(Preview {
-            path,
-            lines,
-            highlights,
-            block_count,
-        });
     }
 
     pub fn scroll_preview(&mut self, lines: isize) {
-        let top = self.preview_top.get().saturating_add_signed(lines);
-        self.preview_top.set(top);
+        self.diff.scroll(lines);
     }
 
     /// A message to start from (a merge's), unless one is being written already.
     pub fn suggest_message(&mut self, message: String) {
         if self.message.text().trim().is_empty() {
             self.message.set_text(&message);
+        }
+    }
+
+    /// `j` / `k`: through the files, or the diff's changes (its lines after `v`).
+    pub fn move_in_pane(&mut self, forward: bool) {
+        match self.pane {
+            Pane::Diff if self.is_by_line => self.diff.move_line(forward),
+            Pane::Diff => self.diff.move_chunk(forward),
+            Pane::Files | Pane::Message => self.move_by(if forward { 1 } else { -1 }),
         }
     }
 
@@ -474,6 +452,15 @@ impl CommitPanel {
     /// A click on the display row `row` (a file or a folder title).
     pub fn select(&mut self, row: usize) {
         self.selected = row.min(self.display.len().saturating_sub(1));
+    }
+
+    /// `<Space>`: the file, folder, change or line the focused pane is at, in or out of the commit.
+    pub fn toggle(&mut self) {
+        match self.pane {
+            Pane::Diff if self.is_by_line => self.toggle_line(),
+            Pane::Diff => self.toggle_chunk(),
+            Pane::Files | Pane::Message => self.toggle_selected(),
+        }
     }
 
     /// Ticks or unticks the selection: the selected file's changes, or on a folder title
@@ -540,95 +527,45 @@ impl CommitPanel {
             self.toggle_folder();
             return;
         }
-        let depth = match row {
-            DisplayRow::Folder { depth, .. } | DisplayRow::File { depth, .. } => *depth,
-        };
-        let Some(parent) = (0..self.selected).rev().find(
-            |&row| matches!(self.display[row], DisplayRow::Folder { depth: at, .. } if at < depth),
-        ) else {
-            return;
-        };
-        self.selected = parent;
-    }
-
-    /// `]c` / `[c`: the first line of the previewed file's next or previous changed block
-    /// becomes the current one, and comes into view.
-    pub fn move_chunk(&mut self, forward: bool) {
-        let Some(preview) = &self.preview else {
-            return;
-        };
-        let count = preview.block_count;
-        if count == 0 {
-            return;
-        }
-        let next = match self.current_chunk() {
-            Some(chunk) if forward => (chunk + 1) % count,
-            Some(chunk) => (chunk + count - 1) % count,
-            None if forward => 0,
-            None => count - 1,
-        };
-        if let Ok(lines) = &preview.lines {
-            let first = lines.iter().position(|line| line.block == Some(next));
-            self.cursor = first;
-            let top = first.unwrap_or(0).saturating_sub(CHUNK_CONTEXT);
-            self.preview_top.set(top);
+        if let Some(parent) = change_tree::parent(&self.display, self.selected) {
+            self.selected = parent;
         }
     }
 
-    /// `J` / `K`: the next or previous changed line becomes the current one (across blocks,
-    /// wrapping around).
-    pub fn move_line(&mut self, forward: bool) {
-        let Some(Ok(lines)) = self.preview.as_ref().map(|preview| &preview.lines) else {
-            return;
-        };
-        let changed: Vec<usize> = (0..lines.len())
-            .filter(|&index| lines[index].id().is_some())
-            .collect();
-        let (Some(&first), Some(&last)) = (changed.first(), changed.last()) else {
-            return;
-        };
-        self.cursor = Some(match self.cursor {
-            Some(at) if forward => changed
-                .iter()
-                .copied()
-                .find(|&index| index > at)
-                .unwrap_or(first),
-            Some(at) => changed
-                .iter()
-                .copied()
-                .rev()
-                .find(|&index| index < at)
-                .unwrap_or(last),
-            None if forward => first,
-            None => last,
-        });
+    /// `a`: every file of the selected one's group (changes, or new files) in, or out when
+    /// they all are in whole.
+    pub fn toggle_group(&mut self) {
+        let group = self.group(self.selected < self.tracked_display);
+        let paths: Vec<PathBuf> = group.iter().map(|change| change.path.clone()).collect();
+        let are_in = paths.iter().all(|path| self.file_tick(path) == Tick::All);
+        for path in paths {
+            self.excluded.remove(&path);
+            if are_in {
+                self.checked.remove(&path);
+            } else {
+                self.checked.insert(path);
+            }
+        }
     }
 
-    /// A click on line `index` of the previewed diff: it becomes the current line and, if
-    /// changed, is ticked in or out.
+    /// A click on the tick of line `index` of the previewed diff: just that line, in or out.
     pub fn toggle_line_at(&mut self, index: usize) {
-        let is_changed = self
-            .preview
-            .as_ref()
-            .and_then(|preview| preview.lines.as_ref().ok()?.get(index))
-            .is_some_and(|line| line.id().is_some());
-        if is_changed {
-            self.cursor = Some(index);
+        if self.diff.select_line(index) {
             self.toggle_line();
         }
     }
 
-    /// `x`: the current block in or out of the commit.
-    pub fn toggle_chunk(&mut self) {
-        let Some(chunk) = self.current_chunk() else {
+    /// The current block in or out of the commit.
+    fn toggle_chunk(&mut self) {
+        let Some(chunk) = self.diff.current_chunk() else {
             return;
         };
         self.toggle_lines(|line| line.block == Some(chunk));
     }
 
-    /// `X`: just the current line in or out of the commit.
-    pub fn toggle_line(&mut self) {
-        let Some(cursor) = self.cursor else {
+    /// Just the current line in or out of the commit.
+    fn toggle_line(&mut self) {
+        let Some(cursor) = self.diff.current_line() else {
             return;
         };
         let mut index = 0;
@@ -642,7 +579,7 @@ impl CommitPanel {
     /// all of them are in already. Ticking some in an unticked file ticks the file with only
     /// those; leaving every change out unticks the file.
     fn toggle_lines(&mut self, mut picks: impl FnMut(&DiffLine) -> bool) {
-        let Some(preview) = &self.preview else {
+        let Some(preview) = self.diff.preview() else {
             return;
         };
         let lines = preview.lines.as_deref().unwrap_or_default();
@@ -682,20 +619,22 @@ impl CommitPanel {
         }
     }
 
-    /// Keys go to the message (true: typing after its last char) or the file list (false).
-    pub fn edit_message(&mut self, is_editing: bool) {
-        self.is_editing_message = is_editing;
-        if is_editing {
-            self.message.start_typing();
+    /// Amend on or off. Turned on with no message yet, it starts from the last commit's; that
+    /// one goes again when Amend is turned off with nothing changed in it.
+    pub fn toggle_amend(&mut self, last_message: impl FnOnce() -> Option<String>) {
+        self.is_amend = !self.is_amend;
+        if !self.is_amend {
+            if self.amended.take().as_ref() == Some(&self.message.text()) {
+                self.message.set_text("");
+            }
+        } else if self.has_no_message() {
+            self.message.set_text(&last_message().unwrap_or_default());
+            self.amended = Some(self.message.text());
         }
     }
 
-    /// Amend on or off; turned on with no message yet, it starts from the last commit's.
-    pub fn toggle_amend(&mut self, last_message: impl FnOnce() -> Option<String>) {
-        self.is_amend = !self.is_amend;
-        if self.is_amend && self.message.text().trim().is_empty() {
-            self.message.set_text(&last_message().unwrap_or_default());
-        }
+    pub fn has_no_message(&self) -> bool {
+        self.message.text().trim().is_empty()
     }
 
     /// What committing now would do: the message, the ticked files and, for partly ticked
@@ -732,11 +671,12 @@ impl CommitPanel {
     pub fn committed(&mut self, request: &Request) {
         if self.message.text() == request.message {
             self.message.set_text("");
-            self.is_editing_message = false;
+            self.pane = Pane::Files;
         }
         self.is_amend = false;
+        self.amended = None;
         self.excluded.clear();
-        self.cursor = None;
+        self.diff.leave();
     }
 }
 
@@ -795,58 +735,6 @@ impl CommitPanel {
     }
 }
 
-/// A path's last part as text, for sorting and showing.
-fn file_name(path: &Path) -> String {
-    path.file_name()
-        .map_or_else(String::new, |name| name.to_string_lossy().into_owned())
-}
-
-/// The files of a group as a folder tree: `offset` added to each file's index, so it points
-/// into the panel's rows.
-fn folder_tree(root: &Path, changes: &[Change], offset: usize) -> FolderNode {
-    let mut tree = FolderNode::default();
-    for (position, change) in changes.iter().enumerate() {
-        let folder = change
-            .path
-            .parent()
-            .and_then(|parent| parent.strip_prefix(root).ok())
-            .unwrap_or(Path::new(""));
-        // the folder and every folder above it, so a deep file nests under its folders
-        let mut node = &mut tree;
-        let mut path = PathBuf::new();
-        for part in folder.components() {
-            path.push(part.as_os_str());
-            node = node.folders.entry(path.clone()).or_default();
-        }
-        node.files.push(offset + position);
-    }
-    tree
-}
-
-/// The syntax colours of each of `lines`, taken from the side of the diff it shows.
-fn diff_highlights(
-    path: &Path,
-    base: &str,
-    current: &str,
-    lines: &[DiffLine],
-) -> Vec<LineHighlights> {
-    let old = syntax::highlight_text(path, base);
-    let new = syntax::highlight_text(path, current);
-    let of = |side: &[LineHighlights], number: Option<usize>| {
-        number
-            .and_then(|number| side.get(number - 1))
-            .cloned()
-            .unwrap_or_default()
-    };
-    lines
-        .iter()
-        .map(|line| match line.kind {
-            DiffLineKind::Removed => of(&old, line.old),
-            _ => of(&new, line.new),
-        })
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -898,6 +786,13 @@ mod tests {
             ]
         );
         assert_eq!(panel.selected(), 2);
+    }
+
+    fn panel_on(dir: &Path) -> CommitPanel {
+        let mut panel = CommitPanel::default();
+        panel.update(dir, &git::status(dir).unwrap());
+        panel.refresh_preview(dir, true);
+        panel
     }
 
     /// The display rows as text: a folder's title with its arrow and count, a file's name.
@@ -957,7 +852,9 @@ mod tests {
                 "  c.txt",
             ]
         );
-        // j and k move over the folder titles too
+        // the first file is selected at first; j and k move over the folder titles too
+        assert_eq!(panel.selected(), 2);
+        panel.select(0);
         panel.move_by(1);
         assert!(panel.is_folder_selected());
         // `l` on the guides/ title closes it; its file stays out
@@ -1168,11 +1065,125 @@ mod tests {
         panel.select(1); // the file under the docs/ title
         panel.refresh_preview(&dir, false);
         assert_eq!(panel.folder_tick(0), Tick::All);
-        // one of the file's two changes left out: [-] although the file is ticked
-        panel.move_chunk(true);
+        // one of the file's two changes left out: some, although the file is ticked
+        panel.diff.move_chunk(true);
         panel.toggle_chunk();
         assert!(panel.is_partial(&dir.join("docs/f.txt")));
         assert_eq!(panel.folder_tick(0), Tick::Some);
+    }
+
+    #[test]
+    fn a_folder_sums_up_the_lines_of_its_files() {
+        let dir = git_repository("folder-sum", &[("src/a.txt", "a\n"), ("src/b.txt", "b\n")]);
+        for name in ["a.txt", "b.txt", "new.txt"] {
+            std::fs::write(dir.join("src").join(name), "x\ny\n").unwrap();
+        }
+        let mut panel = panel_on(&dir);
+        panel.count_in_background();
+        while panel.is_counting() {
+            panel.poll();
+        }
+        assert_eq!(
+            panel.folder_counts(0),
+            (4, 2),
+            "the new file is not in this group"
+        );
+        assert_eq!(panel.folder_counts(3), (2, 0));
+    }
+
+    #[test]
+    fn a_ticks_or_unticks_the_whole_group() {
+        let dir = git_repository("group-tick", &[("a.txt", "a\n"), ("b.txt", "b\n")]);
+        for name in ["a.txt", "b.txt", "new.txt"] {
+            std::fs::write(dir.join(name), "changed\n").unwrap();
+        }
+        let mut panel = panel_on(&dir);
+        let ticks = |panel: &CommitPanel| -> Vec<bool> {
+            let rows = panel.rows().iter();
+            rows.map(|change| panel.is_checked(&change.path)).collect()
+        };
+        panel.toggle_group();
+        assert_eq!(ticks(&panel), [false, false, false]);
+        panel.toggle_selected();
+        panel.toggle_group();
+        assert_eq!(ticks(&panel), [true, true, false], "one was out: all in");
+        panel.select(2);
+        panel.toggle_group();
+        assert_eq!(ticks(&panel), [true, true, true], "the new files only");
+    }
+
+    #[test]
+    fn tab_goes_round_the_panes_and_passes_over_a_diff_without_changes() {
+        let dir = git_repository("panes", &[("a.txt", "a\n"), ("b", "b\n")]);
+        std::fs::write(dir.join("a.txt"), "a2\n").unwrap();
+        std::fs::write(dir.join("b"), [0, 159, 146, 150]).unwrap();
+        let mut panel = panel_on(&dir);
+        assert_eq!(panel.pane(), Pane::Files);
+        panel.next_pane();
+        assert_eq!(panel.pane(), Pane::Diff);
+        assert_eq!(panel.diff.current_chunk(), Some(0), "at its first change");
+        panel.next_pane();
+        assert_eq!(panel.pane(), Pane::Message);
+        panel.next_pane();
+        assert_eq!(panel.pane(), Pane::Files);
+        // a binary file has no changes to go through
+        panel.move_by(1);
+        panel.refresh_preview(&dir, false);
+        panel.next_pane();
+        assert_eq!(panel.pane(), Pane::Message);
+    }
+
+    #[test]
+    fn the_ticked_lines_are_counted_without_what_is_left_out() {
+        let dir = git_repository("ticked-count", &[("f.txt", "1\n2\n3\n4\n5\n6\n7\n8\n9\n")]);
+        std::fs::write(dir.join("f.txt"), "ONE\n2\n3\n4\n5\n6\n7\n8\nNINE\nTEN\n").unwrap();
+        std::fs::write(dir.join("new.txt"), "n\n").unwrap();
+        let mut panel = panel_on(&dir);
+        panel.count_in_background();
+        while panel.is_counting() {
+            panel.poll();
+        }
+        assert_eq!(panel.counts_of(&dir.join("f.txt")), Some((3, 2)));
+        assert_eq!(panel.ticked(), (1, 3, 2));
+        panel.focus(Pane::Diff);
+        panel.toggle();
+        assert_eq!(panel.ticked(), (1, 2, 1), "the first change is out");
+    }
+
+    #[test]
+    fn a_change_taller_than_the_pane_is_scrolled_through_before_the_next() {
+        let dir = git_repository("long-change", &[("f.txt", "end\nx\ny\nz\nq\nw\nlast\n")]);
+        let added: String = (0..30).map(|n| format!("{n}\n")).collect();
+        let text = format!("{added}end\nx\ny\nz\nq\nw\nLAST\n");
+        std::fs::write(dir.join("f.txt"), text).unwrap();
+        let mut panel = panel_on(&dir);
+        panel.diff.height.set(20);
+        panel.focus(Pane::Diff);
+        panel.move_in_pane(true);
+        assert_eq!(
+            (panel.diff.current_chunk(), panel.diff.top.get()),
+            (Some(0), 10)
+        );
+        panel.move_in_pane(true);
+        assert_eq!(panel.diff.current_chunk(), Some(1), "read to its end");
+        panel.move_in_pane(true);
+        assert_eq!(panel.diff.current_chunk(), Some(1), "the last one stays");
+        panel.move_in_pane(false);
+        assert_eq!(panel.diff.current_chunk(), Some(0));
+    }
+
+    #[test]
+    fn turning_amend_off_takes_the_last_message_away_unless_it_was_changed() {
+        let mut panel = CommitPanel::default();
+        let last = || Some("The last one".to_string());
+        panel.toggle_amend(last);
+        assert_eq!(panel.message_box().text(), "The last one");
+        panel.toggle_amend(last);
+        assert_eq!(panel.message_box().text(), "");
+        panel.toggle_amend(last);
+        panel.message_box_mut().set_text("The last one, better");
+        panel.toggle_amend(last);
+        assert_eq!(panel.message_box().text(), "The last one, better");
     }
 
     #[test]
@@ -1242,29 +1253,43 @@ mod tests {
         panel.refresh_preview(&dir, false);
         assert_eq!(panel.preview().unwrap().block_count, 2);
 
-        let ticks = |panel: &CommitPanel| (panel.block_tick(0), panel.block_tick(1));
-        panel.move_chunk(true);
-        assert_eq!(panel.current_chunk(), Some(0));
-        panel.toggle_chunk();
-        assert!(panel.is_partial(&path));
-        assert_eq!(ticks(&panel), (Tick::None, Tick::All));
+        // whether 1 and ONE, then 9 and NINE, go into the commit
+        let ticks = |panel: &CommitPanel| -> Vec<bool> {
+            let lines = panel.preview().unwrap().lines.as_ref().unwrap();
+            let changed = lines.iter().filter(|line| line.id().is_some());
+            changed
+                .map(|line| panel.is_line_taken(&path, line))
+                .collect()
+        };
+        panel.focus(Pane::Diff);
+        assert_eq!(panel.diff.current_chunk(), Some(0));
+        panel.toggle();
+        assert_eq!(panel.file_tick(&path), Tick::Some);
+        assert_eq!(ticks(&panel), [false, false, true, true]);
         // leaving out every change unticks the file
-        panel.move_chunk(true);
-        panel.toggle_chunk();
-        assert!(!panel.is_checked(&path) && !panel.is_partial(&path));
+        panel.move_in_pane(true);
+        panel.toggle();
+        assert_eq!(panel.file_tick(&path), Tick::None);
         // ticking one change of an unticked file ticks only that one
-        panel.toggle_chunk();
-        assert!(panel.is_partial(&path));
-        assert_eq!(ticks(&panel), (Tick::None, Tick::All));
-        // one line of a change: J goes on to the added NINE, X leaves just it out
-        panel.move_line(true);
-        assert_eq!(panel.current_chunk(), Some(1), "still the second change");
-        panel.toggle_line();
-        assert_eq!(ticks(&panel), (Tick::None, Tick::Some));
-        // <Space> takes the whole file again
-        panel.toggle_selected();
-        panel.toggle_selected();
-        assert!(panel.is_checked(&path) && !panel.is_partial(&path));
+        panel.toggle();
+        assert_eq!(ticks(&panel), [false, false, true, true]);
+        // line by line: j goes on to the added NINE, <Space> leaves just it out
+        panel.toggle_by_line();
+        panel.move_in_pane(true);
+        assert_eq!(
+            panel.diff.current_chunk(),
+            Some(1),
+            "still the second change"
+        );
+        panel.toggle();
+        assert_eq!(ticks(&panel), [false, false, true, false]);
+        // back to the files, where <Space> takes the whole file again
+        panel.back();
+        assert_eq!(panel.pane(), Pane::Diff, "first out of line by line");
+        panel.back();
+        panel.toggle();
+        panel.toggle();
+        assert_eq!(panel.file_tick(&path), Tick::All);
     }
 
     #[test]
@@ -1293,7 +1318,7 @@ mod tests {
         panel.move_by(1);
         panel.refresh_preview(&dir, false);
         assert_eq!(shown(&panel), ("b.txt".to_string(), "b2".to_string()));
-        assert_eq!(panel.preview_top.get(), 0, "a new file starts at the top");
+        assert_eq!(panel.diff.top.get(), 0, "a new file starts at the top");
 
         std::fs::write(dir.join("b.txt"), "b3\n").unwrap();
         panel.refresh_preview(&dir, false);

@@ -21,3 +21,6 @@ function = "#268bd2"
 field = "#b58900"
 attribute = "#cb4b16"
 tag = "#6c71c4"
+
+[overrides]
+mode_command_background = "#93a1a1"

@@ -8,9 +8,11 @@ use crate::action::{
     Action, CommitAction, DiffAction, GitAction, MergeAction, PopupAction, PreviewAction,
     ProjectAction, PutStyle,
 };
+use crate::commit::Pane;
 use crate::editor::Direction;
 use crate::git::remote::Operation;
 use crate::input::{Binding, CharArgument, CountedCommand, Key, Keymap};
+use crate::merge_view::Resolution;
 use crate::syntax::SyntaxObject;
 use crate::vim::ex::ExCommand;
 
@@ -166,6 +168,8 @@ pub fn default_keymap() -> Keymap {
     bind_preview(&mut keymap);
     bind_popups(&mut keymap);
     bind_lazyvim_extras(&mut keymap);
+    // the leader's keys work on a Markdown preview as in the text
+    keymap.share(Key::char(LEADER), Mode::Normal, Mode::MarkdownPreview);
     for mode in [
         Mode::Normal,
         Mode::Insert,
@@ -658,7 +662,7 @@ fn bind_project(keymap: &mut Keymap) {
 /// and a message box (typing).
 fn bind_commit(keymap: &mut Keymap) {
     use CommitAction::*;
-    let (files, message) = (Mode::CommitFiles, Mode::CommitMessage);
+    let (files, diff, message) = (Mode::CommitFiles, Mode::CommitDiff, Mode::CommitMessage);
     for mode in [Mode::Normal, Mode::ProjectTree] {
         let keys = format!("{LEADER}gc");
         keymap.bind(mode, &chars(&keys), actions([Action::ToggleCommit]));
@@ -673,49 +677,49 @@ fn bind_commit(keymap: &mut Keymap) {
             keymap.bind(mode, &keys, actions([Action::Remote(operation)]));
         }
     }
-    for (keys, action) in [("j", Down), ("k", Up)] {
-        keymap.bind(files, &chars(keys), Binding::Repeat(Action::Commit(action)));
+    // `<Space>` ticks and `j` / `k` move in the files and in the diff alike
+    for mode in [files, diff] {
+        for (key, action) in [
+            (Key::char('j'), Down),
+            (Key::char('k'), Up),
+            (Key::plain(KeyCode::Down), Down),
+            (Key::plain(KeyCode::Up), Up),
+        ] {
+            keymap.bind(mode, &[key], Binding::Repeat(Action::Commit(action)));
+        }
+        for (key, action) in [
+            (Key::char(' '), Toggle),
+            (Key::plain(KeyCode::Enter), ShowDiff),
+            (Key::plain(KeyCode::Tab), NextPane),
+            (Key::char('i'), Focus(Pane::Message)),
+            (Key::char('q'), Close),
+            // lazygit's keys, without a modifier
+            (Key::char('c'), Commit),
+            (Key::char('P'), CommitAndPush),
+            (Key::char('A'), ToggleAmend),
+        ] {
+            keymap.bind(mode, &[key], actions([Action::Commit(action)]));
+        }
     }
-    // the previewed file's changes, to commit only some of them
-    let chunk_keys = [
-        ("]c", Chunk { forward: true }),
-        ("[c", Chunk { forward: false }),
-        ("x", ToggleChunk),
-        ("J", Line { forward: true }),
-        ("K", Line { forward: false }),
-        ("X", ToggleLine),
-    ];
-    for (keys, action) in chunk_keys {
-        keymap.bind(files, &chars(keys), actions([Action::Commit(action)]));
-    }
-    let file_keys = [
-        (Key::plain(KeyCode::Down), Action::Commit(Down)),
-        (Key::plain(KeyCode::Up), Action::Commit(Up)),
-        (Key::char(' '), Action::Commit(Toggle)),
-        (Key::plain(KeyCode::Enter), Action::Commit(ShowDiff)),
-        (Key::char('l'), Action::Commit(Open)),
-        (Key::char('h'), Action::Commit(CloseOrUp)),
-        (Key::plain(KeyCode::Tab), Action::Commit(EditMessage)),
-        (Key::char('i'), Action::Commit(EditMessage)),
-        (Key::char('q'), Action::Commit(Close)),
-        // lazygit's keys, without a modifier
-        (Key::char('c'), Action::Commit(Commit)),
-        (Key::char('P'), Action::Commit(CommitAndPush)),
-        (Key::char('d'), Action::Commit(RollBack)),
-        (Key::char('A'), Action::Commit(ToggleAmend)),
-        (Key::plain(KeyCode::Esc), Action::Commit(Close)),
-    ];
-    for (key, action) in file_keys {
-        keymap.bind(files, &[key], actions([action]));
+    for (mode, key, action) in [
+        (files, Key::char('a'), ToggleGroup),
+        (files, Key::char('l'), Open),
+        (files, Key::char('h'), CloseOrUp),
+        (files, Key::char('d'), RollBack),
+        (files, Key::plain(KeyCode::Esc), Close),
+        (diff, Key::char('v'), ToggleByLine),
+        (diff, Key::plain(KeyCode::Esc), Back),
+    ] {
+        keymap.bind(mode, &[key], actions([Action::Commit(action)]));
     }
     // the message box is a small vim editor of its own (src/message_box.rs); these keys are
     // the dialog's, the rest go to it
     keymap.bind(
         message,
         &[Key::plain(KeyCode::Tab)],
-        actions([Action::Commit(LeaveMessage)]),
+        actions([Action::Commit(NextPane)]),
     );
-    for mode in [files, message] {
+    for mode in [files, diff, message] {
         for (c, down) in [('d', true), ('u', false)] {
             let scroll = Action::Commit(ScrollPreview { down });
             keymap.bind(mode, &[Key::ctrl(c)], actions([scroll]));
@@ -743,10 +747,16 @@ fn bind_diff(keymap: &mut Keymap) {
         actions([Action::OpenDiff]),
     );
     let keys = [
-        (chars("j"), Scroll { down: true }),
-        (chars("k"), Scroll { down: false }),
-        (vec![Key::plain(KeyCode::Down)], Scroll { down: true }),
-        (vec![Key::plain(KeyCode::Up)], Scroll { down: false }),
+        (chars("j"), Next { forward: true }),
+        (chars("k"), Next { forward: false }),
+        (vec![Key::plain(KeyCode::Down)], Next { forward: true }),
+        (vec![Key::plain(KeyCode::Up)], Next { forward: false }),
+        (chars("l"), Side { right: true }),
+        (chars("h"), Side { right: false }),
+        (vec![Key::plain(KeyCode::Right)], Side { right: true }),
+        (vec![Key::plain(KeyCode::Left)], Side { right: false }),
+        (chars("z"), ToggleWhole),
+        (chars("x"), AskRollBack),
         (vec![Key::ctrl('d')], HalfPage { down: true }),
         (vec![Key::ctrl('u')], HalfPage { down: false }),
         (chars("gg"), ToEnd { bottom: false }),
@@ -794,16 +804,19 @@ fn bind_merge(keymap: &mut Keymap) {
         let keys = chars(&format!("{LEADER}gm"));
         keymap.bind(mode, &keys, actions([Action::OpenConflicts]));
     }
-    for (keys, down) in [("j", true), ("k", false)] {
-        keymap.bind(
-            view,
-            &chars(keys),
-            Binding::Repeat(Action::Merge(Scroll { down })),
-        );
+    for (keys, action) in [
+        ("j", Change { forward: true }),
+        ("k", Change { forward: false }),
+        ("l", Side { right: true }),
+        ("h", Side { right: false }),
+    ] {
+        keymap.bind(view, &chars(keys), Binding::Repeat(Action::Merge(action)));
     }
     let keys = [
-        (vec![Key::plain(KeyCode::Down)], Scroll { down: true }),
-        (vec![Key::plain(KeyCode::Up)], Scroll { down: false }),
+        (vec![Key::plain(KeyCode::Down)], Change { forward: true }),
+        (vec![Key::plain(KeyCode::Up)], Change { forward: false }),
+        (vec![Key::plain(KeyCode::Right)], Side { right: true }),
+        (vec![Key::plain(KeyCode::Left)], Side { right: false }),
         (vec![Key::ctrl('d')], HalfPage { down: true }),
         (vec![Key::ctrl('u')], HalfPage { down: false }),
         (chars("gg"), ToEnd { bottom: false }),
@@ -812,7 +825,12 @@ fn bind_merge(keymap: &mut Keymap) {
         (chars("[c"), Change { forward: false }),
         (chars(">>"), Take { yours: true }),
         (chars("<<"), Take { yours: false }),
-        (chars("x"), Ignore),
+        (chars("y"), Choose(Resolution::Ours)),
+        (chars("t"), Choose(Resolution::Theirs)),
+        (chars("b"), Choose(Resolution::OursThenTheirs)),
+        (chars("x"), Choose(Resolution::Ignored)),
+        (chars("u"), Undo),
+        (vec![Key::plain(KeyCode::Enter)], Confirm),
         (vec![Key::ctrl('s')], Save),
         (chars("q"), Close),
         (vec![Key::plain(KeyCode::Esc)], Close),
@@ -866,13 +884,17 @@ fn bind_git(keymap: &mut Keymap) {
         (vec![Key::plain(KeyCode::Tab)], Action::Git(NextPane)),
         (vec![Key::plain(KeyCode::Enter)], Action::Git(Open)),
         (chars("/"), Action::Git(Filter)),
-        (chars(" "), Action::Git(FilterBranch)),
+        (chars(" "), Action::Git(Actions)),
+        (chars("l"), Action::Git(Fold { open: true })),
+        (chars("h"), Action::Git(Fold { open: false })),
+        (chars("n"), Action::Git(New)),
         (chars("t"), Action::Git(TagCommit)),
         (chars("P"), Action::Git(ForcePush)),
         (chars("q"), Action::Git(Close)),
-        (vec![Key::plain(KeyCode::Esc)], Action::Git(Close)),
+        (vec![Key::plain(KeyCode::Esc)], Action::Git(Back)),
         (chars("u"), Action::Remote(Operation::Update)),
         (chars("p"), Action::Remote(Operation::Push)),
+        (chars("T"), Action::Remote(Operation::PushTags)),
         (chars("f"), Action::Remote(Operation::Fetch)),
         (chars("c"), Action::ToggleCommit),
     ];
@@ -939,14 +961,28 @@ fn bind_preview(keymap: &mut Keymap) {
     for (key, action) in keys {
         keymap.bind(preview, &[key], actions([action]));
     }
+    for (keys, tab) in [
+        ("L", Action::NextTab),
+        ("H", Action::PreviousTab),
+        ("]b", Action::NextTab),
+        ("[b", Action::PreviousTab),
+    ] {
+        keymap.bind(preview, &chars(keys), Binding::Repeat(tab));
+    }
     // Neovim's key for the link under the cursor
     keymap.bind(preview, &chars("gx"), actions([Action::FollowLink]));
 }
 
 /// Split windows: vim's `<C-w>` keys, and LazyVim's `<leader>|`, `<leader>-`, `<leader>wd`
 /// and `<C-h>` ... `<C-l>` (`<C-h>` from the leftmost window goes on to the Project tree).
+/// They work on a Markdown preview too.
 fn bind_windows(keymap: &mut Keymap) {
-    let normal = Mode::Normal;
+    for mode in [Mode::Normal, Mode::MarkdownPreview] {
+        bind_windows_in(keymap, mode);
+    }
+}
+
+fn bind_windows_in(keymap: &mut Keymap, mode: Mode) {
     let directions = [
         ('h', Direction::Left),
         ('j', Direction::Down),
@@ -955,8 +991,8 @@ fn bind_windows(keymap: &mut Keymap) {
     ];
     for (c, direction) in directions {
         let focus = || actions([Action::FocusWindow(direction)]);
-        keymap.bind(normal, &[Key::ctrl(c)], focus());
-        keymap.bind(normal, &[Key::ctrl('w'), Key::char(c)], focus());
+        keymap.bind(mode, &[Key::ctrl(c)], focus());
+        keymap.bind(mode, &[Key::ctrl('w'), Key::char(c)], focus());
     }
     let split_right = || actions([Action::SplitWindow { vertical: true }]);
     let split_below = || actions([Action::SplitWindow { vertical: false }]);
@@ -978,7 +1014,7 @@ fn bind_windows(keymap: &mut Keymap) {
         ('L', actions([Action::MoveWindowToEdge(Direction::Right)])),
     ];
     for (c, binding) in window_keys {
-        keymap.bind(normal, &[Key::ctrl('w'), Key::char(c)], binding);
+        keymap.bind(mode, &[Key::ctrl('w'), Key::char(c)], binding);
     }
     // sizes: vim's keys take a count (3<C-w>+); LazyVim's <C-arrows> go by 2
     let resize = |vertical, cells| Action::ResizeWindow { vertical, cells };
@@ -989,10 +1025,10 @@ fn bind_windows(keymap: &mut Keymap) {
         ('<', true, -1),
     ] {
         let keys = [Key::ctrl('w'), Key::char(c)];
-        keymap.bind(normal, &keys, Binding::Repeat(resize(vertical, cells)));
+        keymap.bind(mode, &keys, Binding::Repeat(resize(vertical, cells)));
     }
     let equalize = actions([Action::EqualizeWindows]);
-    keymap.bind(normal, &[Key::ctrl('w'), Key::char('=')], equalize);
+    keymap.bind(mode, &[Key::ctrl('w'), Key::char('=')], equalize);
     let arrows = [
         (KeyCode::Up, false, 2),
         (KeyCode::Down, false, -2),
@@ -1004,19 +1040,19 @@ fn bind_windows(keymap: &mut Keymap) {
             code,
             modifiers: KeyModifiers::CONTROL,
         };
-        keymap.bind(normal, &[key], actions([resize(vertical, cells)]));
+        keymap.bind(mode, &[key], actions([resize(vertical, cells)]));
     }
-    keymap.bind(normal, &[Key::char(LEADER), Key::char('|')], split_right());
-    keymap.bind(normal, &[Key::char(LEADER), Key::char('-')], split_below());
+    keymap.bind(mode, &[Key::char(LEADER), Key::char('|')], split_right());
+    keymap.bind(mode, &[Key::char(LEADER), Key::char('-')], split_below());
     keymap.bind(
-        normal,
+        mode,
         &chars(&format!("{LEADER}wd")),
         actions([Action::CloseWindow]),
     );
 }
 
 /// The popups: Search Everywhere on `<leader><space>` / `<leader>ff` (LazyVim's file finder),
-/// Find in Files on `<leader>/` / `<leader>sg` (LazyVim's grep) and Replace in Files on
+/// its Text tab on `<leader>/` / `<leader>sg` (LazyVim's grep) and Replace in Files on
 /// `<leader>sr` (LazyVim's search and replace), and their shared keys.
 fn bind_popups(keymap: &mut Keymap) {
     use PopupAction::*;
@@ -1080,7 +1116,6 @@ fn bind_popups(keymap: &mut Keymap) {
         (Key::plain(KeyCode::Tab), NextTab),
         (Key::ctrl('r'), ReplaceSelected),
         (Key::ctrl('a'), ReplaceAll),
-        (Key::ctrl('x'), ToggleExamples),
     ];
     for (key, action) in search {
         keymap.bind(Mode::Popup, &[key], actions([Action::Popup(action)]));

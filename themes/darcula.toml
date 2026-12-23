@@ -1,4 +1,4 @@
-# Darcula: yked's own look, and the default theme.
+# Darcula: yked's look before Graphite became the default.
 # Every role is set under [overrides] (its colours predate the mixing), so few come from [colors].
 
 [colors]
@@ -73,3 +73,8 @@ command = "#6aab73"
 tab_inactive = "#8c8c8c"
 annotation_ages = ["#e0c07a", "#c8b282", "#a89e8a", "#8a8a8a", "#6a6a6a"]
 lanes = ["#4a88c7", "#629755", "#cc7832", "#9876aa", "#bbb529", "#299999", "#c75450"]
+panel_background = "#313335"
+current_line_background = "#323232"
+indent_guide = "#3c3e40"
+scrollbar = "#55585c"
+mode_visual_background = "#9876aa"

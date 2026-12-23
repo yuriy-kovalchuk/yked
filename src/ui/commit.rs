@@ -1,106 +1,141 @@
-//! The Commit dialog: changed files with checkboxes in two groups, the
-//! message box, then Amend and Commit; drawn over everything else.
-
-use std::ops::Range;
+//! The Commit window: the message on top, the changed files under it with the selected one's
+//! diff beside them, and the focused pane's keys along the bottom.
 
 use ratatui::Frame;
-use ratatui::layout::{Constraint, Layout, Rect};
-use ratatui::style::{Modifier, Style};
+use ratatui::layout::{Constraint, Layout, Position, Rect};
+use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
-use super::diff::{added_style, code_line, line_number_style, removed_style};
+use super::branches::{BRANCH_ICON, current_style, danger_style};
+use super::change_tree::{count_spans, file_line, folder_line};
+use super::diff_pane::{self, Marks, TICK_END};
 use super::project::{separator_style, unfocused_selection_style};
-use super::theme::hint_style;
-use super::{icons, scrolled_to, selected_cols, selection_style, theme};
-use crate::commit::{CommitPanel, DisplayRow, Tick};
-use crate::git::{Change, DiffLine, DiffLineKind, FileStatus};
+use super::search::{
+    KeyHint, SELECTED_BAR, accent_style, render_keys, render_nothing, render_rule, tab_style,
+    title_style,
+};
+use super::theme::{dim_hint_style, hint_style};
+use super::{scrolled_to, selected_cols, selection_style};
+use crate::change_tree::DisplayRow;
+use crate::commit::{CommitPanel, Pane};
+use crate::git::Status;
+use crate::input::Key;
+use crate::session::MouseTarget;
 use crate::text::counted;
 
-/// Lines the message box takes.
-const MESSAGE_HEIGHT: u16 = 6;
-/// Columns the file list and message take; the diff gets the rest.
+/// The message grows with its text between these many lines.
+const MESSAGE_LINES: (usize, usize) = (2, 8);
+/// Longer first lines are cut in git's logs and on code hosts.
+const SUBJECT_LENGTH: usize = 72;
+/// Columns kept free at the message's right for the length of its first line.
+const COUNTER_WIDTH: usize = 8;
+/// Columns the file list takes; the diff gets the rest.
 const LEFT_MIN_WIDTH: u16 = 34;
 const LEFT_MAX_WIDTH: u16 = 60;
-const GROUP_STYLE: Style = Style::new().add_modifier(Modifier::BOLD);
-fn current_chunk_style() -> Style {
-    Style::new()
-        .fg(theme::active().function)
-        .add_modifier(Modifier::BOLD)
-}
-fn button_style() -> Style {
-    let p = theme::active();
-    Style::new()
-        .fg(p.on_accent)
-        .bg(p.button_background)
-        .add_modifier(Modifier::BOLD)
-}
 
-/// The dialog as drawn.
+/// The window as drawn.
 #[derive(Clone, Copy)]
 pub struct CommitView<'a> {
     pub panel: &'a CommitPanel,
     pub has_focus: bool,
 }
 
-/// Where the dialog was drawn, for the mouse.
+impl CommitView<'_> {
+    fn is_in(&self, pane: Pane) -> bool {
+        self.has_focus && self.panel.pane() == pane
+    }
+}
+
+/// Where the window was drawn, for the mouse.
+#[derive(Debug, Clone)]
 pub struct Drawn {
-    /// The whole dialog: a click outside closes it.
+    /// The whole window: a click outside closes it.
     pub area: Rect,
-    /// The file list, and the clickable hit each of its lines is (group titles none).
+    /// The file list, and the display row each of its lines is (group titles none).
     pub rows: Rect,
-    pub hits: Vec<Option<Hit>>,
+    pub files: Vec<Option<usize>>,
     /// The diff's lines, and the first shown; None while there is no diff.
     pub diff: Option<(Rect, usize)>,
+    pub message: Rect,
+    /// The keys along the bottom.
+    pub keys: Vec<(Rect, Key)>,
 }
 
-/// A clickable line of the file list.
-#[derive(Debug, Clone, Copy)]
-pub struct Hit {
-    /// The display row it is.
-    pub row: usize,
-    /// The row's tick column (its checkbox), from the list's left edge.
-    pub tick: (u16, u16),
+impl Drawn {
+    /// What a click at `point` is on, inside the window.
+    pub fn target_at(&self, point: Position) -> Option<MouseTarget> {
+        if let Some((_, key)) = self.keys.iter().find(|(area, _)| area.contains(point)) {
+            return Some(MouseTarget::Key(*key));
+        }
+        if self.message.contains(point) {
+            return Some(MouseTarget::CommitMessage);
+        }
+        if let Some((area, top)) = self.diff.filter(|(area, _)| area.contains(point)) {
+            return Some(MouseTarget::CommitDiffLine {
+                line: top + usize::from(point.y - area.y),
+                on_tick: point.x - area.x < TICK_END,
+            });
+        }
+        if !self.rows.contains(point) {
+            return None;
+        }
+        let row = (*self.files.get(usize::from(point.y - self.rows.y))?)?;
+        Some(MouseTarget::CommitFile {
+            row,
+            on_tick: point.x - self.rows.x < TICK_END,
+        })
+    }
 }
 
-/// The diff's tick column ends here: a click left of it (on its `[x]`) ticks that line.
-pub const TICK_END: u16 = 6;
-
-/// Draws the dialog over `screen`.
-pub fn render(frame: &mut Frame, view: CommitView, screen: Rect) -> Drawn {
+/// Draws the window over `screen`; `git` tells which branch the commit goes on.
+pub fn render(frame: &mut Frame, view: CommitView, git: Option<&Status>, screen: Rect) -> Drawn {
     let area = popup_area(screen);
-    let inner = super::popup_frame(frame, area, " Commit ");
-    // the files and message on the left, the selected file's diff on the right
-    let left_width = (inner.width * 2 / 5).clamp(LEFT_MIN_WIDTH, LEFT_MAX_WIDTH);
-    let [left, divider, diff] = Layout::horizontal([
+    let inner = super::popup_frame(frame, area, "");
+    let lines = view.panel.message_box().editor().buffer().line_count();
+    let message_height = lines.clamp(MESSAGE_LINES.0, MESSAGE_LINES.1) as u16;
+    let [title, _, message, rule, body, _, keys] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Length(message_height),
+        Constraint::Length(1),
+        Constraint::Fill(1),
+        Constraint::Length(1),
+        Constraint::Length(1),
+    ])
+    .areas(inner);
+    let summary = summary_line(view.panel, git, title.width.into());
+    frame.render_widget(Paragraph::new(summary), title);
+    render_message(frame, view, message);
+    render_rule(frame, rule);
+    let left_width = (body.width * 2 / 5).clamp(LEFT_MIN_WIDTH, LEFT_MAX_WIDTH);
+    let [rows, divider, diff] = Layout::horizontal([
         Constraint::Length(left_width),
         Constraint::Length(1),
         Constraint::Fill(1),
     ])
-    .areas(inner);
-    let line = vec![Line::raw("│"); divider.height.into()];
-    frame.render_widget(Paragraph::new(line).style(separator_style()), divider);
-    let diff = render_diff(frame, view.panel, diff);
-    let [rows, rule, message, button_rule, buttons] = Layout::vertical([
-        Constraint::Fill(1),
-        Constraint::Length(1),
-        Constraint::Length(MESSAGE_HEIGHT),
-        Constraint::Length(1),
-        Constraint::Length(1),
-    ])
-    .areas(left);
-    let hits = render_rows(frame, view, rows);
-    for area in [rule, button_rule] {
-        let line = "─".repeat(area.width.into());
-        frame.render_widget(Paragraph::new(line).style(separator_style()), area);
-    }
-    render_message(frame, view, message);
-    render_buttons(frame, view.panel, buttons);
+    .areas(body);
+    let bar = vec![Line::raw("│"); divider.height.into()];
+    frame.render_widget(Paragraph::new(bar).style(separator_style()), divider);
+    let files = render_files(frame, view, rows);
+    let marks = Marks {
+        is_by_line: view.panel.is_by_line(),
+        is_taken: Some(&|path, line| view.panel.is_line_taken(path, line)),
+    };
+    let diff = diff_pane::render(frame, &view.panel.diff, view.is_in(Pane::Diff), marks, diff);
+    let hints = hints(view.panel);
+    let labels: Vec<KeyHint> = hints.iter().map(|&(name, does, _)| (name, does)).collect();
+    let keys = render_keys(frame, &labels, keys)
+        .into_iter()
+        .zip(hints.iter().map(|&(_, _, key)| key))
+        .collect();
     Drawn {
         area,
         rows,
-        hits,
+        files,
         diff,
+        message,
+        keys,
     }
 }
 
@@ -111,149 +146,197 @@ fn popup_area(screen: Rect) -> Rect {
     super::popup_area(screen, width, height, |free| free / 3)
 }
 
-/// The two groups, Changes and Unversioned Files, their files under their folders, each file
-/// with its checkbox; returns the clickable hit each shown line is (group titles none).
-fn render_rows(frame: &mut Frame, view: CommitView, area: Rect) -> Vec<Option<Hit>> {
+/// `Commit`, or `Amend` while the last one is rewritten; at the right what goes into it, and
+/// the branch it goes on.
+fn summary_line(panel: &CommitPanel, git: Option<&Status>, width: usize) -> Line<'static> {
+    let title = if panel.is_amend() {
+        " Amend the last commit "
+    } else {
+        " Commit "
+    };
+    let mut line = Line::from(vec![Span::raw(" "), Span::styled(title, tab_style())]);
+    let (files, added, removed) = panel.ticked();
+    let all = panel.rows().len();
+    let mut parts = vec![Span::raw(format!("{files} of {}", counted(all, "file")))];
+    parts.extend(count_spans(added, removed));
+    if let Some(git) = git {
+        let mut branch = format!("{BRANCH_ICON} {}", git.branch);
+        for (arrow, count) in [('↓', git.behind), ('↑', git.ahead)] {
+            if count > 0 {
+                branch.push_str(&format!(" {arrow}{count}"));
+            }
+        }
+        parts.push(Span::styled("   on ", dim_hint_style()));
+        parts.push(Span::styled(branch, current_style()));
+    }
+    // the branch goes first where there is no room for it all
+    let room = width.saturating_sub(line.width() + 2);
+    while parts.iter().map(Span::width).sum::<usize>() > room && !parts.is_empty() {
+        parts.pop();
+    }
+    let used: usize = parts.iter().map(Span::width).sum();
+    line.push_span(" ".repeat(width.saturating_sub(line.width() + used + 1)));
+    line.spans.extend(parts);
+    line
+}
+
+/// The focused pane's keys: as written, what each does, and the key a click on it presses.
+fn hints(panel: &CommitPanel) -> Vec<(&'static str, &'static str, Key)> {
+    use ratatui::crossterm::event::KeyCode::{Enter, Esc, Tab};
+    let amend = if panel.is_amend() {
+        "new commit"
+    } else {
+        "amend"
+    };
+    let (tab, esc) = (Key::plain(Tab), Key::plain(Esc));
+    let commit = [
+        ("c", "commit", Key::char('c')),
+        ("P", "commit and push", Key::char('P')),
+    ];
+    match panel.pane() {
+        Pane::Files => {
+            let has_diff = panel.preview().is_some_and(|it| it.block_count > 0);
+            let next = if has_diff { "diff" } else { "message" };
+            let mut keys = commit.to_vec();
+            keys.push(("Space", "tick", Key::char(' ')));
+            if panel.is_folder_selected() {
+                keys.push(("Enter", "open or close", Key::plain(Enter)));
+            }
+            keys.extend([
+                ("Tab", next, tab),
+                ("i", "message", Key::char('i')),
+                ("a", "all", Key::char('a')),
+                ("A", amend, Key::char('A')),
+                ("Esc", "close", esc),
+            ]);
+            if !panel.is_folder_selected() {
+                keys.push(("d", "roll back", Key::char('d')));
+                keys.push(("Enter", "side by side", Key::plain(Enter)));
+            }
+            keys
+        }
+        Pane::Diff => {
+            let (tick, by_line, back) = if panel.is_by_line() {
+                ("tick line", "whole changes", "whole changes")
+            } else {
+                ("tick change", "line by line", "files")
+            };
+            let mut keys = vec![
+                ("Space", tick, Key::char(' ')),
+                ("j", "next", Key::char('j')),
+                ("k", "previous", Key::char('k')),
+                ("v", by_line, Key::char('v')),
+                ("Tab", "message", tab),
+                ("Esc", back, esc),
+            ];
+            keys.extend(commit);
+            keys
+        }
+        Pane::Message => {
+            let is_normal = panel.message_box().editor().mode() == crate::vim::Mode::Normal;
+            let back = if is_normal { "files" } else { "normal mode" };
+            vec![
+                ("Ctrl+C", "commit", Key::ctrl('c')),
+                ("Ctrl+P", "commit and push", Key::ctrl('p')),
+                ("Tab", "files", tab),
+                ("Ctrl+A", amend, Key::ctrl('a')),
+                ("Esc", back, esc),
+            ]
+        }
+    }
+}
+
+/// The changes, then the new files, each a tree of folders; returns the display row each
+/// shown line is.
+fn render_files(frame: &mut Frame, view: CommitView, area: Rect) -> Vec<Option<usize>> {
     let panel = view.panel;
-    let tracked = panel.tracked_count();
     if panel.rows().is_empty() {
-        frame.render_widget(
-            Paragraph::new(Span::styled(" No changes", hint_style())),
-            area,
-        );
+        let hint = "Every file is as in the last commit";
+        render_nothing(frame, "Nothing to commit", hint, area);
         return Vec::new();
     }
-    let untracked = panel.rows().len() - tracked;
-    let title = |name: &str, count: usize| {
-        Line::from(vec![
-            Span::styled(format!(" ▾ {name} "), GROUP_STYLE),
-            Span::styled(counted(count, "file"), hint_style()),
-        ])
-    };
-    // each shown line, and the hit it is (group titles are none)
-    let mut lines: Vec<(Line, Option<Hit>)> = Vec::new();
+    let width = usize::from(area.width);
+    let tracked = panel.tracked_display();
+    let mut lines: Vec<(Line, Option<usize>)> = Vec::new();
     for (index, row) in panel.display().iter().enumerate() {
-        if index == 0 && tracked > 0 {
-            lines.push((title("Changes", tracked), None));
+        if index == tracked && index > 0 {
+            lines.push((Line::raw(""), None));
         }
-        if index == panel.tracked_display() && untracked > 0 {
-            lines.push((title("Unversioned Files", untracked), None));
+        if index == 0 || index == tracked {
+            let title = if index < tracked {
+                " Changes"
+            } else {
+                " New files"
+            };
+            lines.push((Line::styled(title, title_style()), None));
         }
-        let (line, depth) = match row {
-            DisplayRow::Folder {
-                name,
-                depth,
-                is_open,
-                count,
-                ..
-            } => {
-                let tick = tick_text(panel.folder_tick(index));
-                (folder_line(*depth, *is_open, tick, name, *count), depth)
+        let mut line = match row {
+            DisplayRow::Folder { .. } => {
+                let tick = Some(panel.folder_tick(index));
+                folder_line(row, tick, panel.folder_counts(index), width)
             }
-            DisplayRow::File { index: file, depth } => {
-                (file_line(view, &panel.rows()[*file], *depth), depth)
+            DisplayRow::File { index, depth } => {
+                let change = &panel.rows()[*index];
+                let tick = Some(panel.file_tick(&change.path));
+                file_line(change, *depth, tick, panel.counts_of(&change.path), width)
             }
         };
-        // the tick column, after the row's indent and three spaces, `[x]` wide; a folder
-        // title's lines up with its files'
-        let start = (depth * 2 + 3) as u16;
-        let tick = (start, start + 3);
-        lines.push((line, Some(Hit { row: index, tick })));
+        if index == panel.selected() {
+            let selection = if view.is_in(Pane::Files) {
+                line.spans[0] = Span::styled(SELECTED_BAR, accent_style());
+                selection_style()
+            } else {
+                unfocused_selection_style()
+            };
+            line = line.patch_style(selection);
+        }
+        lines.push((line, Some(index)));
     }
     let height = area.height.into();
-    let selected_line = lines
-        .iter()
-        .position(|(_, hit)| hit.is_some_and(|hit| hit.row == panel.selected()))
-        .unwrap_or(0);
-    let top = scrolled_to(panel.scroll.get(), selected_line, height);
-    panel.scroll.set(top);
-    let selection = if view.has_focus && !panel.is_editing_message() {
-        selection_style()
-    } else {
-        unfocused_selection_style()
+    let is_selected = |(_, file): &(Line, Option<usize>)| *file == Some(panel.selected());
+    // the first row's title comes into view with it
+    let at = match panel.selected() {
+        0 => 0,
+        _ => lines.iter().position(is_selected).unwrap_or(0),
     };
-    let width: usize = area.width.into();
-    let hits = lines
-        .iter()
-        .skip(top)
-        .take(height)
-        .map(|(_, hit)| *hit)
-        .collect();
-    let shown: Vec<Line> = lines
-        .into_iter()
-        .skip(top)
-        .take(height)
-        .map(|(line, hit)| {
-            if !hit.is_some_and(|hit| hit.row == panel.selected()) {
-                return line;
-            }
-            // highlighted across the whole tool window
-            let padding = width.saturating_sub(line.width());
-            let mut line = line;
-            line.spans.push(Span::raw(" ".repeat(padding)));
-            line.patch_style(selection)
-        })
-        .collect();
+    let top = scrolled_to(panel.scroll.get(), at, height);
+    panel.scroll.set(top);
+    let (shown, files): (Vec<Line>, _) = lines.into_iter().skip(top).take(height).unzip();
     frame.render_widget(Paragraph::new(shown), area);
-    hits
+    files
 }
 
-/// `[x]`, `[-]` or `[ ]` for how much of something goes into the commit.
-fn tick_text(tick: Tick) -> &'static str {
-    match tick {
-        Tick::All => "[x]",
-        Tick::Some => "[-]",
-        Tick::None => "[ ]",
-    }
-}
-
-/// `▾ [x] docs/` open or `▸ [ ] docs/` closed: how much of the folder goes into the commit,
-/// its name in bold and how many files it holds.
-fn folder_line(depth: usize, is_open: bool, tick: &str, name: &str, count: usize) -> Line<'static> {
-    let indent = "  ".repeat(depth);
-    let arrow = if is_open { '▾' } else { '▸' };
-    Line::from(vec![
-        Span::raw(format!("{indent} {arrow} {tick} ")),
-        Span::styled(format!("{name}/"), GROUP_STYLE),
-        Span::styled(format!(" {}", counted(count, "file")), hint_style()),
-    ])
-}
-
-/// `[x]`, the icon and the name in its git colour, indented under its folder's title.
-fn file_line(view: CommitView, change: &Change, depth: usize) -> Line<'static> {
-    let name = change
-        .path
-        .file_name()
-        .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
-    let tick = tick_text(view.panel.file_tick(&change.path));
-    let icon = icons::for_file(&name);
-    let indent = "  ".repeat(depth);
-    Line::from(vec![
-        Span::raw(format!("{indent}   {tick} ")),
-        Span::styled(icon.0, Style::new().fg(icon.1)),
-        Span::styled(
-            format!(" {name}"),
-            Style::new().fg(theme::git_color(change.status)),
-        ),
-    ])
-}
-
-/// The message box: its text, scrolled to keep the cursor in view, with the selection; while
-/// it is being edited, the cursor and the box's vim mode; a hint while it is empty.
+/// The message: its text, scrolled to keep the cursor in view, with the selection; the length
+/// of its first line; while it is being edited, the cursor and its vim mode.
 fn render_message(frame: &mut Frame, view: CommitView, area: Rect) {
     let panel = view.panel;
     let editor = panel.message_box().editor();
     let buffer = editor.buffer();
-    let is_typing = view.has_focus && panel.is_editing_message();
+    let is_typing = view.is_in(Pane::Message);
+    let bar_style = if is_typing {
+        accent_style()
+    } else {
+        separator_style()
+    };
+    let bar = vec![Line::styled(" ┃", bar_style); area.height.into()];
+    frame.render_widget(Paragraph::new(bar), area);
+    let area = Rect::new(area.x + 2, area.y, area.width - 2, area.height);
     let is_empty = buffer.line_count() == 1 && buffer.line_len(0) == 0;
     if is_empty && !is_typing {
-        let hint = " Commit message (Tab to type)";
+        let hint = " What does this commit do?";
         frame.render_widget(Paragraph::new(Span::styled(hint, hint_style())), area);
         return;
     }
     let height = usize::from(area.height);
     let cursor = editor.cursor().pos;
     let first = (cursor.line + 1).saturating_sub(height);
+    // a long line moves left under the cursor
+    let room = usize::from(area.width).saturating_sub(1 + COUNTER_WIDTH);
+    let hidden = if is_typing {
+        (cursor.col + 1).saturating_sub(room)
+    } else {
+        0
+    };
     let selection = editor.selection().filter(|_| is_typing);
     let shown: Vec<Line> = (first..buffer.line_count().min(first + height))
         .map(|line| {
@@ -262,7 +345,14 @@ fn render_message(frame: &mut Frame, view: CommitView, area: Rect) {
             let is_selected =
                 |col: usize| selected.as_ref().is_some_and(|cols| cols.contains(&col));
             let mut spans = vec![Span::raw(" ")];
-            for (col, c) in buffer.line(line).chars().take(len).enumerate() {
+            for (col, c) in buffer
+                .line(line)
+                .chars()
+                .take(len)
+                .enumerate()
+                .skip(hidden)
+                .take(room)
+            {
                 let style = if is_selected(col) {
                     selection_style()
                 } else {
@@ -279,6 +369,16 @@ fn render_message(frame: &mut Frame, view: CommitView, area: Rect) {
         .collect();
     let last_width = shown.last().map_or(0, Line::width);
     frame.render_widget(Paragraph::new(shown), area);
+    let length = buffer.line_len(0);
+    if first == 0 && length > 0 {
+        let style = if length > SUBJECT_LENGTH {
+            danger_style()
+        } else {
+            dim_hint_style()
+        };
+        let counter = Line::styled(format!("{length}/{SUBJECT_LENGTH} "), style).right_aligned();
+        frame.render_widget(Paragraph::new(counter), Rect { height: 1, ..area });
+    }
     if !is_typing {
         return;
     }
@@ -298,235 +398,6 @@ fn render_message(frame: &mut Frame, view: CommitView, area: Rect) {
         );
     }
     let row = (cursor.line - first) as u16;
-    let column = (1 + cursor.col).min(usize::from(area.width) - 1) as u16;
+    let column = (1 + cursor.col - hidden).min(usize::from(area.width) - 1) as u16;
     frame.set_cursor_position((area.x + column, area.y + row));
-}
-
-/// The selected file's diff: its name and counts, then the lines with their old and new
-/// numbers, added ones on green and removed ones on grey.
-fn render_diff(frame: &mut Frame, panel: &CommitPanel, area: Rect) -> Option<(Rect, usize)> {
-    let [title, body] = Layout::vertical([Constraint::Length(1), Constraint::Fill(1)]).areas(area);
-    let Some(preview) = panel.preview() else {
-        frame.render_widget(
-            Paragraph::new(Span::styled(" No file selected", hint_style())),
-            body,
-        );
-        return None;
-    };
-    let name = preview
-        .path
-        .file_name()
-        .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
-    let lines = match &preview.lines {
-        Ok(lines) => lines,
-        Err(reason) => {
-            frame.render_widget(
-                Paragraph::new(Span::styled(format!(" {name}"), GROUP_STYLE)),
-                title,
-            );
-            frame.render_widget(
-                Paragraph::new(Span::styled(format!(" {reason}"), hint_style())),
-                body,
-            );
-            return None;
-        }
-    };
-    let count = |kind| lines.iter().filter(|line| line.kind == kind).count();
-    frame.render_widget(
-        Paragraph::new(Line::from(vec![
-            Span::styled(format!(" {name}  "), GROUP_STYLE),
-            Span::styled(
-                format!("+{}", count(DiffLineKind::Added)),
-                Style::new().fg(theme::git_color(FileStatus::Added)),
-            ),
-            Span::raw(" "),
-            Span::styled(format!("-{}", count(DiffLineKind::Removed)), hint_style()),
-            Span::styled(
-                "   ]c [c change  J K line  x X tick  d roll back  Ctrl+D/U scroll",
-                hint_style(),
-            ),
-        ])),
-        title,
-    );
-    // keep the scroll inside the diff, and the current line in view
-    let height = usize::from(body.height);
-    let mut top = panel
-        .preview_top
-        .get()
-        .min(lines.len().saturating_sub(height));
-    if let Some(cursor) = panel.current_line() {
-        top = top.min(cursor).max((cursor + 1).saturating_sub(height));
-    }
-    panel.preview_top.set(top);
-    let largest = lines
-        .iter()
-        .filter_map(|line| line.old.max(line.new))
-        .max()
-        .unwrap_or(1);
-    let digits = largest.to_string().len();
-    let width = usize::from(body.width);
-    let shown: Vec<Line> = lines
-        .iter()
-        .skip(top)
-        .take(height)
-        .enumerate()
-        .map(|(index, line)| {
-            let highlights = preview
-                .highlights
-                .get(top + index)
-                .map_or(&[][..], Vec::as_slice);
-            let line_index = top + index;
-            let mark = line_mark(panel, lines, line_index);
-            let is_taken = panel.is_line_taken(&preview.path, line);
-            diff_line(line, highlights, &mark, is_taken, digits, width)
-        })
-        .collect();
-    frame.render_widget(Paragraph::new(shown), body);
-    Some((body, top))
-}
-
-/// ` old new │ text`, padded so the background fills the row.
-fn diff_line(
-    line: &DiffLine,
-    highlights: &[(Range<usize>, String)],
-    mark: &str,
-    is_taken: bool,
-    digits: usize,
-    width: usize,
-) -> Line<'static> {
-    if line.kind == DiffLineKind::Gap {
-        return Line::styled(
-            format!("{mark} {:>digits$}  {:>digits$} ⋯", "", ""),
-            hint_style(),
-        );
-    }
-    let number = |number: Option<usize>| number.map_or_else(String::new, |n| n.to_string());
-    let numbers = format!(
-        " {:>digits$} {:>digits$} ",
-        number(line.old),
-        number(line.new)
-    );
-    let (sign, background) = match line.kind {
-        // a change left out of the commit loses its colour
-        _ if !is_taken => (
-            if line.kind == DiffLineKind::Added {
-                "+ "
-            } else {
-                "- "
-            },
-            Style::new(),
-        ),
-        DiffLineKind::Added => ("+ ", added_style()),
-        DiffLineKind::Removed => ("- ", removed_style()),
-        _ => ("  ", Style::new()),
-    };
-    let mark_style = if mark.starts_with('»') {
-        current_chunk_style()
-    } else {
-        hint_style()
-    };
-    let lead = mark.chars().count() + numbers.chars().count() + sign.chars().count();
-    let mut code = code_line(
-        &line.text,
-        highlights,
-        background,
-        &[],
-        width.saturating_sub(lead),
-    );
-    code.spans.insert(0, Span::styled(sign, background));
-    code.spans.insert(
-        0,
-        Span::styled(numbers, line_number_style().patch(background)),
-    );
-    code.spans
-        .insert(0, Span::styled(mark.to_string(), mark_style));
-    code
-}
-
-/// The column before a diff line: `»` on the current line, and on a change's first line how
-/// much of it is ticked (`[x]`, `[-]`, `[ ]`); blank elsewhere. A click on it ticks the line.
-fn line_mark(panel: &CommitPanel, lines: &[DiffLine], index: usize) -> String {
-    let Some(block) = lines[index].block else {
-        return "    ".to_string();
-    };
-    let pointer = if panel.current_line() == Some(index) {
-        "»"
-    } else {
-        " "
-    };
-    let is_first = index == 0 || lines[index - 1].block != Some(block);
-    if !is_first {
-        return format!("{pointer}   ");
-    }
-    format!("{pointer}{}", tick_text(panel.block_tick(block)))
-}
-
-/// `[x] Amend` and the Commit button, with their keys.
-fn render_buttons(frame: &mut Frame, panel: &CommitPanel, area: Rect) {
-    let amend = if panel.is_amend() { "[x]" } else { "[ ]" };
-    let with_keys = Line::from(vec![
-        Span::raw(format!(" {amend} Amend ")),
-        Span::styled("Ctrl+A  ", hint_style()),
-        Span::styled(" Commit ", button_style()),
-        Span::styled(" Ctrl+C  ", hint_style()),
-        Span::styled(" & Push ", button_style()),
-        Span::styled(" Ctrl+P", hint_style()),
-    ]);
-    // a narrow dialog keeps the buttons and leaves out their keys
-    let line = if with_keys.width() <= usize::from(area.width) {
-        with_keys
-    } else {
-        Line::from(vec![
-            Span::raw(format!(" {amend} Amend  ")),
-            Span::styled(" Commit ", button_style()),
-            Span::raw(" "),
-            Span::styled(" & Push ", button_style()),
-        ])
-    };
-    frame.render_widget(Paragraph::new(line), area);
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn diff_lines_keep_their_background_under_syntax_colours() {
-        let line = DiffLine {
-            kind: DiffLineKind::Added,
-            old: None,
-            new: Some(7),
-            text: "fn\tx".to_string(),
-            block: Some(0),
-        };
-        let highlights = [(0..2, "keyword".to_string())];
-        let drawn = diff_line(&line, &highlights, " [x]", true, 2, 24);
-        let text: String = drawn
-            .spans
-            .iter()
-            .map(|span| span.content.as_ref())
-            .collect();
-        assert_eq!(text, " [x]     7 + fn  x      ");
-        let keyword = drawn
-            .spans
-            .iter()
-            .find(|span| span.content == "fn")
-            .unwrap();
-        assert_eq!(keyword.style.bg, added_style().bg);
-        assert_eq!(keyword.style.fg, theme::style_for("keyword").fg);
-        assert!(
-            drawn
-                .spans
-                .iter()
-                .skip(1)
-                .all(|span| span.style.bg == added_style().bg)
-        );
-        let left_out = diff_line(&line, &highlights, " [ ]", false, 2, 24);
-        assert!(
-            left_out
-                .spans
-                .iter()
-                .all(|span| span.style.bg != added_style().bg)
-        );
-    }
 }

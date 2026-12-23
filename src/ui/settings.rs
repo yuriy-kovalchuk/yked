@@ -4,15 +4,19 @@
 //! so no theme's name is cut.
 
 use ratatui::Frame;
+use ratatui::crossterm::event::KeyCode;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 use unicode_width::UnicodeWidthStr;
 
+use super::conflicts::Drawn;
 use super::palettes;
+use super::search::{SELECTED_BAR, accent_style, render_clickable_keys, tab_style, title_style};
 use super::selection_style;
-use super::theme::{self, TITLE_STYLE, hint_style};
+use super::theme::{self, hint_style};
+use crate::input::Key;
 use crate::settings::Setting;
 use crate::settings_panel::{self, LINES, SettingsPanel};
 
@@ -25,22 +29,31 @@ const GAP: usize = 4;
 /// The theme's colour chips: three cells and a space each.
 const CHIPS: &str = "██ ██ ██ ";
 
-/// Draws the popup over `screen`; returns the area of its lines and the first one shown.
-pub fn render(frame: &mut Frame, panel: &SettingsPanel, screen: Rect) -> (Rect, usize) {
-    // a blank line above and below the list, the hint line, and the frame's two edges
-    let height = LINES.len() as u16 + 5;
-    let area = super::popup_area(screen, width(), height, |room| room / 3);
-    let inner = super::popup_frame(frame, area, " Settings ");
-    let [_, rows, _, keys] = Layout::vertical([
+/// Draws the popup over `screen`; returns where its lines and its keys are.
+pub fn render(frame: &mut Frame, panel: &SettingsPanel, screen: Rect) -> Drawn {
+    // the frame, the title and the keys; an empty row under the title and over the keys
+    let needed = LINES.len() as u16 + 4;
+    let gap = u16::from(screen.height >= needed + 2);
+    let area = super::popup_area(screen, width(), needed + 2 * gap, |room| room / 3);
+    let inner = super::popup_frame(frame, area, "");
+    let [title, _, rows, _, keys] = Layout::vertical([
         Constraint::Length(1),
-        Constraint::Length(LINES.len() as u16),
+        Constraint::Length(gap),
         Constraint::Fill(1),
+        Constraint::Length(gap),
         Constraint::Length(1),
     ])
     .areas(inner);
+    let tab = Span::styled(" Settings ", tab_style());
+    frame.render_widget(Paragraph::new(Line::from(vec![Span::raw(" "), tab])), title);
+    let height = usize::from(rows.height);
+    let selected = LINES.iter().position(|&line| panel.is_selected(line));
+    let top = super::scrolled_to(0, selected.unwrap_or(0), height);
     let width = usize::from(rows.width);
     let lines: Vec<Line> = LINES
         .iter()
+        .skip(top)
+        .take(height)
         .map(|&line| draw_line(panel, line, width))
         .collect();
     frame.render_widget(Paragraph::new(lines), rows);
@@ -49,14 +62,14 @@ pub fn render(frame: &mut Frame, panel: &SettingsPanel, screen: Rect) -> (Rect, 
     } else {
         "choose theme"
     };
-    frame.render_widget(
-        Paragraph::new(Span::styled(
-            format!("  j/k move   Enter {action}   Esc close"),
-            hint_style(),
-        )),
-        keys,
-    );
-    (rows, 0)
+    let hints = [
+        ("Enter", action, Key::plain(KeyCode::Enter)),
+        ("j", "down", Key::char('j')),
+        ("k", "up", Key::char('k')),
+        ("Esc", "close", Key::plain(KeyCode::Esc)),
+    ];
+    let keys = render_clickable_keys(frame, &hints, keys);
+    ((rows, top), keys)
 }
 
 /// The box's width: room for the longest name beside the longest value, whatever the theme.
@@ -84,10 +97,7 @@ fn draw_line(panel: &SettingsPanel, line: settings_panel::Line, width: usize) ->
     let (name, value): (&str, Vec<Span<'static>>) = match line {
         settings_panel::Line::Gap => return Line::raw(""),
         settings_panel::Line::Heading(title) => {
-            return Line::from(Span::styled(
-                format!("  {}", title.to_uppercase()),
-                TITLE_STYLE.fg(p.muted),
-            ));
+            return Line::styled(format!("  {title}"), title_style());
         }
         settings_panel::Line::Setting(setting) => {
             let (text, style) = switch(if panel.is_on(setting) { "on" } else { "off" });
@@ -117,7 +127,7 @@ fn draw_line(panel: &SettingsPanel, line: settings_panel::Line, width: usize) ->
     let name = fit(name, room);
     let padding = width.saturating_sub(INDENT.len() + name.width() + value_width + 1);
     let bar = if selected {
-        Span::styled("▌", Style::new().fg(p.link))
+        Span::styled(SELECTED_BAR, accent_style())
     } else {
         Span::raw(" ")
     };
@@ -196,14 +206,14 @@ mod tests {
         let rows = drawn(&panel, 100);
         let text = rows.join("\n");
         assert!(text.contains("Settings"), "{text}");
-        for heading in ["EDITOR", "PROJECT TREE", "APPEARANCE"] {
+        for heading in ["  Editor", "  Project tree", "  Appearance"] {
             assert!(text.contains(heading), "{text}");
         }
         let row = |name: &str| rows.iter().find(|row| row.contains(name)).unwrap().clone();
         assert!(row("Relative line numbers").contains(&format!("{SWITCH_ON} on")));
         assert!(row("Show whitespace").contains(&format!("{SWITCH_OFF} off")));
         assert!(row("Show ignored files").contains("off"));
-        assert!(row("Theme").contains("darcula ›"));
+        assert!(row("Theme").contains("graphite ›"));
         // the first row is selected, and the hint names what Enter does there
         assert!(row("Relative line numbers").contains('▌'));
         assert!(text.contains("Enter toggle"), "{text}");

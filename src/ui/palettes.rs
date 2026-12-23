@@ -9,6 +9,8 @@ use std::sync::LazyLock;
 
 use ratatui::style::Color;
 
+use crate::settings::DEFAULT_THEME;
+
 include!(concat!(env!("OUT_DIR"), "/themes.rs"));
 
 /// One theme: every role the screen draws with.
@@ -54,15 +56,21 @@ pub struct Palette {
     pub on_badge: Color,
     pub mode_text: Color,
     // surfaces
-    /// The bars: tabs, status line, the tree's header.
+    /// The base the other surfaces are mixed from; a closed fold's note, an empty bar.
     pub background: Color,
-    /// Under the text: the editor's windows, the tree, the command line.
+    /// The panels around the text: the tree, the tab strip, the status line.
+    pub panel_background: Color,
+    /// Under the text: the editor's windows and the command line.
     pub editor_background: Color,
     /// The text over it: what a cell shows unless something colours it.
     pub editor_foreground: Color,
     /// The gutter's line numbers, and the cursor line's.
     pub line_number: Color,
     pub current_line_number: Color,
+    /// Under the cursor's line.
+    pub current_line_background: Color,
+    pub indent_guide: Color,
+    pub scrollbar: Color,
     pub popup_background: Color,
     pub active_background: Color,
     pub shown_background: Color,
@@ -82,7 +90,14 @@ pub struct Palette {
     pub toggle_on_background: Color,
     pub list_selected_background: Color,
     pub button_background: Color,
+    /// The mode label in the status bar: Normal mode, then the others.
     pub mode_background: Color,
+    pub mode_insert_background: Color,
+    pub mode_visual_background: Color,
+    pub mode_replace_background: Color,
+    pub mode_command_background: Color,
+    /// While the tree, a popup, a git window or a Markdown page has the keys.
+    pub mode_panel_background: Color,
     /// The block cursor drawn in a help example's text.
     pub cursor_background: Color,
     // accents
@@ -98,7 +113,7 @@ pub struct Palette {
     pub lanes: [Color; 7],
 }
 
-/// Every theme, in the order the settings panel lists them: Darcula, yked's default, first;
+/// Every theme, in the order the settings panel lists them: Graphite, yked's default, first;
 /// the rest by name. A file that does not read is left out (`every_theme_file_reads` names it).
 pub fn all() -> &'static [Palette] {
     static THEMES: LazyLock<Vec<Palette>> = LazyLock::new(|| {
@@ -115,9 +130,9 @@ pub fn named(name: &str) -> Option<Palette> {
     all().iter().find(|p| p.name == name).copied()
 }
 
-/// Darcula: yked's own look, and the theme drawn with until a setting names another.
-pub fn darcula() -> Palette {
-    named("darcula").expect("themes/darcula.toml reads")
+/// Graphite: yked's own look, and the theme drawn with until a setting names another.
+pub fn standard() -> Palette {
+    named(DEFAULT_THEME).expect("the default theme's file reads")
 }
 
 /// A theme file's `[colors]`: the base colours the screen is mixed from.
@@ -134,7 +149,7 @@ struct Base {
     warning: Color,
     /// Errors, removed lines, untracked and conflicted files.
     error: Color,
-    /// Jump labels.
+    /// Jump labels, the Visual mode label.
     highlight: Color,
     /// Hints, comments' grey, inactive tabs.
     muted: Color,
@@ -367,10 +382,14 @@ fn role<'a>(p: &'a mut Palette, key: &str) -> Option<&'a mut Color> {
         "on_badge" => &mut p.on_badge,
         "mode_text" => &mut p.mode_text,
         "background" => &mut p.background,
+        "panel_background" => &mut p.panel_background,
         "editor_background" => &mut p.editor_background,
         "editor_foreground" => &mut p.editor_foreground,
         "line_number" => &mut p.line_number,
         "current_line_number" => &mut p.current_line_number,
+        "current_line_background" => &mut p.current_line_background,
+        "indent_guide" => &mut p.indent_guide,
+        "scrollbar" => &mut p.scrollbar,
         "popup_background" => &mut p.popup_background,
         "active_background" => &mut p.active_background,
         "shown_background" => &mut p.shown_background,
@@ -389,6 +408,11 @@ fn role<'a>(p: &'a mut Palette, key: &str) -> Option<&'a mut Color> {
         "list_selected_background" => &mut p.list_selected_background,
         "button_background" => &mut p.button_background,
         "mode_background" => &mut p.mode_background,
+        "mode_insert_background" => &mut p.mode_insert_background,
+        "mode_visual_background" => &mut p.mode_visual_background,
+        "mode_replace_background" => &mut p.mode_replace_background,
+        "mode_command_background" => &mut p.mode_command_background,
+        "mode_panel_background" => &mut p.mode_panel_background,
         "cursor_background" => &mut p.cursor_background,
         "border" => &mut p.border,
         "link" => &mut p.link,
@@ -410,6 +434,7 @@ fn build(name: &'static str, a: &Base, syntax: &Syntax) -> Palette {
     let dark = is_dark(bg);
     // a control's background: the accent half-mixed, so its text reads on it either way
     let control = mix(a.accent, bg, 0.5);
+    let panel = mix(bg, fg, 0.06);
     Palette {
         name,
         keyword: syntax.keyword,
@@ -445,11 +470,15 @@ fn build(name: &'static str, a: &Base, syntax: &Syntax) -> Palette {
         on_badge: NEAR_BLACK,
         mode_text: WHITE,
         background: bg,
+        panel_background: panel,
         editor_background: bg,
         editor_foreground: fg,
         line_number: a.muted,
         current_line_number: fg,
-        popup_background: bg,
+        current_line_background: mix(bg, fg, 0.04),
+        indent_guide: mix(bg, fg, 0.12),
+        scrollbar: mix(bg, fg, 0.25),
+        popup_background: panel,
         active_background: mix(bg, fg, 0.10),
         shown_background: mix(bg, fg, 0.05),
         selection: mix(bg, a.accent, if dark { 0.45 } else { 0.35 }),
@@ -479,6 +508,11 @@ fn build(name: &'static str, a: &Base, syntax: &Syntax) -> Palette {
         list_selected_background: control,
         button_background: control,
         mode_background: a.accent,
+        mode_insert_background: a.success,
+        mode_visual_background: a.highlight,
+        mode_replace_background: a.error,
+        mode_command_background: a.warning,
+        mode_panel_background: a.info,
         cursor_background: Color::Rgb(0xbb, 0xbb, 0xbb),
         border: a.border,
         link: a.accent,
@@ -496,6 +530,15 @@ fn build(name: &'static str, a: &Base, syntax: &Syntax) -> Palette {
             a.info,
             a.error,
         ],
+    }
+}
+
+/// Text that reads on `background`: near black or white.
+pub fn text_on(background: Color) -> Color {
+    if is_dark(background) {
+        WHITE
+    } else {
+        NEAR_BLACK
     }
 }
 
@@ -517,7 +560,7 @@ fn mix(from: Color, to: Color, share: f64) -> Color {
     Color::Rgb(step(a[0], b[0]), step(a[1], b[1]), step(a[2], b[2]))
 }
 
-fn rgb(c: Color) -> Option<[u8; 3]> {
+pub(super) fn rgb(c: Color) -> Option<[u8; 3]> {
     match c {
         Color::Rgb(r, g, b) => Some([r, g, b]),
         _ => None,
@@ -563,8 +606,8 @@ tag = "#ff79c6"
         }
         let names: Vec<_> = all().iter().map(|p| p.name).collect();
         assert_eq!(names.len(), THEME_FILES.len());
-        // Darcula, the default, first; the rest by name
-        assert_eq!(names[0], "darcula");
+        // the default first; the rest by name
+        assert_eq!(names[0], DEFAULT_THEME);
         assert!(names[1..].is_sorted());
         for name in [
             "dracula",
@@ -579,8 +622,8 @@ tag = "#ff79c6"
     }
 
     #[test]
-    fn darcula_keeps_the_colours_yked_has_always_drawn_with() {
-        let p = darcula();
+    fn darcula_keeps_its_colours() {
+        let p = named("darcula").unwrap();
         assert_eq!(p.keyword, Color::Rgb(0xcc, 0x78, 0x32));
         assert_eq!(p.background, Color::Rgb(0x3c, 0x3f, 0x41));
         assert_eq!(p.selection, Color::Rgb(0x21, 0x42, 0x83));
@@ -591,9 +634,11 @@ tag = "#ff79c6"
 
     #[test]
     fn classic_is_darcula_on_the_terminal_s_own_colours() {
-        let (classic, darcula) = (named("classic").unwrap(), darcula());
+        let (classic, darcula) = (named("classic").unwrap(), named("darcula").unwrap());
         assert_eq!(classic.editor_background, Color::Reset);
         assert_eq!(classic.editor_foreground, Color::Reset);
+        assert_eq!(classic.panel_background, Color::Reset);
+        assert_eq!(classic.current_line_background, Color::Reset);
         assert_eq!(classic.line_number, Color::DarkGray);
         assert_eq!(classic.current_line_number, Color::Gray);
         // everything else as Darcula draws it
@@ -603,6 +648,8 @@ tag = "#ff79c6"
             editor_foreground: darcula.editor_foreground,
             line_number: darcula.line_number,
             current_line_number: darcula.current_line_number,
+            panel_background: darcula.panel_background,
+            current_line_background: darcula.current_line_background,
             ..classic
         };
         assert_eq!(with_darcula_s_text, darcula);
@@ -619,6 +666,9 @@ tag = "#ff79c6"
         // the raised tab surface is the background a share of the way to the text
         assert_ne!(p.active_background, p.background);
         assert_ne!(p.selection, p.background);
+        // the panels and the cursor's line stand off the text's background
+        assert_ne!(p.panel_background, p.editor_background);
+        assert_ne!(p.current_line_background, p.editor_background);
         // the diff grounds are mixed from success and error
         assert_ne!(p.add_ground, p.background);
         assert_ne!(p.removed_ground, p.add_ground);

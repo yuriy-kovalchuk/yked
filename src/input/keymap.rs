@@ -110,6 +110,21 @@ impl Keymap {
         layer.bindings.insert(keys.to_vec(), binding);
     }
 
+    /// Binds what `from` binds under `first` in `to` too.
+    pub fn share(&mut self, first: Key, from: Mode, to: Mode) {
+        let shared: Vec<(Vec<Key>, Binding)> = self
+            .layers
+            .get(&from)
+            .into_iter()
+            .flat_map(|layer| &layer.bindings)
+            .filter(|(keys, _)| keys[0] == first)
+            .map(|(keys, binding)| (keys.clone(), binding.clone()))
+            .collect();
+        for (keys, binding) in shared {
+            self.bind(to, &keys, binding);
+        }
+    }
+
     /// Every bound key sequence, with its mode (for checking that the help covers them all).
     #[cfg(test)]
     pub fn sequences(&self) -> Vec<(Mode, Vec<Key>)> {

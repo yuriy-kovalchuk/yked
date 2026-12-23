@@ -13,10 +13,11 @@ pub struct Section {
 }
 
 /// One row: the keys (in vim notation, `{char}` for "the char you type next") and what they do.
+#[derive(Debug, PartialEq, Eq)]
 pub struct Entry {
     pub keys: &'static [&'static str],
     pub what: &'static str,
-    /// When you would use them, with an example; the help shows it after `Ctrl+X`.
+    /// When you would use them, with an example; shown for the selected entry.
     pub example: Option<Example>,
 }
 
@@ -75,6 +76,8 @@ impl Entry {
         }
     }
 }
+
+use std::cell::{Cell, RefCell};
 
 use crate::vim::Mode;
 
@@ -450,6 +453,7 @@ pub const SECTIONS: &[Section] = &[
         modes: &[
             Mode::Normal,
             Mode::ProjectTree,
+            Mode::MarkdownPreview,
         ],
         intro: &["<Space>u and a pause lists these toggles; each applies to every window."],
         entries: &[
@@ -483,7 +487,7 @@ pub const SECTIONS: &[Section] = &[
             )
             .steps(
                 "set the toggles and the theme once, and have them kept for this project",
-                "<Space>us opens the panel; <CR> flips a toggle or opens the theme picker, kept in the project's .yked folder",
+                "<Space>us opens the panel; <CR> flips a toggle or opens the themes, each shown as you move to it",
             ),
             entry(&["j", "k"], "in the settings panel: move down / up the rows")
                 .steps(
@@ -1115,7 +1119,7 @@ pub const SECTIONS: &[Section] = &[
             entry(&["<Space>sw"], "find the selected text in every file")
                 .steps(
                     "see where a phrase is used across the project",
-                    "select it with v, then <Space>sw: Find in Files opens with it typed in",
+                    "select it with v, then <Space>sw: the text search opens with it typed in",
                 ),
             entry(&["<Esc>", "Ctrl+C"], "stop selecting")
                 .text(
@@ -1252,8 +1256,11 @@ pub const SECTIONS: &[Section] = &[
     },
     Section {
         title: "Files and tabs",
-        modes: &[Mode::Normal, Mode::ProjectTree],
-        intro: &["Every open file has a tab at the top. Unsaved files show a dot."],
+        modes: &[Mode::Normal, Mode::ProjectTree, Mode::MarkdownPreview],
+        intro: &[
+            "Every open file has a tab at the top. Unsaved files show a dot. Closing the last tab",
+            "goes to the project tree, to open the next file from.",
+        ],
         entries: &[
             entry(&[":e {path}<CR>"], "open a file (or switch to its tab)")
                 .steps(
@@ -1352,7 +1359,8 @@ pub const SECTIONS: &[Section] = &[
             "It opens where the text's cursor was. The page is read-only; vim's motions and / search",
             "move on it (w b e 0 $ gg G f t ...), and you can copy from it. On a link, the message",
             "line shows where it goes; a click follows it. A double click selects a word. <Tab>",
-            "again goes back to the text, at the part of the page you moved to.",
+            "again goes back to the text, at the part of the page you moved to. The window keys",
+            "(Ctrl+H, Ctrl+W ...), H / L and every <Space> key work here too, as in the text.",
             "An .svg file's <Tab> shows the drawing instead of the markup, which stays as it was.",
         ],
         entries: &[
@@ -1377,11 +1385,14 @@ pub const SECTIONS: &[Section] = &[
                 "pick text off the rendered page",
                 "v at the start, move to the end, then y to copy it",
             ),
-            entry(&["y"], "copy the selection, as shown, to the clipboard")
-                .steps(
-                    "copy a table or a list as it looks",
-                    "V on the rows, y: the clipboard holds them as drawn, not as Markdown",
-                ),
+            entry(
+                &["y"],
+                "copy the selection as shown; with none, the whole code block at the cursor",
+            )
+            .steps(
+                "take a command or a snippet from a README",
+                "on any line of a code block, y copies its code alone; V on a table's rows, y copies them as drawn",
+            ),
             entry(
                 &["/", "?", "n", "N"],
                 "search the page forward / backward, next / previous match",
@@ -1412,7 +1423,7 @@ pub const SECTIONS: &[Section] = &[
     },
     Section {
         title: "Split windows",
-        modes: &[Mode::Normal],
+        modes: &[Mode::Normal, Mode::MarkdownPreview],
         intro: &[
             "Show files side by side or one above the other. Each window has its own tabs;",
             "a split starts with just one file, and two windows on one file share its text as you edit.",
@@ -1550,7 +1561,7 @@ pub const SECTIONS: &[Section] = &[
     },
     Section {
         title: "Git",
-        modes: &[Mode::Normal, Mode::Normal, Mode::ProjectTree],
+        modes: &[Mode::Normal, Mode::Normal, Mode::ProjectTree, Mode::MarkdownPreview],
         intro: &[
             "Inside a git repository the status bar shows the branch after the mode, with ↓n",
             "incoming commits (as of the last Fetch or Update) and ↑n not pushed yet. File",
@@ -1640,31 +1651,35 @@ pub const SECTIONS: &[Section] = &[
             Mode::GitFilter,
             Mode::Normal,
             Mode::ProjectTree,
+            Mode::MarkdownPreview,
         ],
         intro: &[
-            "Everything git in one place: Branches on the left,",
-            "the Log of every branch with its graph in the middle (read 10,000 commits at a time,",
-            "more as you scroll), the selected commit's files and message on the right.",
-            "The Commit dialog, branch and commit actions and diffs open over it;",
-            "closing them comes back here. It follows commits, checkouts and fetches as they happen.",
+            "Branches, tags and remotes on the left; the log of every branch with its graph; under it",
+            "the selected commit: its message, its files, and the selected file's diff. Older commits",
+            "are read as you scroll. A remote branch you have here too shows once you type origin/.",
+            "The Commit dialog, actions and diffs open over the panel; closing them comes back here.",
+            "It follows commits, checkouts and fetches as they happen. A small terminal shows only the",
+            "panes keys go to. Mouse: a click selects, a double click opens the actions or a file's",
+            "diff, the wheel scrolls what is under it, the lines between panes can be dragged and the",
+            "keys along the bottom clicked.",
         ],
         entries: &[
             entry(&["<Space>gg"], "open the Git panel")
                 .steps(
                     "look at the history and branches",
-                    "<Space>gg opens the panel: branches on the left, the log, a commit's files",
+                    "<Space>gg opens the panel; j goes through the commits, each shows under the log",
                 ),
             entry(&["<Space>gf"], "the history of this file in the Git panel")
                 .steps(
                     "see how this file changed over time",
                     "<Space>gf opens the panel with only the commits that touched this file",
                 ),
-            entry(&["<Tab>"], "next pane: Branches, Log, Files")
+            entry(&["<Tab>"], "next pane: branches, log, files, diff")
                 .steps(
                     "move between the panel's panes",
-                    "<Tab> goes from Branches to Log to Files",
+                    "<Tab> goes from the log to the commit's files, then to the diff",
                 ),
-            entry(&["j", "k", "<Down>", "<Up>"], "move in the pane")
+            entry(&["j", "k", "<Down>", "<Up>"], "move in the pane; in the diff: the next / previous change")
                 .steps(
                     "go through commits or branches",
                     "j moves to the next commit in the Log",
@@ -1679,11 +1694,32 @@ pub const SECTIONS: &[Section] = &[
             ),
             entry(
                 &["<CR>"],
-                "a branch, tag or remote's actions; a commit's actions; a file's diff in that commit",
+                "on a branch or tag: only its commits (again: all); a commit: its files; a file: its diff side by side",
             )
             .steps(
-                "do something with a branch, a commit or a file",
-                "<CR> on a commit lists what you can do with it: checkout, revert, cherry-pick ...",
+                "see what a commit changed",
+                "<CR> on the commit goes to its files, <CR> on a file shows its diff side by side",
+            ),
+            entry(
+                &["<Space>"],
+                "the actions of the branch, tag, remote or commit, each with its key",
+            )
+            .steps(
+                "take one commit from another branch",
+                "<Space> on it, then p cherry-picks it; r reverts it, n starts a branch there, c looks at it",
+            ),
+            entry(&["l", "h"], "in the files: open the folder / close it, or go to the one above")
+                .steps(
+                    "fold away files you don't care about",
+                    "h on a file goes to its folder, h again closes it; it stays closed in every commit",
+                ),
+            entry(
+                &["n"],
+                "new branch, tag or remote, as the group you are in; on a commit: a branch from it",
+            )
+            .steps(
+                "start a branch from an older commit",
+                "n on the commit, type the name, <CR>: made there and checked out",
             ),
             entry(
                 &["/"],
@@ -1702,14 +1738,6 @@ pub const SECTIONS: &[Section] = &[
                 "<Left> to the typo, <BS> to delete it, then type the right letter",
             ),
             entry(
-                &["<Space>"],
-                "on a branch or tag: the Log shows only its commits (again: every branch)",
-            )
-            .steps(
-                "see only one branch's commits",
-                "<Space> on a branch: the Log shows its commits only; <Space> again shows all",
-            ),
-            entry(
                 &["t"],
                 "on a commit: give it a tag (type its name, Enter marks it)",
             )
@@ -1722,6 +1750,8 @@ pub const SECTIONS: &[Section] = &[
                     "sync with the remote from the panel",
                     "u updates the project, p pushes, f fetches; the status bar shows the progress",
                 ),
+            entry(&["T"], "Push Tags: send every tag to the remote")
+                .steps("publish your release tags", "T sends every tag; a tag's own <Space> p just that one"),
             entry(
                 &["P"],
                 "Force Push: your branch over what is on the remote (asked about first)",
@@ -1735,7 +1765,9 @@ pub const SECTIONS: &[Section] = &[
                     "commit without leaving the panel",
                     "c opens the Commit dialog over the panel",
                 ),
-            entry(&["q", "<Esc>"], "close the Git panel")
+            entry(&["<Esc>"], "from the diff to the files, to the log; there it closes the panel")
+                .steps("step back out of a commit", "<Esc> in the files goes back to the log"),
+            entry(&["q"], "close the Git panel")
                 .steps(
                     "go back to the code",
                     "q closes the panel",
@@ -1744,25 +1776,18 @@ pub const SECTIONS: &[Section] = &[
     },
     Section {
         title: "Git Branches, Tags, Remotes",
-        modes: &[Mode::Popup, Mode::Normal, Mode::ProjectTree],
+        modes: &[Mode::Popup, Mode::Normal, Mode::ProjectTree, Mode::MarkdownPreview],
         intro: &[
-            "<Space>gb, or a click on the branch in the status bar. Type to filter; Enter on",
-            "a branch shows what can be done with it: Checkout, New Branch from it, Merge it",
-            "into the current branch, Rebase the current branch onto it, Rename, Delete.",
-            "Tags: New Tag… marks the last commit, `t` in the Git panel marks the commit under",
-            "its cursor; a tag can be looked at (no branch checked out), branched from, sent to",
-            "the remote or forgotten. Remotes: Fetch, Push the current branch there, forget the",
-            "branches that no longer exist there, change its address, or remove it; Add Remote…",
-            "asks for a name and then an address. A remote branch can be taken off the remote.",
-            "Push sends the branch only; Push Tags (<Space>gt, or its line at the top) sends the",
-            "tags, and a tag's own action sends just that one.",
-            "What destroys work the repository does not hold - a tag, a remote, a remote branch",
-            "- is asked about first; Enter says yes, Esc no.",
+            "<Space>gb, or a click on the branch in the status bar. The current branch comes first,",
+            "then those worked on last. Each tells what is left to push or pull, how far it is",
+            "from the main branch (merged: nothing of its own is left) and when its last commit was.",
+            "Tags and remotes have tabs of their own. A remote branch you have here too shows once",
+            "you type its remote: origin/. The Git panel (<Space>gg) opens the same actions.",
+            "Push sends the branch only; Push Tags sends every tag, a tag's own action just that one.",
             "When local changes are in the way of a checkout, Smart Checkout puts them away,",
-            "checks out, and brings them back. Open files with no unsaved edits reload.",
-            "Update Project, Push and Fetch are at its top; they run in the background with",
-            "git's progress at the bottom. git never asks for a password here: use an ssh agent",
-            "or a credential helper (Keychain). Unsaved files are saved first.",
+            "checks out, and brings them back. Unsaved files are saved first; open ones reload.",
+            "Push, Update Project and Fetch run in the background. git never asks for a password",
+            "here: use an ssh agent or a credential helper.",
         ],
         entries: &[
             entry(
@@ -1771,7 +1796,7 @@ pub const SECTIONS: &[Section] = &[
             )
             .steps(
                 "switch or create a branch",
-                "<Space>gb lists branches, tags and remotes; pick one for its actions",
+                "<Space>gb lists them with their state; <CR> switches, <Space> shows more",
             ),
             entry(
                 &["<Space>gu"],
@@ -1794,10 +1819,27 @@ pub const SECTIONS: &[Section] = &[
                 "Push Tags: send every tag to the remote (Push sends the branch only)",
             )
             .steps("publish the tags you made", "<Space>gt pushes every tag to the remote"),
-            entry(&["<CR>"], "pick: a branch's actions, then the action")
+            entry(&["<CR>"], "switch to the branch; on the current one, a tag or a remote: its actions")
                 .steps(
-                    "act on a branch",
-                    "<CR> on a branch, then Checkout (or Merge, Rename, Delete ...)",
+                    "switch branches",
+                    "<Space>gb, a few letters of the name, <CR>",
+                ),
+            entry(&["{name}<CR>"], "a name nothing has yet: create the branch, tag or remote")
+                .steps(
+                    "start new work",
+                    "<Space>gb, type fix/typo and press <CR>: made from the current branch and checked out",
+                ),
+            entry(&["<Tab>"], "the next tab: Branches, Tags, Remotes")
+                .steps("tag a release", "<Space>gb, <Tab>, type v1.0 and press <CR>"),
+            entry(&["<Space>"], "the selected line's actions, each with its key")
+                .steps(
+                    "merge, rename or delete a branch",
+                    "<Space> on it, then m to merge it, R to rename it or d to delete it",
+                ),
+            entry(&["j", "k"], "in the actions: the next / previous one")
+                .steps(
+                    "reach an action without leaving the home row",
+                    "<Space> on a branch, then jj and <CR> for the third action",
                 ),
             entry(&["<Esc>"], "back to the list; from the list, close")
                 .steps(
@@ -1810,107 +1852,84 @@ pub const SECTIONS: &[Section] = &[
         title: "Commit dialog",
         modes: &[
             Mode::CommitFiles,
+            Mode::CommitDiff,
             Mode::CommitMessage,
             Mode::Normal,
             Mode::ProjectTree,
+            Mode::MarkdownPreview,
         ],
         intro: &[
-            "A popup over the editor. Closing it keeps the ticks",
-            "and the message for next time. The commit runs in the background (slow hooks don't",
-            "stop you working); done, the dialog closes; refused, it stays. On the right, the selected",
-            "file's diff against the last commit: added lines green, removed lines grey.",
-            "Changed files are ticked, Unversioned Files are not; only ticked files are committed,",
-            "and unversioned ones are added to git first. The colours are the git colours.",
-            "The files are grouped under their folders: a folder's title selects it, l or <CR> opens",
-            "or closes it, h closes an open title or selects the folder above, <Space> ticks or",
-            "unticks every file under it (a click on the title's [x] does too).",
-            "Keys go to the file list or, after <Tab>, to the message box below it. Mouse: a click",
-            "picks a file, a click on its [x] ticks it, a double click shows its diff.",
-            "The message box is a small vim editor: you type in INSERT mode; <Esc> gives NORMAL",
-            "mode with the usual motions (w b 0 $ j k ...), v / V to select, y to copy, d to cut,",
-            "p to paste, u to undo, i / a / o to type again. Copy and paste share the clipboard",
-            "with the editor. Its mode shows in the box's bottom right corner.",
+            "Three panes: the changed files, the selected one's diff, and the message on top.",
+            "<Tab> goes from one to the next. What is ticked is committed: ✓ whole, ◐ in part,",
+            "○ not. Changed files start ticked, new files do not; ticking one adds it to git. Files",
+            "stand under their folders, whose tick stands for every file in them.",
+            "The message is a small vim editor: <Esc> gives NORMAL mode, with the usual motions,",
+            "v / V, y, d, p and u; copy and paste share the clipboard with the editor. The number",
+            "beside its first line turns red when that gets too long.",
+            "Closing the dialog keeps the ticks and the message. The commit runs in the background;",
+            "refused (a hook), the dialog stays. Mouse: a click picks a file, a line or a pane, one on",
+            "a tick ticks it, and the keys along the bottom can be clicked.",
         ],
         entries: &[
-            entry(&["j", "k", "<Down>", "<Up>"], "move down / up the files")
+            entry(&["<Tab>"], "the next pane: files, diff, message")
                 .steps(
-                    "go through the changed files",
-                    "j moves to the next file; its diff shows beside the list",
+                    "go through a commit from start to end",
+                    "pick the files, <Tab> to check the diff, <Tab> to write the message",
                 ),
             entry(
+                &["j", "k", "<Down>", "<Up>"],
+                "the next / previous file; in the diff: the next / previous change",
+            )
+            .steps(
+                "go through what changed",
+                "j moves to the next file; its diff shows beside the list",
+            ),
+            entry(
                 &["<Space>"],
-                "tick or untick the file (all of its changes); on a folder: every file under it",
-            )
-            .steps(
-                "choose what goes in the commit",
-                "<Space> on a file ticks it; on a folder it ticks every file in it",
-            ),
-            entry(
-                &["]c", "[c"],
-                "move » to the next / previous change (block of lines) of the file in the diff",
-            )
-            .steps(
-                "look at one change of a file at a time",
-                "]c moves the » to the next block of changed lines in the diff",
-            ),
-            entry(
-                &["x"],
-                "tick or untick the » change: commit only some of a file ([-] in the list)",
+                "tick or untick the file, or every file of the folder; in the diff: the change",
             )
             .steps(
                 "commit only part of a file",
-                "]c to a block, x to untick it: the commit leaves it out, the file shows [-]",
+                "<Tab> to the diff, j to a change, <Space> leaves it out: the file shows ◐",
             ),
-            entry(
-                &["J", "K"],
-                "move » to the next / previous changed line of the file in the diff",
-            )
-            .steps("go line by line through a change", "J moves the » to the next changed line"),
-            entry(
-                &["X"],
-                "tick or untick just the » line (a click on a line's tick column does too)",
-            )
-            .steps(
-                "leave a single line out of the commit",
-                "J to the line, X to untick just that line",
-            ),
+            entry(&["v"], "in the diff: go and tick line by line (again: whole changes)")
+                .steps(
+                    "leave a single line out of the commit",
+                    "<Tab> to the diff, v, j to the line, <Space>",
+                ),
+            entry(&["a"], "tick or untick every file of the group")
+                .steps(
+                    "commit just one of many files",
+                    "a unticks them all, then <Space> on the one",
+                ),
             entry(&["Ctrl+D", "Ctrl+U"], "scroll the diff down / up")
                 .steps(
                     "read a long diff",
                     "Ctrl+D scrolls the diff down half a page",
                 ),
-            entry(
-                &["<CR>"],
-                "the file's diff, side by side (q goes back); on a folder: open or close it",
-            )
-            .steps(
-                "see a file's changes in full",
-                "<CR> on a file shows its diff side by side; q comes back",
-            ),
-            entry(
-                &["l"],
-                "open the file in the editor (closes the dialog); on a folder: open or close it",
-            )
-            .steps(
-                "fix something you spot before committing",
-                "l on a file opens it in the editor and closes the dialog",
-            ),
-            entry(
-                &["h"],
-                "on an open folder title: close it; on a file: its folder's title",
-            )
-            .steps("fold a folder away in the list", "h on an open folder closes it"),
-            entry(
-                &["<Tab>", "i"],
-                "type the commit message (<Tab> goes back to the files)",
-            )
-            .steps(
-                "write the commit message",
-                "i, type the message, <Tab> to go back to the files",
-            ),
+            entry(&["<CR>"], "the file's diff, side by side (q goes back); on a folder: open or close it")
+                .steps(
+                    "see a file's changes in full",
+                    "<CR> on a file shows its diff side by side; q comes back",
+                ),
+            entry(&["h"], "in the files: close the folder, or go to the one above")
+                .steps(
+                    "fold away files you are done with",
+                    "h on a file goes to its folder, h again closes it; l opens it",
+                ),
+            entry(&["l"], "in the files: open the file in the editor (closes the dialog), or the folder")
+                .steps(
+                    "fix something you spot before committing",
+                    "l on a file opens it in the editor and closes the dialog",
+                ),
+            entry(&["i"], "write the message (<Tab> goes back to the files)")
+                .steps(
+                    "write the commit message",
+                    "i, type the message, <Tab> to go back to the files",
+                ),
             entry(
                 &["<Esc>"],
-                "in the message: NORMAL mode; in NORMAL mode, back to the files",
+                "in the message: NORMAL mode, then the files; in the diff: the files",
             )
             .steps(
                 "edit the message with vim keys",
@@ -1923,7 +1942,7 @@ pub const SECTIONS: &[Section] = &[
             .steps("move words around in the message", "V on a line, d, then p elsewhere"),
             entry(
                 &["Ctrl+A", "A"],
-                "Amend: rewrite the last commit (starts from its message); A in the file list",
+                "Amend: rewrite the last commit (starts from its message); A outside the message",
             )
             .steps(
                 "fix the last commit",
@@ -1931,7 +1950,7 @@ pub const SECTIONS: &[Section] = &[
             ),
             entry(
                 &["Ctrl+C", "c"],
-                "commit the ticked files (Ctrl+C also while typing; c in the file list)",
+                "commit the ticked files (Ctrl+C also while typing); with no message, write one first",
             )
             .steps(
                 "make the commit",
@@ -1939,12 +1958,12 @@ pub const SECTIONS: &[Section] = &[
             ),
             entry(
                 &["Ctrl+P", "P"],
-                "commit, then push (Ctrl+P also while typing; P in the file list)",
+                "commit, then push (Ctrl+P also while typing)",
             )
             .steps("commit and share in one go", "Ctrl+P commits, then pushes the branch"),
             entry(
                 &["d"],
-                "roll the file back to the last commit (asks first; its changes are lost)",
+                "in the files: roll the file back to the last commit (asks first; its changes are lost)",
             )
             .steps(
                 "throw away a file's changes",
@@ -1967,13 +1986,15 @@ pub const SECTIONS: &[Section] = &[
             Mode::Popup,
             Mode::Normal,
             Mode::ProjectTree,
+            Mode::MarkdownPreview,
         ],
         intro: &[
             "When a merge, rebase, Update Project or Smart Checkout stops at conflicts, the",
-            "Conflicts dialog opens: the files to resolve. A merge window shows",
-            "Yours | Result | Theirs; changes that don't conflict are already in the result, red",
-            "rows are conflicts, » « mark the current one. When none are left, a merge goes on to",
-            "the Commit dialog (its message ready); a rebase continues with c.",
+            "Conflicts dialog opens: the files to resolve; resolved ones stay, ticked. A merge window",
+            "shows Yours | Result | Theirs (the result below in a narrow terminal); changes that don't",
+            "conflict are already in the result, red rows are conflicts, a bar marks the current one.",
+            "When none are left, a merge goes on to the Commit dialog (its message ready); a rebase",
+            "continues with c. The keys along the bottom can be clicked.",
         ],
         entries: &[
             entry(&["<Space>gm"], "open the Conflicts dialog")
@@ -1997,44 +2018,58 @@ pub const SECTIONS: &[Section] = &[
                 "resolve a file change by change",
                 "<CR> opens yours, the result and theirs side by side",
             ),
-            entry(&["a"], "in the dialog: abort the merge or rebase")
+            entry(&["a"], "in the dialog: abort the merge or rebase; asks first, a again says yes")
                 .steps(
                     "give up on a merge that went wrong",
-                    "a aborts it: the branch is back as before the merge",
+                    "a, then a again: the branch is back as before the merge",
                 ),
             entry(&["c"], "in the dialog, all resolved: continue the rebase")
                 .steps(
                     "go on with a rebase once the conflicts are fixed",
                     "c continues the rebase with the next commit",
                 ),
-            entry(&["]c", "[c"], "merge window: next / previous change")
+            entry(
+                &["j", "k", "]c", "[c"],
+                "merge window: next / previous change (in the dialog, j and k: file)",
+            )
+            .steps(
+                "go through the conflicts in a file",
+                "j goes to the next change in the merge window",
+            ),
+            entry(
+                &["y", "t", "b", "x"],
+                "merge window: yours, theirs, both or neither for the current change",
+            )
+            .steps(
+                "resolve a conflict",
+                "y keeps your lines, t theirs, b both, x the text from before; then the next conflict",
+            ),
+            entry(&["u"], "merge window: take the last choice back")
                 .steps(
-                    "go through the conflicts in a file",
-                    "]c goes to the next change in the merge window",
+                    "change your mind",
+                    "u undoes the choice and goes back to its conflict",
                 ),
             entry(
                 &[">>", "<<"],
-                "take yours / theirs for the current change (both, one after the other)",
+                "take yours / theirs too: one after the other keeps both, in that order",
             )
             .steps(
-                "pick a side for one change",
-                ">> takes your lines for it, << theirs; both puts one after the other",
+                "keep both sides, theirs first",
+                "<< takes theirs; once more on that change, >> adds yours after it",
             ),
-            entry(&["x"], "neither side: keep the base text")
-                .steps(
-                    "drop both sides of a change",
-                    "x keeps the text as it was before either side changed it",
-                ),
-            entry(&["Ctrl+S"], "save the result: the file is resolved")
+            entry(&["<CR>", "Ctrl+S"], "merge window: save the result, the file is resolved")
                 .steps(
                     "finish a file",
-                    "Ctrl+S saves the result and marks the file resolved",
+                    "<CR> saves the result; with conflicts left it goes to the next one",
                 ),
-            entry(&["q", "<Esc>"], "close the merge window, nothing saved")
-                .steps(
-                    "leave the merge for later",
-                    "q closes the window; nothing is saved",
-                ),
+            entry(
+                &["q", "<Esc>"],
+                "close the merge window, nothing saved; asks once you made choices",
+            )
+            .steps(
+                "leave the merge for later",
+                "q asks, <CR> leaves, <Esc> stays",
+            ),
         ],
     },
     Section {
@@ -2043,13 +2078,24 @@ pub const SECTIONS: &[Section] = &[
         intro: &[
             "The last commit on the left, the current text on the right, line by line. Changed",
             "rows are blue (the changed characters brighter), added green, removed grey; a darker",
-            "row is a gap opposite them. » marks the change you jumped to.",
+            "row is a gap opposite them. Long unchanged stretches are folded. A bar marks the change",
+            "you went to; the keys along the bottom can be clicked.",
         ],
         entries: &[
-            entry(&["j", "k", "<Down>", "<Up>"], "scroll a line down / up")
+            entry(
+                &["j", "k", "<Down>", "<Up>"],
+                "next / previous change; through a tall one first",
+            )
+            .steps("read what changed", "j goes to the next change, round to the first"),
+            entry(&["h", "l", "<Left>", "<Right>"], "long lines: move to the left / right")
                 .steps(
-                    "read a diff line by line",
-                    "j scrolls both sides down a line",
+                    "read the end of a long line",
+                    "l moves both sides, h moves back",
+                ),
+            entry(&["z"], "diff: show the whole file (again: fold what didn't change)")
+                .steps(
+                    "see a change in its surroundings",
+                    "z shows every line, the change stays in sight",
                 ),
             entry(&["Ctrl+D", "Ctrl+U"], "scroll half a page down / up")
                 .steps(
@@ -2068,12 +2114,17 @@ pub const SECTIONS: &[Section] = &[
             .steps("jump from change to change", "]c goes to the next change, round to the first"),
             entry(
                 &[">>", "do"],
-                "roll back the » change: in the editor (<Space>gd), or on disk (Commit dialog)",
+                "roll back the current change: in the editor (<Space>gd), or on disk (Commit dialog)",
             )
             .steps(
                 "undo one change from the diff",
                 ">> on a change puts back the committed lines",
             ),
+            entry(&["x"], "diff: roll the current change back too; on disk it asks first")
+                .steps(
+                    "undo one change without a slip",
+                    "x puts the committed lines back; in the Commit dialog's diff, x again confirms",
+                ),
             entry(&["q", "<Esc>"], "close, back to where you were")
                 .steps(
                     "go back",
@@ -2083,7 +2134,7 @@ pub const SECTIONS: &[Section] = &[
     },
     Section {
         title: "Project tool window",
-        modes: &[Mode::ProjectTree, Mode::Normal],
+        modes: &[Mode::ProjectTree, Mode::Normal, Mode::MarkdownPreview],
         intro: &[
             "The file tree on the left. yked FOLDER opens with it. While it shows, the file you",
             "edit is selected in it, its folders opened. Renaming an open file keeps its tab (and",
@@ -2264,8 +2315,13 @@ pub const SECTIONS: &[Section] = &[
     },
     Section {
         title: "Search Everywhere",
-        modes: &[Mode::Popup, Mode::Normal, Mode::ProjectTree],
-        intro: &["Find a file by typing parts of its name; Tab switches to searching the text."],
+        modes: &[Mode::Popup, Mode::Normal, Mode::ProjectTree, Mode::MarkdownPreview],
+        intro: &[
+            "Find a file by typing parts of its name; Tab switches to searching the text. The files",
+            "shown lately come first until you type. Names have their git colour and letter, and",
+            "when there is room the selected file, or the code around a match, shows too.",
+            "How the Text tab searches is under \"Find and Replace in Files\".",
+        ],
         entries: &[
             entry(&["<Space><Space>", "<Space>ff"], "open Search Everywhere")
                 .steps(
@@ -2286,9 +2342,10 @@ pub const SECTIONS: &[Section] = &[
     },
     Section {
         title: "Find and Replace in Files",
-        modes: &[Mode::Popup, Mode::Normal, Mode::ProjectTree],
+        modes: &[Mode::Popup, Mode::Normal, Mode::ProjectTree, Mode::MarkdownPreview],
         intro: &[
-            "Search the text of every project file; results show the line and a preview.",
+            "Search the text of every project file, on Search Everywhere's Text tab; results show",
+            "the line and a preview.",
             "Unsaved text in open tabs is searched too; .gitignore'd and binary files are skipped.",
             "Each match is within one line, and the search stops at 1,000 matches.",
             "",
@@ -2319,19 +2376,19 @@ pub const SECTIONS: &[Section] = &[
             "",
         ],
         entries: &[
-            entry(&["<Space>/", "<Space>sg"], "open Find in Files")
+            entry(&["<Space>/", "<Space>sg"], "search the files' text (Search Everywhere's Text tab)")
                 .steps(
                     "find where something is used in the project",
                     "<Space>/, type the name: every match shows with its line; <CR> opens one",
                 ),
-            entry(&["<Space>sw"], "Find in Files for the word under the cursor")
+            entry(&["<Space>sw"], "search the files' text for the word under the cursor")
                 .steps(
                     "find every use of a name without typing it",
                     "on a function's name, <Space>sw lists every line that has it",
                 ),
             entry(
                 &["<Space>sb"],
-                "Find in Files over this file only (Ctrl+D: the whole project)",
+                "search the text of this file only (Ctrl+D: the whole project)",
             )
             .steps(
                 "find a line in a long file and see the others like it",
@@ -2339,21 +2396,26 @@ pub const SECTIONS: &[Section] = &[
             ),
             entry(
                 &["<Space>sR"],
-                "open the last search again (Find in Files or Search Everywhere), as you left it",
+                "open the last search again (Search Everywhere or Replace in Files), as you left it",
             )
             .steps(
                 "go back to the results you were working through",
-                "after <Esc> closed Find in Files, <Space>sR brings it back with the same text",
+                "after <Esc> closed Search Everywhere, <Space>sR brings it back with the same text",
             ),
             entry(&["<Space>sc"], "the commands you ran before; <CR> runs one again")
                 .steps(
                     "run an earlier : command without typing it again",
                     "<Space>sc, type part of it to narrow the list, <CR> runs the one marked",
                 ),
+            entry(&["<Tab>"], "in the commands you ran before: change the one marked before running it")
+                .steps(
+                    "run nearly the same command again",
+                    "<Space>sc, pick a :s command, <Tab> puts it after the : to edit; <CR> runs it",
+                ),
             entry(&["<Space>sr"], "open Replace in Files")
                 .steps(
                     "rename something across the project",
-                    "<Space>sr, type the old name, <Tab>, the new one, then Ctrl+A to replace all",
+                    "<Space>sr, type the old name, <Tab>, the new one, then Ctrl+A <CR> to replace all",
                 ),
             entry(
                 &["Ctrl+T", "Ctrl+E", "Ctrl+G"],
@@ -2375,11 +2437,11 @@ pub const SECTIONS: &[Section] = &[
             .steps("type the replacement", "<Tab> goes to the replacement field and back"),
             entry(
                 &["Ctrl+R", "Ctrl+A"],
-                "replace the selected match / replace all",
+                "replace the selected match / replace all (asks first)",
             )
             .steps(
                 "replace one match or all of them",
-                "Ctrl+R replaces the selected match only; Ctrl+A every one shown",
+                "Ctrl+R replaces the selected match only; Ctrl+A, then <CR>, every one shown",
             ),
             entry(&["<CR>"], "open the file at the match")
                 .steps(
@@ -2693,12 +2755,12 @@ pub const SECTIONS: &[Section] = &[
     },
     Section {
         title: "This help",
-        modes: &[Mode::Normal, Mode::ProjectTree, Mode::Popup],
+        modes: &[Mode::Normal, Mode::ProjectTree, Mode::Popup, Mode::MarkdownPreview],
         intro: &[
             "Type to filter: a key like Ctrl+R or a word like delete. The list on the left shows",
             "each section and how many keys it has; the badges after a title name the modes its",
-            "keys work in. The help opens at the section about where you are (the Project tree,",
-            "a Markdown preview, the Git panel ...).",
+            "keys work in. Under the keys: when to use the selected one, and an example. The help",
+            "opens at the section about where you are (the Project tree, the Git panel ...).",
         ],
         entries: &[
             entry(
@@ -2715,45 +2777,40 @@ pub const SECTIONS: &[Section] = &[
                     "<Tab> jumps to the next section",
                 ),
             entry(
-                &["Ctrl+X"],
-                "show or hide when to use each key, with an example",
+                &["<Down>", "<Up>"],
+                "select the next / previous key (the other Popups keys work too)",
             )
             .steps(
                 "learn how and when to use a key",
-                "Ctrl+X shows a line like this one under every key; again hides them",
+                "<Down> to a key: what it is for and an example show under the list",
             ),
-            entry(
-                &["<Down>", "<Up>"],
-                "scroll (the other Popups keys work too)",
-            )
-            .steps("read on", "<Down> scrolls a line, <Up> back"),
         ],
     },
 ];
 
-/// One line of the help as shown.
+/// One row of the help.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Row {
     Title(&'static str),
     Text(&'static str),
-    Entry {
-        keys: &'static [&'static str],
-        what: &'static str,
-    },
-    /// The entry above's use and example, while examples are shown.
-    Example(&'static Example),
+    Entry(&'static Entry),
     Blank,
 }
 
-/// The help popup: the rows, filtered by what is typed, and how far it is scrolled.
+/// The help popup: the rows, filtered by what is typed, and the selected one.
 pub struct Help {
     query: String,
     /// The cursor's char offset into the query.
     cursor: usize,
     rows: Vec<Row>,
-    top: usize,
-    /// `Ctrl+X`: each entry's use and example shown under it.
-    examples: bool,
+    /// An entry's row; or a title's, right after going to its section, to read it from the top.
+    selected: usize,
+    /// The first screen line shown; drawing moves it to keep the selection in sight.
+    pub scroll: Cell<usize>,
+    /// The section was gone to: drawing puts its title at the top, once.
+    pub is_section_top: Cell<bool>,
+    /// The row each screen line drawn belongs to, for clicks.
+    pub drawn: RefCell<Vec<usize>>,
 }
 
 /// A section in the help's list on the left: its title and how many of its keys show.
@@ -2777,18 +2834,16 @@ impl Help {
             query: String::new(),
             cursor: 0,
             rows: Vec::new(),
-            top: 0,
-            examples: false,
+            selected: 0,
+            scroll: Cell::new(0),
+            is_section_top: Cell::new(true),
+            drawn: RefCell::new(Vec::new()),
         };
         help.refresh();
         if let Some(section) = help.sections().iter().find(|listed| listed.title == title) {
-            help.top = section.row;
+            help.selected = section.row;
         }
         help
-    }
-
-    pub fn query(&self) -> &str {
-        &self.query
     }
 
     /// The typed query as the rows are matched against it: lowercase, `<c-r>` as `ctrl+r`;
@@ -2807,46 +2862,81 @@ impl Help {
                     entries: 0,
                     row,
                 }),
-                Row::Entry { .. } => {
+                Row::Entry(_) => {
                     if let Some(last) = sections.last_mut() {
                         last.entries += 1;
                     }
                 }
-                Row::Text(_) | Row::Example(_) | Row::Blank => {}
+                Row::Text(_) | Row::Blank => {}
             }
         }
         sections
     }
 
-    /// Which of `sections()` the first row shown belongs to.
+    /// Which of `sections()` the selected row belongs to.
     pub fn current_section(&self) -> usize {
         self.sections()
             .iter()
-            .rposition(|listed| listed.row <= self.top)
+            .rposition(|listed| listed.row <= self.selected)
             .unwrap_or(0)
     }
 
-    /// `<Tab>`: the next section to the top (after the last, the first again).
+    /// `<Tab>`: the next section, from its top (after the last, the first again).
     pub fn next_section(&mut self) {
         let sections = self.sections();
         if sections.is_empty() {
             return;
         }
         let next = (self.current_section() + 1) % sections.len();
-        self.top = sections[next].row;
+        self.selected = sections[next].row;
+        if !self.pattern().is_empty() {
+            // no explanation to read: straight to its first match
+            self.selected += 1;
+        }
+        self.is_section_top.set(true);
     }
 
     pub fn rows(&self) -> &[Row] {
         &self.rows
     }
 
-    /// The first row shown.
-    pub fn top(&self) -> usize {
-        self.top
+    pub fn selected(&self) -> usize {
+        self.selected
     }
 
-    pub fn scroll_by(&mut self, rows: isize) {
-        self.top = crate::text::moved_within(self.top, rows, self.rows.len());
+    /// The selected entry; none while a section is read from its title.
+    pub fn selected_entry(&self) -> Option<&'static Entry> {
+        match self.rows.get(self.selected) {
+            Some(Row::Entry(entry)) => Some(entry),
+            _ => None,
+        }
+    }
+
+    /// Goes `by` entries down, or up when negative.
+    pub fn move_by(&mut self, by: isize) {
+        let entries: Vec<usize> = (0..self.rows.len())
+            .filter(|&row| matches!(self.rows[row], Row::Entry(_)))
+            .collect();
+        let before = entries.partition_point(|&row| row < self.selected);
+        // from a title, the first one down is the entry after it
+        let from = if by > 0 && self.selected_entry().is_none() {
+            before as isize - 1
+        } else {
+            before as isize
+        };
+        let last = entries.len().saturating_sub(1) as isize;
+        let to = from.saturating_add(by).clamp(0, last);
+        if let Some(&row) = entries.get(to as usize) {
+            self.selected = row;
+        }
+    }
+
+    /// A click on screen line `line` of the list.
+    pub fn select(&mut self, line: usize) {
+        let row = self.drawn.borrow().get(line).copied();
+        if let Some(row) = row.filter(|&row| matches!(self.rows[row], Row::Entry(_))) {
+            self.selected = row;
+        }
     }
 
     /// Everything when the query is empty; otherwise the matching entries under their titles.
@@ -2854,7 +2944,7 @@ impl Help {
         let query = self.pattern();
         self.rows.clear();
         for section in SECTIONS {
-            let matching: Vec<&Entry> = section
+            let matching: Vec<&'static Entry> = section
                 .entries
                 .iter()
                 .filter(|entry| query.is_empty() || entry_matches(entry, &query))
@@ -2871,56 +2961,13 @@ impl Help {
                 }
             }
             for entry in matching {
-                self.rows.push(Row::Entry {
-                    keys: entry.keys,
-                    what: entry.what,
-                });
-                if self.examples
-                    && let Some(example) = &entry.example
-                {
-                    self.rows.push(Row::Example(example));
-                }
+                self.rows.push(Row::Entry(entry));
             }
             self.rows.push(Row::Blank);
         }
-        self.top = 0;
-    }
-
-    /// Whether each entry's use and example shows under it.
-    pub fn shows_examples(&self) -> bool {
-        self.examples
-    }
-
-    /// `Ctrl+X`: examples shown or hidden, the same row staying at the top.
-    pub fn toggle_examples(&mut self) {
-        let shown = self.rows.get(self.top).cloned();
-        self.examples = !self.examples;
-        self.refresh();
-        // an example row at the top was hidden: its entry instead
-        let shown = match shown {
-            Some(Row::Example(example)) => self.entry_of(example),
-            shown => shown,
-        };
-        if let Some(row) = shown.and_then(|shown| self.rows.iter().position(|row| *row == shown)) {
-            self.top = row;
-        }
-    }
-
-    /// The entry row whose example `example` is.
-    fn entry_of(&self, example: &Example) -> Option<Row> {
-        let entry = SECTIONS
-            .iter()
-            .flat_map(|section| section.entries.iter())
-            .find(|entry| {
-                entry
-                    .example
-                    .as_ref()
-                    .is_some_and(|own| std::ptr::eq(own, example))
-            })?;
-        Some(Row::Entry {
-            keys: entry.keys,
-            what: entry.what,
-        })
+        // the first match; with nothing typed, the first section from its title
+        self.selected = usize::from(!query.is_empty() && !self.rows.is_empty());
+        self.scroll.set(0);
     }
 }
 
@@ -3064,7 +3111,7 @@ mod tests {
         assert!(
             help.rows()
                 .iter()
-                .any(|row| matches!(row, Row::Entry { what, .. } if what.contains("redo")))
+                .any(|row| matches!(row, Row::Entry(entry) if entry.what.contains("redo")))
         );
         help.clear();
         for c in "ctrl+r".chars() {
@@ -3116,26 +3163,41 @@ mod tests {
     }
 
     #[test]
-    fn examples_show_under_their_entries_and_hide_again() {
+    fn the_arrows_go_from_key_to_key_past_titles_and_explanations() {
         let mut help = Help::open_at("Changing text");
-        let top = help.rows()[help.top()].clone();
-        let without = help.rows().len();
-        help.toggle_examples();
-        assert!(help.shows_examples());
-        assert!(help.rows().len() > without);
+        assert_eq!(help.selected_entry(), None, "the section, from its title");
+        let entries = section("Changing text").unwrap().entries;
+        help.move_by(1);
+        assert_eq!(help.selected_entry(), Some(&entries[0]));
+        help.move_by(2);
+        assert_eq!(help.selected_entry(), Some(&entries[2]));
+        help.move_by(-2);
+        assert_eq!(help.selected_entry(), Some(&entries[0]));
+        help.move_by(-1);
         assert_eq!(
-            help.rows()[help.top()],
-            top,
-            "the same row stays at the top"
+            help.sections()[help.current_section()].title,
+            "Typing (INSERT mode)"
         );
-        let entry = help
-            .rows()
-            .iter()
-            .position(|row| matches!(row, Row::Example(_)))
-            .expect("an example");
-        assert!(matches!(help.rows()[entry - 1], Row::Entry { .. }));
-        help.toggle_examples();
-        assert_eq!(help.rows().len(), without);
+        help.move_by(-100_000);
+        assert_eq!(help.selected_entry(), Some(&SECTIONS[0].entries[0]));
+        help.move_by(100_000);
+        assert_eq!(
+            help.selected_entry(),
+            SECTIONS.last().unwrap().entries.last()
+        );
+        // up from a title: the entry before it
+        let mut help = Help::open_at("Changing text");
+        help.move_by(-1);
+        assert_eq!(
+            help.sections()[help.current_section()].title,
+            "Typing (INSERT mode)"
+        );
+        // a filter selects its first match; one that finds nothing, nothing
+        help.edit_query(|query| *query = "redo".to_string());
+        assert!(help.selected_entry().unwrap().what.contains("redo"));
+        help.edit_query(|query| *query = "no such key".to_string());
+        help.move_by(1);
+        assert_eq!(help.selected_entry(), None);
     }
 
     #[test]
@@ -3144,18 +3206,21 @@ mod tests {
         assert_eq!(help.current_section(), 0);
         help.next_section();
         assert_eq!(help.current_section(), 1);
-        assert_eq!(help.rows()[help.top()], Row::Title(SECTIONS[1].title));
-        // inside a section, the list marks it
-        help.scroll_by(2);
-        assert_eq!(help.current_section(), 1);
-        let last = help.sections().len() - 1;
-        help.top = help.sections()[last].row;
+        assert_eq!(help.rows()[help.selected()], Row::Title(SECTIONS[1].title));
+        // from inside the last section, the first again
+        help.move_by(100_000);
+        assert_eq!(help.current_section(), help.sections().len() - 1);
         help.next_section();
         assert_eq!(help.current_section(), 0);
+        // while filtering, straight to the section's first match
+        help.edit_query(|query| *query = "ctrl+v".to_string());
+        help.next_section();
+        assert_eq!(help.current_section(), 1);
+        assert!(help.selected_entry().is_some());
 
         let help = Help::open_at("Marks");
-        assert_eq!(help.rows()[help.top()], Row::Title("Marks"));
-        assert_eq!(Help::open_at("no such section").top(), 0);
+        assert_eq!(help.rows()[help.selected()], Row::Title("Marks"));
+        assert_eq!(Help::open_at("no such section").selected(), 0);
     }
 
     #[test]
@@ -3176,14 +3241,5 @@ mod tests {
                 .iter()
                 .any(|listed| listed.title.contains("VISUAL"))
         );
-    }
-
-    #[test]
-    fn scrolling_stays_inside_the_rows() {
-        let mut help = Help::open();
-        help.scroll_by(-3);
-        assert_eq!(help.top(), 0);
-        help.scroll_by(100_000);
-        assert_eq!(help.top(), help.rows().len() - 1);
     }
 }

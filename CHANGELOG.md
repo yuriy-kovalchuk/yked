@@ -7,6 +7,86 @@ refuses a tag with no section or an empty one rather than publishing notes nobod
 
 ## [Unreleased]
 
+### Added
+
+- **Graphite**, a new theme and the default: a near-black editor between soft grey panels.
+  Darcula is still in the theme picker; a project that names its theme keeps it.
+- **The cursor's line is shaded**, **indent guides** follow the file's own indent, and a
+  **scrollbar** shows in text longer than its window.
+- **Git letters** (`M` `A` `R` `D` `U`, `!` for a conflict) at the end of changed files' rows in
+  the project tree.
+- **A colour for each mode** on the status bar's label: Normal, Insert, Visual, Replace,
+  Command, and one for the tree, popups, git windows and Markdown pages.
+- **Leaving a Markdown preview without `<Tab>`**: the window keys (`Ctrl+H` ... `Ctrl+L`,
+  `Ctrl+W ...`), `H` / `L`, `[b` / `]b` and every `<Space>` key work on the page, which stays
+  rendered; those about a word or a line take the page's.
+
+- **Copying code blocks from a Markdown preview**: `y` with nothing selected copies the whole
+  block at the cursor as the file has it. A selection inside a block no longer takes its margin,
+  padding or language along.
+
+### Changed
+
+- **Search Everywhere** (`<Space><Space>`) redrawn: the files shown lately come first, the
+  selected file (or the code around a match) is previewed, names have their git colour and
+  letter, and the keys are along the bottom, in place of the tips. A match far along its line is
+  brought into view. Recent Files and Open Files look the same.
+- **One search window**: `<Space>/`, `<Space>sg`, `<Space>sw` and `<Space>sb` open Search
+  Everywhere on its Text tab instead of a window of their own, and `Ctrl+D` (this file's folder
+  only) works there however it was opened. Replace in Files keeps its window.
+- **Replace in Files** (`<Space>sr`) looks like Search Everywhere, shows the selected match's
+  line before and after, and asks before `Ctrl+A` replaces everything.
+- **Themes**: the whole screen shows the theme you move to; `<Esc>` puts the old one back.
+- **New, Rename, Paste and Delete** in the project tree: a name already taken is told while you
+  type, and Delete says how many files a folder holds.
+- **Settings** and the `<Space>` key guide redrawn; a long guide goes on in another column.
+- **The status bar's label** names the popup that is open (`SETTINGS`, `HELP` ...) instead of
+  `SEARCH` for all of them.
+- **The project tree** has the open file selected from the start, not after the first key.
+- **Aborting** a merge or rebase from the Conflicts dialog asks first.
+- **Diff viewer**: `j` / `k` go from change to change instead of scrolling a line, long
+  unchanged stretches are folded (`z` shows the whole file), `h` / `l` move long lines sideways,
+  and `x` rolls the current change back (asking first when it is on disk).
+- **Conflicts dialog**: it says what is being put together and how many conflicts each file has,
+  and keeps resolved files listed, ticked. `j` / `k` move.
+- **Merge window**: `y` yours, `t` theirs, `b` both, `x` neither, `u` takes a choice back, `<CR>`
+  saves; `j` / `k` go from change to change and `h` / `l` move long lines. Leaving asks first
+  once you made choices. A narrow terminal has the result below the two sides. The mouse wheel
+  scrolls it, not the list behind it.
+- **Git panel** (`<Space>gg`): the log has the panel's width, and under it the selected commit
+  shows whole: its message, its files as a tree with added and removed lines, and the selected
+  file's diff. Branches and tags are short labels, commits tell their age. `<CR>` goes further
+  in (a branch: only its commits; a commit: its files; a file: side by side) and `<Esc>` back
+  out; `<Space>` opens the actions, on a commit now also cherry-pick, new branch, tag and
+  checkout. `n` makes a branch, tag or remote, `T` pushes the tags: the list has no command
+  rows any more. A double click on a commit opens its actions, a single one just selects it,
+  the keys along the bottom can be clicked, and a small terminal shows the pane keys go to.
+- **Commit dialog** (`<Space>gc`): three panes, the files, the diff and the message, and
+  `<Tab>` goes round them. `j` / `k` move and `<Space>` ticks in the files and in the diff
+  alike (a change, or a line after `v`), instead of `]c` `[c` `x` `J` `K` `X`. A file
+  tells its added and removed lines and git letter, a closed folder those of its files, and
+  `a` ticks a whole group. The top sums up what is committed and on which branch, the message
+  grows as you type and warns when its first line is too long, `c` without a message goes to
+  it, and the panes and the keys along the bottom can be clicked.
+- **Git Branches** (`<Space>gb`) is a table: each branch tells what is left to push or pull,
+  how far it is from the main branch (or that it is merged) and when it was last worked on.
+  `<CR>` switches at once; `<Space>` opens a branch's actions beside it, each with a key (`m`
+  merge, `r` rebase, `d` delete ...). A name nothing has yet creates the branch. Tags and
+  remotes have their own tabs (`<Tab>`), and remote branches you have here too are left out.
+  Branches and tags are listed newest first, the current branch at the top, in the Git panel
+  too. A name already taken is said while typing, and long questions are no longer cut.
+- **`:help`** looks like Search Everywhere, and its keys are a list to go through: the selected
+  one shows below in full, with when to use it and an example. `Ctrl+X`, which showed every
+  example at once, is gone.
+- **Command History** (`<Space>sc`) looks like Search Everywhere, finds a command by parts of it
+  (`sbar` finds `:%s/foo/bar/g`), and `<Tab>` puts the marked one on the `:` line to change it
+  before running it.
+- **Flat panels**: the tree, the tab strip and the status bar stand off the text by their shade
+  instead of lines and grey bars, in every theme. The active tab is open to the text and
+  underlined; the underline greys, and the tree's title lights up, while the tree has focus.
+- **Closing the last tab goes to the project tree**, shown again if it was hidden.
+- The status bar shows the file as `project › folder › file`.
+
 ## [0.1.0-alpha.4] - 2026-12-07
 
 ### Added

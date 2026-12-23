@@ -1,10 +1,12 @@
 //! Drawing the editor. Reads state, never changes it (apart from where the view is scrolled).
 
 mod branches;
+mod change_tree;
 mod command_picker;
 mod commit;
 mod conflicts;
 mod diff;
+mod diff_pane;
 mod file_dialog;
 mod find;
 mod git;
@@ -43,7 +45,7 @@ use crate::diff_view::DiffView;
 use crate::editor::{Area, Editor, Flash, JumpLabels, Preview, WindowId};
 use crate::git::blame::Blame;
 use crate::git::{FileStatus, Hunk, HunkKind, LineChanges, Status as GitStatus};
-use crate::git_panel::{Divider, GitPanel};
+use crate::git_panel::GitPanel;
 use crate::graphics::Placement;
 use crate::input::Key;
 use crate::merge_view::MergeView;
@@ -51,11 +53,15 @@ use crate::popup::Popup;
 use crate::session::MouseTarget;
 use crate::syntax::HighlightSpan;
 use crate::text::{Buffer, Position};
-use crate::vim::indent::TAB_STOP;
+use crate::vim::indent::{SHIFT_WIDTH, TAB_STOP};
 use crate::vim::{Mode, Range};
 use crate::which_key::Guide;
 
+use palettes::Palette;
+
 const GUTTER_PADDING: usize = 2;
+/// How many lines are looked at to tell a file's indent, or a blank line's.
+const INDENT_SAMPLE: usize = 200;
 /// Columns the editor keeps when the Project tool window's edge is dragged right.
 const MIN_EDITOR_WIDTH: u16 = 20;
 /// The git blame column: a date and the start of a name.
@@ -118,13 +124,51 @@ fn current_match_style() -> Style {
         .add_modifier(Modifier::BOLD)
 }
 fn status_style() -> Style {
-    Style::new().bg(theme::active().background)
+    Style::new().bg(theme::active().panel_background)
 }
-fn mode_style() -> Style {
-    let p = theme::active();
+/// The folders before the file's name in the status bar.
+fn crumb_style() -> Style {
+    Style::new().fg(theme::active().muted)
+}
+const CRUMB_SEPARATOR: &str = " › ";
+fn current_line_style() -> Style {
+    Style::new().bg(theme::active().current_line_background)
+}
+fn indent_guide_style() -> Style {
+    Style::new().fg(theme::active().indent_guide)
+}
+const INDENT_GUIDE: &str = "▏";
+fn scrollbar_style() -> Style {
+    Style::new().fg(theme::active().scrollbar)
+}
+const SCROLLBAR: &str = "▐";
+/// The mode label in the status bar, in a colour for each kind of mode.
+fn mode_style(p: Palette, mode: Mode) -> Style {
+    let background = match mode {
+        Mode::Normal | Mode::OperatorPending => p.mode_background,
+        Mode::Insert => p.mode_insert_background,
+        Mode::Replace => p.mode_replace_background,
+        Mode::Visual | Mode::VisualLine | Mode::VisualBlock => p.mode_visual_background,
+        Mode::Command => p.mode_command_background,
+        Mode::ProjectTree
+        | Mode::Popup
+        | Mode::CommitFiles
+        | Mode::CommitDiff
+        | Mode::CommitMessage
+        | Mode::DiffView
+        | Mode::MergeView
+        | Mode::GitPanel
+        | Mode::GitFilter
+        | Mode::MarkdownPreview => p.mode_panel_background,
+    };
+    let text = if background == p.mode_background {
+        p.mode_text
+    } else {
+        palettes::text_on(background)
+    };
     Style::new()
-        .fg(p.mode_text)
-        .bg(p.mode_background)
+        .fg(text)
+        .bg(background)
         .add_modifier(Modifier::BOLD)
 }
 
@@ -154,14 +198,14 @@ pub struct ScreenLayout {
     dividers: Vec<Rect>,
     /// The popup's result rows and the first shown, while a popup is open.
     popup_rows: Option<(Rect, usize)>,
-    /// The Commit dialog's file list and the clickable hit each line is, while nothing covers it.
-    commit_rows: Option<(Rect, Vec<Option<commit::Hit>>)>,
-    /// The Commit dialog's diff and its first line shown, while nothing covers it.
-    commit_diff: Option<(Rect, usize)>,
-    /// The leader's guide's rows, one per key, while it shows.
-    which_key: Option<Rect>,
+    /// Where the Commit dialog drew its panes and keys, while nothing covers it.
+    commit: Option<commit::Drawn>,
+    /// Where each key of the leader's guide is, while it shows.
+    which_key: Vec<Rect>,
     /// Where the Git panel drew its dividers and rows, while nothing covers it.
     git: Option<git::Drawn>,
+    /// The keys along the bottom of what is on top, where they can be clicked.
+    keys: Vec<(Rect, Key)>,
     /// Whether a popup, panel or the leader's guide was drawn over the windows: the terminal
     /// draws images over text, so they would cover it.
     covered: bool,
@@ -189,56 +233,23 @@ impl ScreenLayout {
 
     pub fn target_at(&self, editor: &Editor, x: u16, y: u16) -> MouseTarget {
         let point = ratatui::layout::Position::new(x, y);
-        if let Some(rows) = self.which_key.filter(|rows| rows.contains(point)) {
-            return MouseTarget::WhichKey(usize::from(y - rows.y));
+        if let Some(index) = self.which_key.iter().position(|key| key.contains(point)) {
+            return MouseTarget::WhichKey(index);
         }
-        if let Some(drawn) = &self.git {
-            // the panel counts as its rows, so its own parts are asked about first
-            if drawn.dividers[0].contains(point) {
-                return MouseTarget::GitEdge {
-                    divider: Divider::Left,
-                    at: x,
-                };
-            }
-            if drawn.dividers[1].contains(point) {
-                return MouseTarget::GitEdge {
-                    divider: Divider::Right,
-                    at: x,
-                };
-            }
-            for rows in &drawn.rows {
-                if rows.area.contains(point) {
-                    return MouseTarget::GitRow {
-                        pane: rows.pane,
-                        line: rows.first + usize::from(y - rows.area.y),
-                    };
-                }
-            }
+        if let Some((_, key)) = self.keys.iter().find(|(area, _)| area.contains(point)) {
+            return MouseTarget::Key(*key);
+        }
+        // the panel counts as its rows, so its own parts are asked about first
+        if let Some(target) = self.git.as_ref().and_then(|it| it.target_at(point)) {
+            return target;
         }
         // the popup covers everything else while it is open
         if let Some((rows, top)) = self.popup_rows {
             if !rows.contains(point) {
                 return MouseTarget::Nothing;
             }
-            if let Some((diff, top)) = self.commit_diff
-                && diff.contains(point)
-                && x - diff.x < commit::TICK_END
-            {
-                return MouseTarget::CommitDiffLine(top + usize::from(y - diff.y));
-            }
-            if let Some((list, files)) = self.commit_rows.as_ref() {
-                let hit = list
-                    .contains(point)
-                    .then(|| files.get(usize::from(y - list.y)).copied().flatten())
-                    .flatten();
-                if let Some(hit) = hit {
-                    let (start, end) = hit.tick;
-                    let on_tick = x >= list.x + start && x < list.x + end;
-                    return MouseTarget::CommitFile {
-                        row: hit.row,
-                        on_tick,
-                    };
-                }
+            if let Some(target) = self.commit.as_ref().and_then(|it| it.target_at(point)) {
+                return target;
             }
             return MouseTarget::PopupRow(top + usize::from(y - rows.y));
         }
@@ -462,6 +473,7 @@ pub fn render(frame: &mut Frame, screen: &Screen) -> ScreenLayout {
         Mode::ProjectTree
             | Mode::Popup
             | Mode::CommitFiles
+            | Mode::CommitDiff
             | Mode::CommitMessage
             | Mode::DiffView
             | Mode::MergeView
@@ -486,7 +498,18 @@ pub fn render(frame: &mut Frame, screen: &Screen) -> ScreenLayout {
         layout.windows.push(window);
     }
 
-    layout.branch = render_status(frame, editor, mode, pending, git, status_area);
+    let root = project.map(|panel| panel.tree.root());
+    let shown_popup = popup.filter(|_| mode == Mode::Popup);
+    let label = shown_popup.map_or(mode.label(), Popup::label);
+    layout.branch = render_status(
+        frame,
+        editor,
+        (mode, label),
+        pending,
+        git,
+        root,
+        status_area,
+    );
     if let Some((words, shown)) = editor.command_completions() {
         render_completions(frame, words, shown, status_area);
     }
@@ -521,41 +544,48 @@ pub fn render(frame: &mut Frame, screen: &Screen) -> ScreenLayout {
         }
     }
     if let Some(guide) = guide {
-        layout.which_key = Some(which_key::render(frame, guide, main_area));
+        layout.which_key = which_key::render(frame, guide, main_area);
     }
     if let Some(panel) = git_panel {
         layout.git = Some(git::render(frame, panel, frame.area()));
         layout.popup_rows = Some((frame.area(), 0));
     }
     if let Some(view) = commit {
-        let drawn = commit::render(frame, view, frame.area());
+        let drawn = commit::render(frame, view, git, frame.area());
         // the whole dialog counts as its rows: a click inside stays, one outside closes it
         layout.popup_rows = Some((drawn.area, 0));
         if diff.is_none() && popup.is_none() && merge.is_none() {
-            layout.commit_rows = Some((drawn.rows, drawn.hits));
-            layout.commit_diff = drawn.diff;
+            layout.commit = Some(drawn);
         }
     }
     if let Some(view) = diff {
-        diff::render(frame, view, frame.area());
+        layout.keys = diff::render(frame, view, frame.area());
         layout.popup_rows = Some((frame.area(), 0));
     }
-    layout.popup_rows = match popup {
+    if popup.is_some() {
+        layout.keys.clear();
+    }
+    let mut with_keys = |(rows, keys): conflicts::Drawn| {
+        layout.keys = keys;
+        Some(rows)
+    };
+    let popup_rows = match popup {
         Some(Popup::Everywhere(everywhere)) => {
-            Some(search::render(frame, everywhere, frame.area()))
+            Some(search::render(frame, everywhere, git, frame.area()))
         }
-        Some(Popup::Text(find)) => Some(find::render(frame, find, frame.area())),
+        Some(Popup::Replace(find)) => with_keys(find::render(frame, find, frame.area())),
         Some(Popup::Help(help)) => Some(help::render(frame, help, frame.area())),
         Some(Popup::Branches(list)) => Some(branches::render(frame, list, frame.area())),
-        Some(Popup::Conflicts(list)) => Some(conflicts::render(frame, list, frame.area())),
-        Some(Popup::File(dialog)) => Some(file_dialog::render(frame, dialog, frame.area())),
+        Some(Popup::Conflicts(list)) => with_keys(conflicts::render(frame, list, frame.area())),
+        Some(Popup::File(dialog)) => with_keys(file_dialog::render(frame, dialog, frame.area())),
         Some(Popup::Commands(picker)) => Some(command_picker::render(frame, picker, frame.area())),
-        Some(Popup::Settings(panel)) => Some(settings::render(frame, panel, frame.area())),
-        Some(Popup::Theme(picker)) => Some(theme_picker::render(frame, picker, frame.area())),
+        Some(Popup::Settings(panel)) => with_keys(settings::render(frame, panel, frame.area())),
+        Some(Popup::Theme(picker)) => with_keys(theme_picker::render(frame, picker, frame.area())),
         None => layout.popup_rows,
     };
+    layout.popup_rows = popup_rows;
     if let Some(view) = merge {
-        merge::render(frame, view, frame.area());
+        layout.keys = merge::render(frame, view, frame.area());
         layout.popup_rows = Some((frame.area(), 0));
     }
     // what covers the panel takes the mouse: its parts are no longer reachable
@@ -643,7 +673,14 @@ fn render_window(
         tabs::render_empty(frame, tabs_area);
         Vec::new()
     } else {
-        tabs::render(frame, &content, is_active, git, tabs_area)
+        let tree_has_focus = screen.project.is_some_and(|panel| panel.has_focus);
+        tabs::render(
+            frame,
+            &content,
+            is_active && !tree_has_focus,
+            git,
+            tabs_area,
+        )
     };
     if let Some(preview) = &content.view.preview {
         let flash = editor.flash().filter(|_| is_active);
@@ -745,12 +782,18 @@ fn render_window(
     let [gutter_area, body_area] =
         Layout::horizontal([Constraint::Length(gutter_width as u16), Constraint::Fill(1)])
             .areas(text_area);
+    // text longer than the window keeps its last column for the scrollbar
+    let folds = &content.view.folds;
+    let row_count = folds.row_of(buffer.last_line()) + 1;
+    let scrollbar_width = u16::from(row_count > usize::from(body_area.height));
+    let [body_area, scrollbar_area] =
+        Layout::horizontal([Constraint::Fill(1), Constraint::Length(scrollbar_width)])
+            .areas(body_area);
 
     // another window may have shortened the text under this one's cursor
     let cursor = content.view.cursor();
     let line = cursor.line.min(buffer.last_line());
     let cursor = Position::new(line, cursor.col.min(buffer.line_len(line)));
-    let folds = &content.view.folds;
     // in a closed fold, the cursor shows at the start of the fold's line
     let cursor_col = if folds.around(cursor.line).is_some() {
         0
@@ -878,8 +921,20 @@ fn render_window(
             drawn
         })
         .collect();
+    let top_row = folds.row_of(viewport.top);
+    // the cursor's line, unless a selection says where you are
+    if is_active && selection.is_none() {
+        let y = text_area.y + (cursor_row - top_row) as u16;
+        let row = Rect::new(text_area.x, y, text_area.width, 1).intersection(text_area);
+        frame.buffer_mut().set_style(row, current_line_style());
+    }
     frame.render_widget(Paragraph::new(numbers), gutter_area);
     frame.render_widget(Paragraph::new(text), body_area);
+    let lines = rows.iter().map(|&(line, _)| line);
+    render_indent_guides(frame, buffer, lines, viewport.left, body_area);
+    if scrollbar_width > 0 {
+        render_scrollbar(frame, top_row, row_count, scrollbar_area);
+    }
     let window = WindowLayout {
         id,
         tabs,
@@ -893,7 +948,7 @@ fn render_window(
     };
     let cursor_at = (
         body_area.x + (cursor_col - viewport.left) as u16,
-        body_area.y + (cursor_row - folds.row_of(viewport.top)) as u16,
+        body_area.y + (cursor_row - top_row) as u16,
     );
     (window, Some(cursor_at))
 }
@@ -926,6 +981,7 @@ fn render_preview(
         *preview.lines.borrow_mut() = page.lines.iter().map(Line::to_string).collect();
         *preview.sources.borrow_mut() = page.sources.clone();
         *preview.links.borrow_mut() = page.links.clone();
+        *preview.code_blocks.borrow_mut() = page.code_blocks.clone();
         *preview.anchors.borrow_mut() = page.anchors.clone();
         *preview.page_images.borrow_mut() = page.images.clone();
     }
@@ -1061,21 +1117,6 @@ pub(super) fn input_window(
     (shown_prompt, shown_text, column)
 }
 
-/// `prompt` in grey, then `text` with its cursor; when the two are wider than `area`, the
-/// window scrolls to keep the cursor in sight.
-fn input(frame: &mut Frame, area: Rect, prompt: &str, text: &str, cursor: usize) {
-    let (shown_prompt, shown_text, column) =
-        input_window(usize::from(area.width), prompt, text, cursor);
-    frame.render_widget(
-        Paragraph::new(Line::from(vec![
-            Span::styled(shown_prompt, theme::hint_style()),
-            Span::raw(shown_text),
-        ])),
-        area,
-    );
-    frame.set_cursor_position((area.x + column, area.y));
-}
-
 /// A popup `width` × `height` cells (at most the screen's), centred across `screen`; `top`
 /// gets the rows left free and says how many go above it.
 fn popup_area(screen: Rect, width: u16, height: u16, top: impl Fn(u16) -> u16) -> Rect {
@@ -1186,19 +1227,117 @@ fn render_command_line(frame: &mut Frame, prompt: char, input: &str, area: Rect)
     frame.set_cursor_position((area.x + cursor_x, area.y));
 }
 
+/// Where the file is, for the status bar: the folders down to it from the project's (`yked ›
+/// src › `), and its name. A file outside the project shows its path as it was opened.
+fn breadcrumb(path: Option<&Path>, root: Option<&Path>) -> (String, String) {
+    let Some(path) = path else {
+        return (String::new(), "[No Name]".to_string());
+    };
+    let full = path.canonicalize().ok();
+    let inside = full
+        .as_deref()
+        .zip(root)
+        .and_then(|(full, root)| Some((root.file_name()?, full.strip_prefix(root).ok()?)));
+    let Some((project, inside)) = inside else {
+        return (String::new(), path.display().to_string());
+    };
+    let mut parts: Vec<String> = std::iter::once(project)
+        .chain(inside.iter())
+        .map(|part| part.to_string_lossy().into_owned())
+        .collect();
+    let name = parts.pop().unwrap_or_default();
+    let folders = parts
+        .iter()
+        .map(|part| format!("{part}{CRUMB_SEPARATOR}"))
+        .collect();
+    (folders, name)
+}
+
+/// The columns one indent level takes in `buffer`: its smallest indent of two or more, among
+/// its first lines.
+fn indent_step(buffer: &Buffer) -> usize {
+    (0..buffer.line_count().min(INDENT_SAMPLE))
+        .filter_map(|line| indent_width(buffer, line))
+        .filter(|&width| width > 1)
+        .min()
+        .unwrap_or(SHIFT_WIDTH)
+}
+
+/// The columns of `line`'s leading whitespace; None for a blank line.
+fn indent_width(buffer: &Buffer, line: usize) -> Option<usize> {
+    let mut width = 0;
+    for c in buffer.line(line).chars() {
+        match c {
+            ' ' | '\t' => width += char_width(c, width),
+            '\n' => return None,
+            _ => return Some(width),
+        }
+    }
+    None
+}
+
+/// The columns the guides beside `line` reach to: its indent, or for a blank line what the
+/// lines around it share.
+fn guide_width(buffer: &Buffer, line: usize) -> usize {
+    indent_width(buffer, line).unwrap_or_else(|| {
+        let above = (line.saturating_sub(INDENT_SAMPLE)..line)
+            .rev()
+            .find_map(|line| indent_width(buffer, line));
+        let below = (line + 1..buffer.line_count().min(line + INDENT_SAMPLE))
+            .find_map(|line| indent_width(buffer, line));
+        above.unwrap_or(0).min(below.unwrap_or(0))
+    })
+}
+
+/// Draws a faint line at each indent level of the shown `lines`, over blank cells only.
+fn render_indent_guides(
+    frame: &mut Frame,
+    buffer: &Buffer,
+    lines: impl Iterator<Item = usize>,
+    left: usize,
+    area: Rect,
+) {
+    let step = indent_step(buffer);
+    for (y, line) in (area.y..area.bottom()).zip(lines) {
+        let columns = (0..guide_width(buffer, line)).step_by(step);
+        let shown = columns.filter(|col| (left..left + usize::from(area.width)).contains(col));
+        for col in shown {
+            let cell = &mut frame.buffer_mut()[(area.x + (col - left) as u16, y)];
+            if cell.symbol() == " " {
+                cell.set_symbol(INDENT_GUIDE)
+                    .set_style(indent_guide_style());
+            }
+        }
+    }
+}
+
+/// Where the shown rows are among `total` of them, as a thumb in `area` (one column).
+fn render_scrollbar(frame: &mut Frame, top: usize, total: usize, area: Rect) {
+    let height = usize::from(area.height);
+    let size = (height * height / total.max(1)).clamp(1, height.max(1));
+    let last_top = total.saturating_sub(height).max(1);
+    let above = top.min(last_top) * (height - size.min(height)) / last_top;
+    let thumb = Rect {
+        y: area.y + above as u16,
+        height: size as u16,
+        ..area
+    };
+    let lines = vec![Line::raw(SCROLLBAR); size];
+    let thumb = thumb.intersection(area);
+    frame.render_widget(Paragraph::new(lines).style(scrollbar_style()), thumb);
+}
+
 fn render_status(
     frame: &mut Frame,
     editor: &Editor,
-    mode: Mode,
+    (mode, label): (Mode, &str),
     pending: &[Key],
     git: Option<&GitStatus>,
+    root: Option<&Path>,
     area: Rect,
 ) -> Option<Rect> {
     let buffer = editor.buffer();
-    let name = buffer.path().map_or_else(
-        || "[No Name]".to_string(),
-        |path| path.display().to_string(),
-    );
+    let (folders, name) = breadcrumb(buffer.path(), root);
     let dirty = if buffer.is_dirty() { " [+]" } else { "" };
     // the branch sits between the mode and the file, like a breadcrumb
     let branch = git.map_or_else(String::new, |status| {
@@ -1213,16 +1352,11 @@ fn render_status(
         let (incoming, outgoing) = (count('↓', status.behind), count('↑', status.ahead));
         format!(" {BRANCH_ICON} {}{incoming}{outgoing} ", status.branch)
     });
-    let mode_label = format!(" {} ", mode.label());
+    let mode_label = format!(" {label} ");
     let branch_area = (!branch.is_empty()).then(|| {
         let x = area.x + mode_label.chars().count() as u16;
         Rect::new(x, area.y, branch.chars().count() as u16, 1)
     });
-    let left = Line::from(vec![
-        Span::styled(mode_label, mode_style()),
-        Span::styled(branch, branch_style()),
-        Span::raw(format!(" {name}{dirty}")),
-    ]);
     let cursor = editor.cursor().pos;
     let language = editor.language_name().unwrap_or("Plain text");
     let recording = editor
@@ -1241,6 +1375,25 @@ fn render_status(
     ])
     .areas(area);
 
+    // folders go, the outermost first, before the file's name is cut
+    let taken = [mode_label.as_str(), &branch, &name, dirty]
+        .iter()
+        .map(|text| text.width())
+        .sum::<usize>()
+        + 1;
+    let room = usize::from(left_area.width).saturating_sub(taken);
+    let mut folders = folders.as_str();
+    while folders.width() > room {
+        folders = folders
+            .split_once(CRUMB_SEPARATOR)
+            .map_or("", |(_, rest)| rest);
+    }
+    let left = Line::from(vec![
+        Span::styled(mode_label, mode_style(theme::active(), mode)),
+        Span::styled(branch, branch_style()),
+        Span::styled(format!(" {folders}"), crumb_style()),
+        Span::raw(format!("{name}{dirty}")),
+    ]);
     frame.render_widget(Paragraph::new(left).style(status_style()), left_area);
     frame.render_widget(Paragraph::new(right).style(status_style()), right_area);
     branch_area
@@ -1481,7 +1634,7 @@ mod tests {
         let dir = crate::testing::git_repository("panel-mouse", &[("a.txt", "1\n")]);
         let panel = crate::git_panel::GitPanel::open(&dir, None).unwrap();
         let editor = editor_after(Buffer::from_text("a"), "");
-        let mut terminal = Terminal::new(TestBackend::new(140, 12)).unwrap();
+        let mut terminal = Terminal::new(TestBackend::new(140, 30)).unwrap();
         let mut layout = ScreenLayout::default();
         terminal
             .draw(|frame| {
@@ -1493,40 +1646,33 @@ mod tests {
             })
             .unwrap();
         let on = |x, y| layout.target_at(&editor, x, y);
-        use crate::git_panel::Divider::*;
+        use crate::git_panel::{Divider, Pane};
         assert_eq!(
             on(31, 5),
             MouseTarget::GitEdge {
-                divider: Left,
+                divider: Divider::Branches,
                 at: 31
             }
         );
         assert_eq!(
-            on(94, 5),
-            MouseTarget::GitEdge {
-                divider: Right,
-                at: 94
-            }
-        );
-        assert_eq!(
-            on(10, 5),
+            on(10, 4),
             MouseTarget::GitRow {
-                pane: crate::git_panel::Pane::Branches,
-                line: 3,
+                pane: Pane::Branches,
+                line: 1,
             },
-            "a row of the Branches pane"
+            "the first branch"
         );
         assert_eq!(
-            on(60, 6),
+            on(60, 3),
             MouseTarget::GitRow {
-                pane: crate::git_panel::Pane::Log,
-                line: 4,
+                pane: Pane::Log,
+                line: 0,
             },
-            "a row of the Log"
+            "the last commit"
         );
         assert_eq!(
-            on(10, 1),
-            MouseTarget::PopupRow(1),
+            on(10, 3),
+            MouseTarget::PopupRow(3),
             "a pane's title row is not one of its list"
         );
     }
@@ -1862,7 +2008,7 @@ mod tests {
             .position(|row| row.contains("<Space>g"))
             .unwrap();
         assert!(
-            rows[title].trim_end().ends_with('╮'),
+            rows[title - 1].trim_end().ends_with('╮'),
             "at the right: {rows:#?}"
         );
         assert!(
@@ -1871,10 +2017,11 @@ mod tests {
         );
         let git = rows
             .iter()
-            .position(|row| row.contains("g → Git Panel"))
+            .position(|row| row.contains("g  Git Panel"))
             .unwrap();
+        let git_x = rows[git].split("Git Panel").next().unwrap().chars().count();
         assert!(
-            rows.iter().any(|row| row.contains("h → +hunks")),
+            rows.iter().any(|row| row.contains("h  +hunks")),
             "{rows:#?}"
         );
         let index = guide
@@ -1883,7 +2030,7 @@ mod tests {
             .position(|item| item.label == "Git Panel")
             .unwrap();
         assert_eq!(
-            layout.target_at(&editor, 58, git as u16),
+            layout.target_at(&editor, git_x as u16, git as u16),
             MouseTarget::WhichKey(index)
         );
     }
@@ -2163,7 +2310,10 @@ cd",
             .expect("branch");
         assert!(status_bar.find("NORMAL").unwrap() < branch, "{status_bar}");
         // the file's path comes after the branch
-        assert!(status_bar[branch..].contains("↑1  /"), "{status_bar}");
+        assert!(status_bar[branch..].contains("notes.txt"), "{status_bar}");
+        // the tree ends a changed file's row with its status; a folder has none
+        assert!(row(2).contains(" U "), "{}", row(2));
+        assert!(!row(1).contains(" M "), "{}", row(1));
     }
 
     #[test]
@@ -2200,7 +2350,7 @@ cd",
     fn the_commit_message_shows_its_mode_and_selection() {
         let mut panel = crate::commit::CommitPanel::default();
         panel.message_box_mut().set_text("Fix the parser");
-        panel.edit_message(true);
+        panel.focus(crate::commit::Pane::Message);
         let mut main = editor_after(Buffer::from_text("x"), "");
         for key in crate::testing::keys("<Esc>bve") {
             assert!(panel.message_box_mut().key(key, &mut main));
@@ -2235,8 +2385,35 @@ cd",
         assert_eq!(selected, "parser");
     }
 
+    fn commit_window(
+        panel: &crate::commit::CommitPanel,
+        (width, height): (u16, u16),
+    ) -> (Vec<String>, ratatui::buffer::Buffer, ScreenLayout) {
+        let editor = editor_after(Buffer::from_text("x"), "");
+        let told = b"# branch.head main\0# branch.ab +2 -0\0";
+        let status = GitStatus::parse(std::path::Path::new("/"), told);
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        let mut layout = ScreenLayout::default();
+        terminal
+            .draw(|frame| {
+                let screen = Screen {
+                    commit: Some(CommitView {
+                        panel,
+                        has_focus: true,
+                    }),
+                    git: Some(&status),
+                    mode: Mode::CommitFiles,
+                    ..Screen::of(&editor)
+                };
+                layout = render(frame, &screen);
+            })
+            .unwrap();
+        let screen = terminal.backend().buffer().clone();
+        (crate::testing::screen_rows(&screen), screen, layout)
+    }
+
     #[test]
-    fn the_commit_window_shows_groups_ticks_message_and_buttons() {
+    fn the_commit_window_shows_message_files_and_diff() {
         let dir = crate::testing::git_repository("ui-commit", &[("a.txt", "a\n")]);
         std::fs::create_dir_all(dir.join("src")).unwrap();
         std::fs::write(dir.join("a.txt"), "a2\n").unwrap();
@@ -2244,95 +2421,120 @@ cd",
         let mut panel = crate::commit::CommitPanel::default();
         panel.update(&dir, &crate::git::status(&dir).unwrap());
         panel.refresh_preview(&dir, false);
+        panel.count_in_background();
+        while panel.is_counting() {
+            panel.poll();
+        }
         panel.message_box_mut().set_text("Fix");
-        let editor = editor_after(Buffer::from_text("x"), "");
-        let mut terminal = Terminal::new(TestBackend::new(100, 16)).unwrap();
-        let mut layout = ScreenLayout::default();
-        terminal
-            .draw(|frame| {
-                let screen = Screen {
-                    commit: Some(CommitView {
-                        panel: &panel,
-                        has_focus: true,
-                    }),
-                    mode: Mode::CommitFiles,
-                    ..Screen::of(&editor)
-                };
-                layout = render(frame, &screen);
-            })
-            .unwrap();
-        let screen = terminal.backend().buffer();
-        let row = |y: u16| crate::testing::screen_row(screen, y);
-        let rows: Vec<String> = (0..16).map(row).collect();
-        let at = |text: &str| rows.iter().position(|row| row.contains(text));
+        let (rows, screen, layout) = commit_window(&panel, (120, 20));
+        let at = |text: &str| {
+            let row = rows.iter().position(|row| row.contains(text));
+            row.unwrap_or_else(|| panic!("{text} missing: {rows:#?}"))
+        };
 
-        // a dialog over the editor, with the title in its border
-        assert!(rows[0].contains("╭ Commit "), "{rows:#?}");
-        assert!(rows[1].contains("│ ▾ Changes 1 file"), "{rows:#?}");
-        assert!(rows[at("[x]").unwrap()].contains("a.txt"), "{rows:#?}");
-        assert!(at("▾ Unversioned Files").unwrap() < at("new.rs").unwrap());
-        assert!(rows[at("new.rs").unwrap()].contains("[ ]"), "{rows:#?}");
-        // the file under its folder's title, which ticks the folder (nothing of it is in
-        // yet) and says how many files it holds
-        assert!(rows[at("src/").unwrap()].contains("[ ] src/"), "{rows:#?}");
+        // what goes into the commit, and on which branch
+        let summary = &rows[at(" Commit ")];
         assert!(
-            rows[at("src/").unwrap()].contains("src/ 1 file"),
-            "{rows:#?}"
+            summary.contains("1 of 2 files  +1 -1   on \u{e725} main ↑2"),
+            "{summary}"
         );
-        assert!(at("src/").unwrap() < at("new.rs").unwrap());
-        assert!(at(" Fix").is_some(), "{rows:#?}");
-        let buttons = at("Amend").unwrap();
-        assert!(rows[buttons].contains("[ ] Amend") && rows[buttons].contains("Commit"));
-        assert!(rows[buttons].contains("& Push"), "{rows:#?}");
-        assert!(rows[buttons + 1].contains("╰"), "{rows:#?}");
+        let message = &rows[at("┃ Fix")];
+        assert!(message.contains("3/72"), "{message}");
+        // a tree of folders, each line with its tick; a file's counts and letter
+        let changed = at("▌✓ ");
+        assert!(at("Changes") < changed && changed < at("New files"));
+        assert!(rows[changed].contains("a.txt"), "{rows:#?}");
+        assert!(rows[changed].contains("+1 -1 M"), "{rows:#?}");
+        let new = &rows[at("new.rs")];
+        assert!(new.contains("○ "), "{new}");
+        let folder = &rows[at("New files") + 1];
+        assert!(folder.contains("○ ▾") && folder.contains("src"), "{folder}");
+        assert!(new.contains("+1 U"), "{new}");
+        at("a.txt  1 change");
+        let keys = at("c commit  P commit and push  Space tick  Tab diff");
 
-        // the mouse: a file's name selects it, its [x] ticks it; a folder title's [x] ticks
-        // the folder as <Space> does, its name selects; a group title is none of these
-        let target = |row: &str, column_of: &str| {
-            let y = at(row).unwrap();
-            let x = rows[y].find(column_of).unwrap();
-            let x = rows[y][..x].chars().count() as u16;
-            layout.target_at(&editor, x, y as u16)
+        // the mouse: a name selects, a tick ticks, a title is neither; the panes and the keys
+        let target = |row: usize, text: &str| {
+            let byte = rows[row].find(text).unwrap();
+            let x = rows[row][..byte].chars().count() as u16;
+            layout.target_at(&editor_after(Buffer::from_text("x"), ""), x, row as u16)
         };
         let file = |row, on_tick| MouseTarget::CommitFile { row, on_tick };
-        assert_eq!(target("│   [x]", "a.txt"), file(0, false));
-        assert_eq!(target("│   [x]", "[x]"), file(0, true));
-        assert_eq!(target("src/", "[ ]"), file(1, true));
-        assert_eq!(target("src/", "src/"), file(1, false));
-        assert_eq!(target("new.rs", "[ ]"), file(2, true));
-        assert_eq!(target("new.rs", "new.rs"), file(2, false));
-        let y = at("new.rs").unwrap();
-        let tick = rows[y].find("[ ]").unwrap() as u16;
-        assert_eq!(
-            layout.target_at(&editor, tick - 3, y as u16),
-            file(2, false),
-            "a click on a nested file's indent selects, it does not tick"
-        );
+        assert_eq!(target(changed, "a.txt"), file(0, false));
+        assert_eq!(target(changed, "✓"), file(0, true));
+        assert_eq!(target(at("new.rs"), "○"), file(2, true));
+        assert_eq!(target(at("New files") + 1, "src"), file(1, false));
         assert!(matches!(
-            target("▾ Changes", "Changes"),
+            target(at("New files"), "New files"),
             MouseTarget::PopupRow(_)
         ));
-        assert_eq!(layout.target_at(&editor, 0, 15), MouseTarget::Nothing);
-        // the diff's tick column: a click there is on that diff line
-        let removed = at(" 1   - a").unwrap();
-        let x = rows[removed].find(" 1   - a").unwrap();
-        let x = rows[removed][..x].chars().count() as u16 - 4;
-        assert_eq!(
-            layout.target_at(&editor, x, removed as u16),
-            MouseTarget::CommitDiffLine(0)
-        );
+        assert_eq!(target(at("┃ Fix"), "Fix"), MouseTarget::CommitMessage);
+        assert_eq!(target(keys, "P commit"), MouseTarget::Key(Key::char('P')));
+        let removed = at("- a");
+        let line = |line, on_tick| MouseTarget::CommitDiffLine { line, on_tick };
+        assert_eq!(target(removed, "- a"), line(0, false));
+        assert_eq!(target(removed, "✓  1"), line(0, true));
 
-        // the selected file's diff on the right: a.txt's line 1 went from a to a2
-        assert!(rows[1].contains("│ a.txt  +1 -1"), "{rows:#?}");
-        let removed = at("- a").unwrap();
+        // the diff: a.txt's line 1 went from a to a2
         assert!(rows[removed].contains(" 1   - a"), "{rows:#?}");
         assert!(rows[removed + 1].contains("   1 + a2"), "{rows:#?}");
         let x = rows[removed + 1].find("+ a2").unwrap();
         let x = rows[removed + 1][..x].chars().count() as u16;
         assert_eq!(
             screen[(x, removed as u16 + 1)].bg,
-            Color::Rgb(0x29, 0x44, 0x36)
+            theme::active().add_ground
         );
+
+        // a closed folder tells what is in it
+        panel.select(1);
+        panel.toggle_folder();
+        panel.refresh_preview(&dir, false);
+        let (rows, ..) = commit_window(&panel, (120, 20));
+        assert!(
+            rows.iter()
+                .any(|row| row.contains("▸") && row.contains("1 file  +1")),
+            "{rows:#?}"
+        );
+        panel.select(0);
+        panel.refresh_preview(&dir, false);
+
+        // in the diff the bar stands along the change, and the keys are the diff's
+        panel.focus(crate::commit::Pane::Diff);
+        let (rows, ..) = commit_window(&panel, (120, 20));
+        let has = |text: &str| assert!(rows.iter().any(|row| row.contains(text)), "{rows:#?}");
+        has("change 1 of 1");
+        has("▌✓  1   - a");
+        has("Space tick change  j next");
+        panel.toggle_by_line();
+        let (rows, ..) = commit_window(&panel, (120, 20));
+        let bars = rows.iter().filter(|row| row.contains("▌✓")).count();
+        assert_eq!(bars, 1, "one line: {rows:#?}");
+
+        // amending says so; a small screen still draws
+        panel.toggle_amend(|| None);
+        for size in [(120, 20), (60, 16), (30, 8)] {
+            commit_window(&panel, size);
+        }
+        let (rows, ..) = commit_window(&panel, (120, 20));
+        assert!(
+            rows.iter()
+                .any(|row| row.contains(" Amend the last commit "))
+        );
+    }
+
+    #[test]
+    fn a_long_first_line_of_the_message_warns_and_follows_the_cursor() {
+        let mut panel = crate::commit::CommitPanel::default();
+        let long = format!("{}the end", "word ".repeat(16));
+        panel.message_box_mut().set_text(&long);
+        let (rows, screen, _) = commit_window(&panel, (80, 20));
+        let row = rows.iter().position(|row| row.contains("87/72")).unwrap();
+        let x = rows[row].chars().position(|c| c == '8').unwrap() as u16;
+        assert_eq!(screen[(x, row as u16)].fg, theme::active().error);
+        assert!(!rows[row].contains("the end"));
+        panel.focus(crate::commit::Pane::Message);
+        let (rows, ..) = commit_window(&panel, (80, 20));
+        assert!(rows[row].contains("the end"), "{rows:#?}");
     }
 
     #[test]
@@ -2361,11 +2563,7 @@ cd",
         let row = |y: u16| crate::testing::screen_row(screen, y);
         let folder = root.file_name().unwrap().to_string_lossy();
 
-        assert!(
-            row(0).starts_with(&format!(" Project: {folder}")),
-            "{}",
-            row(0)
-        );
+        assert!(row(0).starts_with(&format!(" {folder} ")), "{}", row(0));
         let folder_icon = icons::for_folder(false).0;
         let file_icon = icons::for_file("README.md").0;
         assert!(
@@ -2379,8 +2577,10 @@ cd",
             row(2)
         );
         assert_eq!(screen[(1, 1)].bg, selection_style().bg.unwrap());
-        // the editor starts after the tree and its separator
-        assert_eq!(screen[(31, 1)].symbol(), "│");
+        // the panel's shade ends it, with no line; the editor starts after it
+        assert_eq!(screen[(31, 1)].symbol(), " ");
+        assert_eq!(screen[(31, 1)].bg, theme::active().panel_background);
+        assert_eq!(screen[(32, 2)].bg, theme::active().editor_background);
         let editor_part: String = row(1).chars().skip(32).collect();
         assert!(editor_part.contains("hello"), "{}", row(1));
         assert!(row(4).contains("PROJECT"), "{}", row(4));
@@ -2562,10 +2762,12 @@ cd",
         let at = |needle: &str| text.iter().position(|line| line.contains(needle));
 
         let header = at(" Files ").unwrap_or_else(|| panic!("{text:#?}"));
-        assert!(text[header + 1].contains(" main"), "{}", text[header + 1]);
-        assert!(text[header + 1].contains("2 files"), "{}", text[header + 1]);
+        let gap = text[header + 1].replace('│', "");
+        assert_eq!(gap.trim(), "", "a blank row under the tabs");
+        assert!(text[header + 2].contains(" main"), "{}", text[header + 2]);
+        assert!(text[header + 2].contains("2 files"), "{}", text[header + 2]);
         let result = at("main.rs  src").expect("result row");
-        assert_eq!(result, header + 3);
+        assert_eq!(result, header + 4);
         assert!(text.iter().all(|line| !line.contains("2 lines")));
         assert_eq!(
             layout.target_at(&editor, 20, result as u16),
@@ -2576,7 +2778,7 @@ cd",
     }
 
     /// The background of each cell of text row `row` (below the tab bar), from column 3 on;
-    /// None where it is the editor's own.
+    /// None where it is the editor's own or only marks the cursor's line.
     fn backgrounds(screen: &Screen, width: u16, row: u16) -> Vec<Option<Color>> {
         let mut terminal = Terminal::new(TestBackend::new(width, row + 4)).unwrap();
         terminal
@@ -2585,11 +2787,12 @@ cd",
             })
             .unwrap();
         let buffer = terminal.backend().buffer();
-        let plain = theme::active().editor_background;
+        let p = theme::active();
+        let plain = [p.editor_background, p.current_line_background];
         (3..width)
             .map(|x| {
                 let bg = buffer[(x, row + 1)].bg;
-                (bg != plain).then_some(bg)
+                (!plain.contains(&bg)).then_some(bg)
             })
             .collect()
     }
@@ -2640,7 +2843,7 @@ cd",
     }
 
     #[test]
-    fn find_in_files_shows_results_and_a_preview() {
+    fn the_text_tab_shows_results_and_a_preview() {
         let root = crate::testing::TempDir::new("ui-find");
         std::fs::create_dir_all(root.join("src")).unwrap();
         std::fs::write(
@@ -2648,12 +2851,11 @@ cd",
             "fn first() {}\n\n    let total = sum(1);\n",
         )
         .unwrap();
-        let mut find = crate::find_in_files::FindInFiles::open(&root, None, FileFilter::default());
-        for c in "sum".chars() {
-            find.type_char(c);
-        }
-        find.wait();
-        let popup = Popup::Text(Box::new(find));
+        let mut everywhere = crate::popup::Everywhere::new(&root, None, FileFilter::default());
+        everywhere.tab = crate::popup::EverywhereTab::Text;
+        everywhere.text.set_query("sum");
+        everywhere.text.wait();
+        let popup = Popup::Everywhere(Box::new(everywhere));
         let editor = editor_after(Buffer::from_text("under"), "");
         let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
         let mut layout = ScreenLayout::default();
@@ -2671,8 +2873,8 @@ cd",
         let text: Vec<String> = crate::testing::screen_rows(screen);
         let at = |needle: &str| text.iter().position(|line| line.contains(needle));
 
-        let title = at("Find in Files").expect("title");
-        assert!(text[title + 1].contains("Cc"), "{}", text[title + 1]);
+        let title = at("Files   Text").expect("tabs");
+        assert!(text[title].contains("Cc"), "{}", text[title]);
         assert!(
             text[title + 2].contains("1 match in 1 file"),
             "{}",
@@ -2730,52 +2932,163 @@ cd",
     }
 
     #[test]
-    fn the_find_popups_show_tips_until_there_is_something_to_list() {
+    fn the_find_popups_stay_empty_until_there_is_something_to_list() {
         use crate::find_in_files::FindInFiles;
-        let root = crate::testing::TempDir::new("ui-tips");
-        let has = |rows: &[String], text: &str| rows.iter().any(|row| row.contains(text));
-
-        let mut popup = Popup::Text(Box::new(FindInFiles::open(
-            &root,
-            None,
-            FileFilter::default(),
-        )));
-        let rows = popup_screen(&popup, 120, 40);
-        assert!(has(&rows, "Tips"), "{rows:#?}");
-        let regex_row = rows.iter().find(|row| row.contains("Ctrl+G")).unwrap();
-        assert!(regex_row.contains(".*  off"), "{regex_row}");
-        assert!(has(&rows, r"fn \w+"), "{rows:#?}");
-        assert!(!has(&rows, "Replacing"), "only in Replace in Files");
-
-        // the state follows the toggle; a bad pattern keeps the tips
-        let Popup::Text(find) = &mut popup else {
-            unreachable!()
+        let root = crate::testing::TempDir::new("ui-empty-find");
+        let filter = FileFilter {
+            shows_hidden: true,
+            shows_ignored: true,
         };
-        find.toggle(|options| options.regex = true);
-        find.type_char('(');
-        let rows = popup_screen(&popup, 120, 40);
-        let regex_row = rows.iter().find(|row| row.contains("Ctrl+G")).unwrap();
-        assert!(regex_row.contains(".*  on"), "{regex_row}");
-
-        // a good query lists results instead
-        let Popup::Text(find) = &mut popup else {
-            unreachable!()
-        };
-        find.backspace();
-        find.type_char('x');
-        let rows = popup_screen(&popup, 120, 40);
-        assert!(!has(&rows, "Tips"), "{rows:#?}");
-
-        let replace = FindInFiles::open_replace(&root, None, FileFilter::default());
-        let rows = popup_screen(&Popup::Text(Box::new(replace)), 120, 40);
-        assert!(has(&rows, "Replacing"), "{rows:#?}");
-        assert!(has(&rows, "${1}x"), "{rows:#?}");
-
-        // Search Everywhere's Text tab too
-        let mut everywhere = crate::popup::Everywhere::new(&root, FileFilter::default());
+        let mut everywhere = crate::popup::Everywhere::new(&root, None, filter);
         everywhere.tab = crate::popup::EverywhereTab::Text;
-        let rows = popup_screen(&Popup::Everywhere(Box::new(everywhere)), 120, 40);
-        assert!(has(&rows, "Ctrl+T"), "{rows:#?}");
+        let popups = [
+            Popup::Everywhere(Box::new(everywhere)),
+            Popup::Replace(Box::new(FindInFiles::open_replace(&root, None, filter))),
+        ];
+        // the box's inside, from the row after its rule to the one before its keys
+        let body = |rows: &[String]| -> String {
+            let rule = rows.iter().position(|row| row.contains("│──")).unwrap();
+            let keys = rows
+                .iter()
+                .position(|row| row.contains("Ctrl+G regex"))
+                .unwrap();
+            assert!(rule < keys);
+            rows[rule + 1..keys].join("").replace(['│', ' '], "")
+        };
+        for mut popup in popups {
+            assert_eq!(body(&popup_screen(&popup, 120, 40)), "");
+            // a pattern that is wrong says so by the query, and lists nothing
+            popup.toggle(|options| options.regex = true);
+            popup.type_char('(');
+            assert_eq!(body(&popup_screen(&popup, 120, 40)), "");
+        }
+    }
+
+    #[test]
+    fn search_everywhere_shows_sections_a_preview_and_its_keys() {
+        let root = crate::testing::TempDir::new("ui-everywhere");
+        std::fs::write(root.join("a.rs"), "fn alpha() {}\n").unwrap();
+        std::fs::write(root.join("b.rs"), "fn beta() {}\n").unwrap();
+        let mut everywhere = crate::popup::Everywhere::new(&root, None, FileFilter::default());
+        everywhere
+            .files
+            .set_recent([root.join("b.rs").as_path()].into_iter());
+        let has = |rows: &[String], text: &str| rows.iter().any(|row| row.contains(text));
+        let popup = Popup::Everywhere(Box::new(everywhere));
+        let rows = popup_screen(&popup, 120, 30);
+        for text in [
+            "Recent",
+            "Project files",
+            "fn beta() {}",
+            "1 line",
+            "Tab text",
+        ] {
+            assert!(has(&rows, text), "{text}: {rows:#?}");
+        }
+        assert!(!has(&rows, "alpha"), "only the selected file: {rows:#?}");
+        // no room beside the list: no preview, everything else stays
+        let rows = popup_screen(&popup, 80, 24);
+        assert!(!has(&rows, "fn beta"), "{rows:#?}");
+        assert!(has(&rows, "Project files") && has(&rows, "Esc close"));
+
+        // the Text tab shows the code around the match under the list
+        let Popup::Everywhere(mut everywhere) = popup else {
+            unreachable!()
+        };
+        everywhere.tab = crate::popup::EverywhereTab::Text;
+        everywhere.text.set_query("alpha");
+        everywhere.text.wait();
+        let rows = popup_screen(&Popup::Everywhere(everywhere), 120, 30);
+        assert!(has(&rows, "─ a.rs ─"), "{rows:#?}");
+        let shown = rows.iter().filter(|row| row.contains("fn alpha() {}"));
+        assert_eq!(shown.count(), 2, "{rows:#?}");
+        assert!(has(&rows, "Ctrl+G regex"), "{rows:#?}");
+    }
+
+    #[test]
+    fn the_command_history_shows_its_commands_count_and_keys() {
+        use crate::command_picker::CommandPicker;
+        let long = format!("s/{}/x/", "long".repeat(40));
+        let history = ["w".to_string(), "%s/foo/bar/g".to_string(), long];
+        let mut popup = Popup::Commands(CommandPicker::new(&history));
+        let at = |rows: &[String], text: &str| rows.iter().position(|row| row.contains(text));
+        let rows = popup_screen(&popup, 100, 30);
+        let title = at(&rows, "Command History").unwrap();
+        assert!(rows[title + 2].contains("3 commands"), "{rows:#?}");
+        assert!(rows[title + 4].contains("▌ :s/longlong"), "{rows:#?}");
+        assert!(rows[title + 4].contains('…'), "{rows:#?}");
+        assert!(rows[title + 6].contains("  :w "), "{rows:#?}");
+        assert!(at(&rows, "Enter run  Tab edit  Esc close").is_some());
+
+        for c in "foo".chars() {
+            popup.type_char(c);
+        }
+        let rows = popup_screen(&popup, 100, 30);
+        assert!(at(&rows, "1 of 3 commands").is_some(), "{rows:#?}");
+        popup.type_char('z');
+        assert!(at(&popup_screen(&popup, 100, 30), "Nothing found").is_some());
+        let none = Popup::Commands(CommandPicker::new(&[]));
+        assert!(at(&popup_screen(&none, 100, 30), "No commands yet").is_some());
+    }
+
+    #[test]
+    fn the_text_tab_names_its_folder_only_while_it_keeps_to_it() {
+        let root = crate::testing::TempDir::new("ui-scope");
+        let folder = root.join("a/rather/long/way/down/to/the/last/folder");
+        std::fs::create_dir_all(&folder).unwrap();
+        let filter = FileFilter::default();
+        let mut everywhere = crate::popup::Everywhere::new(&root, Some(folder), filter);
+        everywhere.tab = crate::popup::EverywhereTab::Text;
+        let mut popup = Popup::Everywhere(Box::new(everywhere));
+        let has = |rows: &[String], text: &str| rows.iter().any(|row| row.contains(text));
+        let rows = popup_screen(&popup, 120, 30);
+        assert!(has(&rows, "Ctrl+D folder") && has(&rows, "Ctrl+G regex"));
+        assert!(!has(&rows, "last/folder"), "{rows:#?}");
+
+        popup.toggle_directory();
+        let rows = popup_screen(&popup, 120, 30);
+        assert!(has(&rows, "Ctrl+D project"), "{rows:#?}");
+        assert!(has(
+            &rows,
+            " a/rather/long/way/down/to/the/last/folder   Cc "
+        ));
+        // cut at its start where it would reach the tabs
+        let rows = popup_screen(&popup, 60, 24);
+        let header = rows
+            .iter()
+            .find(|row| row.contains("Files   Text"))
+            .unwrap();
+        assert!(
+            header.contains("…") && header.contains("/folder   Cc "),
+            "{header}"
+        );
+    }
+
+    #[test]
+    fn replace_in_files_shows_the_line_before_and_after_and_asks() {
+        let root = crate::testing::TempDir::new("ui-replace-preview");
+        std::fs::write(root.join("a.txt"), "one\nlet old = 1;\n").unwrap();
+        let filter = FileFilter::default();
+        let mut find = crate::find_in_files::FindInFiles::open_replace(&root, None, filter);
+        "old".chars().for_each(|c| find.type_char(c));
+        while find.is_searching() {
+            find.poll();
+            std::thread::yield_now();
+        }
+        let has = |popup: &Popup, text: &str| {
+            let rows = popup_screen(popup, 100, 40);
+            rows.iter().any(|row| row.contains(text))
+        };
+        let mut popup = Popup::Replace(Box::new(find));
+        assert!(!has(&popup, "2 - let"), "no replacement yet");
+        popup.next_tab_or_field();
+        "new".chars().for_each(|c| popup.type_char(c));
+        assert!(has(&popup, "2 - let old = 1;") && has(&popup, "2 + let new = 1;"));
+        popup.text_search_mut().unwrap().is_confirming = true;
+        assert!(has(&popup, "Replace 1 match in 1 file?   Enter replace"));
+        for (width, height) in [(60, 12), (20, 6), (3, 3)] {
+            popup_screen(&popup, width, height);
+        }
     }
 
     #[test]
@@ -2791,7 +3104,7 @@ cd",
         find.next_field();
         find.type_char('y');
         find.toggle_directory();
-        let popup = Popup::Text(Box::new(find));
+        let popup = Popup::Replace(Box::new(find));
         let editor = editor_after(Buffer::from_text(""), "");
         let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
         terminal
@@ -2810,59 +3123,76 @@ cd",
             .iter()
             .position(|line| line.contains("Replace in Files"))
             .expect("title");
-        assert!(
-            text[title + 1].contains("In Project"),
-            "{}",
-            text[title + 1]
-        );
-        assert!(
-            text[title + 1].contains("Directory: src"),
-            "{}",
-            text[title + 1]
-        );
+        // the folder searched, while it isn't the whole project
+        assert!(text[title].contains(" src   Cc "), "{}", text[title]);
+        assert!(text.iter().any(|row| row.contains("REPLACE IN FILES")));
         assert!(text[title + 3].contains("↳ y"), "{}", text[title + 3]);
         assert!(
-            text[title + 3].contains("Ctrl+A replace all"),
-            "{}",
-            text[title + 3]
+            text.iter().any(|row| row.contains("Ctrl+A all")),
+            "{text:#?}"
         );
     }
 
     #[test]
-    fn the_help_lists_sections_keys_and_descriptions() {
-        let popup = Popup::Help(crate::help::Help::open_at("Split windows"));
-        let editor = editor_after(Buffer::from_text(""), "");
-        let mut terminal = Terminal::new(TestBackend::new(110, 40)).unwrap();
-        terminal
-            .draw(|frame| {
-                let screen = Screen {
-                    popup: Some(&popup),
-                    mode: Mode::Popup,
-                    ..Screen::of(&editor)
-                };
-                render(frame, &screen);
-            })
-            .unwrap();
-        let screen = terminal.backend().buffer();
-        let text: Vec<String> = crate::testing::screen_rows(screen);
-        let shown = text.join("\n");
-        let at = |needle: &str| text.iter().position(|line| line.contains(needle));
-        assert!(at("Help: keys and commands").is_some(), "{shown}");
-        // the list on the left marks the section shown, the keys on the right start with it
-        assert!(at("▸ Split windows").is_some(), "{shown}");
-        let title = at("│ Split windows").expect(&shown);
-        assert!(text[title].contains("NORMAL"), "{shown}");
-        assert!(at("  Start here").is_some(), "{shown}");
-        // a long entry goes on in its own columns, inside the popup
-        let row = at("Ctrl+W +  Ctrl+W -").expect(&shown);
+    fn the_help_lists_sections_and_keys_and_explains_the_selected_one() {
+        let mut popup = Popup::Help(crate::help::Help::open_at("Split windows"));
+        let at = |rows: &[String], text: &str| rows.iter().position(|row| row.contains(text));
+        let rows = popup_screen(&popup, 110, 40);
+        let top = at(&rows, "  Help ").expect("the title");
+        assert!(rows[top + 2].contains("Type a key like"), "{rows:#?}");
+        // it opens at the section's title, marked in the list on the left
+        assert!(at(&rows, "▌ Split windows").is_some(), "{rows:#?}");
+        assert!(at(&rows, "  Start here").is_some(), "{rows:#?}");
+        assert!(rows[top + 4].contains("│ Split windows"), "{rows:#?}");
+        assert!(rows[top + 4].contains(" NORMAL "), "{rows:#?}");
+        assert!(at(&rows, "before").is_none(), "{rows:#?}");
+
+        // a key selected: its use and example below the keys
+        popup.move_by(1);
+        let Popup::Help(help) = &popup else {
+            unreachable!()
+        };
+        let entry = help.selected_entry().unwrap();
+        let rows = popup_screen(&popup, 110, 40);
+        let row = at(&rows, &format!("│▌ {}", entry.keys[0])).expect("the selected key");
+        let rule = at(&rows, "│───").filter(|&rule| rule > row).unwrap_or(row);
+        let Some(crate::help::Example::Steps { why, .. }) = entry.example else {
+            panic!("a window key's example has steps");
+        };
+        assert!(at(&rows, why).is_some_and(|line| line > rule), "{rows:#?}");
+
+        // a narrow, low screen: no list of sections, the keys and the example stay
+        let rows = popup_screen(&popup, 80, 24);
+        assert!(at(&rows, "Start here").is_none(), "{rows:#?}");
         assert!(
-            text[row].contains("make the window a line taller"),
-            "{shown}"
+            at(&rows, &format!("▌ {}", entry.keys[0])).is_some(),
+            "{rows:#?}"
         );
-        assert!(text[row + 1].contains("count: that many)"), "{shown}");
-        let row = at("Ctrl+<Up>  Ctrl+<Down>").expect(&shown);
-        assert!(text[row + 1].contains("Ctrl+<Right>"), "{shown}");
-        assert!(at("keys").is_some(), "{shown}");
+        assert!(at(&rows, why).is_some(), "{rows:#?}");
+
+        for c in "zzz".chars() {
+            popup.type_char(c);
+        }
+        let rows = popup_screen(&popup, 110, 40);
+        assert!(at(&rows, "Nothing found").is_some(), "{rows:#?}");
+        assert!(at(&rows, " 0 of ").is_some(), "{rows:#?}");
+    }
+
+    #[test]
+    fn a_click_in_the_help_selects_the_key_drawn_there() {
+        let mut popup = Popup::Help(crate::help::Help::open_at("Changing text"));
+        let rows = popup_screen(&popup, 110, 40);
+        let entry = &crate::help::section("Changing text").unwrap().entries[3];
+        let title = rows.iter().position(|row| row.contains("│ Changing text"));
+        let row = rows
+            .iter()
+            .position(|row| row.contains(&format!("│  {}", entry.keys[0])));
+        // the rows' area starts with the section's title
+        popup.select(row.unwrap() - title.unwrap());
+        let Popup::Help(help) = &popup else {
+            unreachable!()
+        };
+        assert_eq!(help.selected_entry(), Some(entry));
     }
 
     #[test]
@@ -2909,6 +3239,131 @@ cd",
             "{tabs}"
         );
         assert!(tabs.contains(&format!(" {icon} one.txt (sub) ")), "{tabs}");
+    }
+
+    /// `editor` drawn alone.
+    fn drawn(editor: &Editor, width: u16, height: u16) -> ratatui::buffer::Buffer {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal
+            .draw(|frame| {
+                render(frame, &Screen::of(editor));
+            })
+            .unwrap();
+        terminal.backend().buffer().clone()
+    }
+
+    #[test]
+    fn each_mode_s_label_has_its_own_colour() {
+        let label = |keys: &str| {
+            let screen = drawn(&editor_after(Buffer::from_text("a b"), keys), 40, 5);
+            screen[(1, 3)].bg
+        };
+        let p = theme::active();
+        assert_eq!(label(""), p.mode_background);
+        assert_eq!(label("i"), p.mode_insert_background);
+        assert_eq!(label("R"), p.mode_replace_background);
+        assert_eq!(label(":"), p.mode_command_background);
+        for keys in ["v", "V", "<C-v>"] {
+            assert_eq!(label(keys), p.mode_visual_background, "{keys}");
+        }
+        // told apart in every theme
+        let modes = [
+            Mode::Normal,
+            Mode::Insert,
+            Mode::Visual,
+            Mode::Replace,
+            Mode::Command,
+            Mode::ProjectTree,
+        ];
+        for palette in palettes::all() {
+            let colours = modes.map(|mode| {
+                let background = mode_style(*palette, mode).bg.unwrap();
+                palettes::rgb(background).unwrap().map(f64::from)
+            });
+            for (index, colour) in colours.iter().enumerate() {
+                for (other, earlier) in colours[..index].iter().enumerate() {
+                    let apart = (0..3).map(|part| (colour[part] - earlier[part]).powi(2));
+                    let apart = apart.sum::<f64>().sqrt();
+                    let (name, a, b) = (palette.name, modes[index], modes[other]);
+                    assert!(apart > 50.0, "{name}: {a:?} looks like {b:?} ({apart:.0})");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_cursor_line_is_shaded_until_something_is_selected() {
+        let shade = theme::active().current_line_background;
+        let shaded = |keys: &str| -> Vec<u16> {
+            let screen = drawn(&editor_after(Buffer::from_text("a\nb\nc"), keys), 12, 6);
+            (1..4).filter(|&y| screen[(11, y)].bg == shade).collect()
+        };
+        assert_eq!(shaded(""), [1]);
+        assert_eq!(shaded("j"), [2]);
+        assert_eq!(shaded("jv"), [] as [u16; 0]);
+    }
+
+    #[test]
+    fn indent_guides_follow_the_files_own_indent_through_blank_lines() {
+        let text = "a\n    b\n\n        c\nd";
+        let rows = screen(&editor_after(Buffer::from_text(text), ""), 16, 8);
+        assert_eq!(rows[1].trim_end(), "1  a");
+        assert_eq!(rows[2].trim_end(), "1  ▏   b");
+        assert_eq!(rows[3].trim_end(), "2  ▏");
+        assert_eq!(rows[4].trim_end(), "3  ▏   ▏   c");
+        assert_eq!(rows[5].trim_end(), "4  d");
+    }
+
+    #[test]
+    fn a_scrollbar_shows_where_a_long_file_is_and_covers_no_text() {
+        let text = vec!["0123456789"; 20].join("\n");
+        let thumb = |keys: &str| -> Vec<usize> {
+            let rows = screen(&editor_after(Buffer::from_text(&text), keys), 12, 7);
+            // the last column is the scrollbar's: the text stops before it
+            assert!(rows[2].contains("0123456"), "{rows:#?}");
+            assert!(!rows[2].contains('7'), "{rows:#?}");
+            (1..5).filter(|&y| rows[y].ends_with(SCROLLBAR)).collect()
+        };
+        assert_eq!(thumb(""), [1]);
+        assert_eq!(thumb("G"), [4]);
+        // text that fits has none, and keeps the last column
+        let short = screen(&editor_after(Buffer::from_text("012345678"), ""), 12, 7);
+        assert_eq!(short[1], "1  012345678");
+    }
+
+    #[test]
+    fn the_status_bar_drops_folders_before_it_cuts_the_file_name() {
+        let root = crate::testing::TempDir::new("crumbs");
+        std::fs::create_dir_all(root.join("src/ui")).unwrap();
+        std::fs::write(root.join("src/ui/tabs.rs"), "").unwrap();
+        let tree = crate::project::ProjectTree::open(&root).unwrap();
+        let editor = editor_after(Buffer::open(&root.join("src/ui/tabs.rs")).unwrap(), "");
+        let status_bar = |width: u16| {
+            let mut terminal = Terminal::new(TestBackend::new(width, 6)).unwrap();
+            let panel = ProjectPanel {
+                tree: &tree,
+                has_focus: false,
+            };
+            terminal
+                .draw(|frame| {
+                    let screen = Screen {
+                        project: Some(panel),
+                        ..Screen::of(&editor)
+                    };
+                    render(frame, &screen);
+                })
+                .unwrap();
+            crate::testing::screen_row(terminal.backend().buffer(), 4)
+        };
+        let folder = root.file_name().unwrap().to_string_lossy();
+        let wide = status_bar(100);
+        assert!(
+            wide.contains(&format!("{folder} › src › ui › tabs.rs")),
+            "{wide}"
+        );
+        let narrow = status_bar(36);
+        assert!(narrow.contains(" ui › tabs.rs"), "{narrow}");
+        assert!(!narrow.contains("src"), "{narrow}");
     }
 
     #[test]

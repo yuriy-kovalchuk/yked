@@ -1,6 +1,6 @@
-//! Find in Files (and Replace in Files): a text search across the project, run on background
-//! threads so typing never waits for it. Results stream in as files are searched, kept in path
-//! order; a new query cancels the old search.
+//! Find in Files (Search Everywhere's Text tab) and Replace in Files: a text search across the
+//! project, run on background threads so typing never waits for it. Results stream in as files
+//! are searched, kept in path order; a new query cancels the old search.
 
 use std::borrow::Cow;
 use std::cell::{Cell, Ref, RefCell};
@@ -15,6 +15,7 @@ use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use ignore::WalkState;
 use regex::{Regex, RegexBuilder};
 
+use crate::graphics::payload;
 use crate::popup::QueryInput;
 use crate::project::FileFilter;
 use crate::syntax::{Language, Syntax};
@@ -27,6 +28,8 @@ const MAX_MATCHES: usize = 1000;
 const MAX_LINE_CHARS: usize = 400;
 /// A file with a zero byte in its first this-many bytes is taken to be binary.
 const BINARY_CHECK_BYTES: usize = 8 * 1024;
+/// A larger file is not read just to preview it while moving through a list.
+const MAX_PREVIEW_BYTES: u64 = 512 * 1024;
 
 /// How the query is read, toggled by the Cc, W and .* buttons.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -57,6 +60,36 @@ pub struct Preview {
     pub syntax: Option<Syntax>,
 }
 
+impl Preview {
+    /// `path` as the editor shows it: `open_texts`' unsaved text, or the file on disk; or why
+    /// there is nothing to show.
+    pub fn load(path: &Path, open_texts: &OpenTexts) -> Result<Self, &'static str> {
+        if payload::opens_as_an_image_tab(path) {
+            return Err("An image");
+        }
+        let buffer = match open_texts.get(path) {
+            Some(text) => Buffer::from_text(text),
+            None => {
+                let size = std::fs::metadata(path).map_or(0, |metadata| metadata.len());
+                if size > MAX_PREVIEW_BYTES {
+                    return Err("Too large to preview");
+                }
+                if file_lines(path).is_none() {
+                    return Err("Not a text file");
+                }
+                Buffer::open(path).map_err(|_| "Not a text file")?
+            }
+        };
+        let syntax =
+            Language::for_path(path).and_then(|language| Syntax::new(language, &buffer).ok());
+        Ok(Self {
+            path: path.to_path_buf(),
+            buffer,
+            syntax,
+        })
+    }
+}
+
 /// Which input keys go to, in Replace in Files.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Field {
@@ -75,6 +108,8 @@ pub struct FindInFiles {
     /// The folder the Directory scope searches (the active file's), if there is one.
     directory: Option<PathBuf>,
     is_in_directory: bool,
+    /// `Ctrl+A` waits for a yes before it replaces everything.
+    pub is_confirming: bool,
     filter: FileFilter,
     query: String,
     /// The cursor's char offset into the query.
@@ -116,6 +151,7 @@ impl FindInFiles {
             directory,
             filter,
             is_in_directory: false,
+            is_confirming: false,
             query: String::new(),
             query_cursor: 0,
             replacement: None,
@@ -166,11 +202,6 @@ impl FindInFiles {
         }
     }
 
-    /// What the search leaves out, as the Project tool window shows (`H`, `I`).
-    pub fn filter(&self) -> FileFilter {
-        self.filter
-    }
-
     /// The Directory scope's folder relative to the project, while that scope is on.
     pub fn directory_scope(&self) -> Option<String> {
         let directory = self.directory.as_ref().filter(|_| self.is_in_directory)?;
@@ -178,9 +209,9 @@ impl FindInFiles {
         Some(relative.to_string_lossy().replace('\\', "/"))
     }
 
-    /// Whether the scope on is one file (`<Space>sb`) rather than a folder.
-    pub fn scope_is_file(&self) -> bool {
-        self.is_in_directory && self.directory.as_ref().is_some_and(|path| path.is_file())
+    /// Whether the Directory scope is one file (`<Space>sb`) rather than a folder.
+    pub fn is_file_scope(&self) -> bool {
+        self.directory.as_ref().is_some_and(|path| path.is_file())
     }
 
     pub fn has_directory(&self) -> bool {
@@ -203,6 +234,16 @@ impl FindInFiles {
             self.query_cursor = self.query.chars().count();
             self.restart();
         }
+    }
+
+    /// The selected match's line as `Ctrl+R` would leave it, once a replacement is being typed.
+    pub fn replaced_selection(&self) -> Option<String> {
+        let is_typing = self.field == Field::Replacement;
+        if self.replacement()?.is_empty() && !is_typing {
+            return None;
+        }
+        let found = self.selected_match()?;
+        self.replace_line(&found.text, Some(found.start))
     }
 
     /// `line` with the query's matches replaced: all of them, or only the one starting at char
@@ -430,6 +471,7 @@ impl QueryInput for FindInFiles {
     }
 
     fn edit_query(&mut self, edit: impl FnOnce(&mut String)) {
+        self.is_confirming = false;
         match (self.field, &mut self.replacement) {
             (Field::Replacement, Some(replacement)) => edit(replacement),
             _ => {

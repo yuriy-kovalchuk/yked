@@ -2,6 +2,7 @@
 //! cursor that `hjkl` and the mouse move and a selection that `y` copies.
 
 use std::cell::{Cell, RefCell};
+use std::ops::Range;
 use std::path::Path;
 
 use super::viewport::{SCROLL_OFF, margin};
@@ -9,10 +10,11 @@ use super::{Editor, Flash};
 use crate::action::Scroll;
 use crate::editor::Direction;
 use crate::graphics::Placement;
+use crate::text::counted;
 use crate::text::{Buffer, Cursor, Position};
 use crate::ui::PageImage;
 use crate::vim::register::Register;
-use crate::vim::{Mode, Motion, MotionContext, Range, TextObject, WordKind};
+use crate::vim::{self, Mode, Motion, MotionContext, TextObject, WordKind};
 
 /// The extensions that have a preview.
 const MARKDOWN_EXTENSIONS: [&str; 2] = ["md", "markdown"];
@@ -28,8 +30,60 @@ fn shows_a_picture(path: &Path) -> bool {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PageLink {
     pub line: usize,
-    pub cols: std::ops::Range<usize>,
+    pub cols: Range<usize>,
     pub target: String,
+}
+
+/// A code block on the page: its code as the file has it, and where each part was drawn.
+#[derive(Debug, Clone)]
+pub struct CodeBlock {
+    /// The page line it starts on.
+    pub first: usize,
+    /// For each of its page lines, the line of `code` it shows (a long one takes several) and
+    /// the chars of the page line that are code, not margin, padding or the language's name.
+    pub rows: Vec<(usize, Range<usize>)>,
+    pub code: String,
+}
+
+impl CodeBlock {
+    /// The row of the block that page line `line` is.
+    fn row(&self, line: usize) -> Option<&(usize, Range<usize>)> {
+        self.rows.get(line.checked_sub(self.first)?)
+    }
+
+    /// The code between two page positions (both included), if both are in the block.
+    /// `page` is the page's lines.
+    fn selected(
+        &self,
+        page: &[String],
+        (start, end): (Position, Position),
+        linewise: bool,
+    ) -> Option<String> {
+        let ((first, _), (last, _)) = (self.row(start.line)?, self.row(end.line)?);
+        if linewise {
+            let lines = self.code.lines().skip(*first).take(last - first + 1);
+            return Some(lines.map(|line| format!("{line}\n")).collect());
+        }
+        let mut text = String::new();
+        let mut shown = *first;
+        for line in start.line..=end.line {
+            let (index, code) = self.row(line)?;
+            // the parts of a wrapped line join up again
+            if *index != shown {
+                text.push('\n');
+                shown = *index;
+            }
+            let from = if line == start.line { start.col } else { 0 };
+            let to = if line == end.line {
+                end.col + 1
+            } else {
+                code.end
+            };
+            let (from, to) = (from.max(code.start), to.min(code.end));
+            text.extend(page.get(line)?.chars().take(to).skip(from));
+        }
+        Some(text)
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -40,6 +94,8 @@ pub struct Preview {
     pub sources: RefCell<Vec<usize>>,
     /// The page's links, as last drawn.
     pub links: RefCell<Vec<PageLink>>,
+    /// The page's code blocks, as last drawn.
+    pub code_blocks: RefCell<Vec<CodeBlock>>,
     /// The page's headings as links name them (`getting-started`), with their lines.
     pub anchors: RefCell<Vec<(String, usize)>>,
     /// The line of the text the page opens at: drawing puts the cursor on the page's line
@@ -77,6 +133,13 @@ impl Preview {
         Some((start, end, linewise))
     }
 
+    /// The line of the text the cursor's line comes from, once it moved from where it opened.
+    fn moved_to(&self) -> Option<usize> {
+        let cursor = self.cursor.get();
+        let source = self.sources.borrow().get(cursor.line).copied();
+        source.filter(|_| self.opened.get() != Some(cursor))
+    }
+
     /// `pos` moved onto the page: onto a line that exists, and onto a char of it.
     fn clamped(&self, pos: Position) -> Position {
         let lines = self.lines.borrow();
@@ -85,10 +148,21 @@ impl Preview {
         Position::new(line, pos.col.min(length.saturating_sub(1)))
     }
 
-    /// The selected text, as shown.
+    /// The selected text, as shown; inside a code block, only its code.
     fn selected_text(&self) -> Option<Register> {
         let (start, end, linewise) = self.selected()?;
         let lines = self.lines.borrow();
+        let blocks = self.code_blocks.borrow();
+        let code = blocks
+            .iter()
+            .find_map(|block| block.selected(&lines, (start, end), linewise));
+        if let Some(text) = code {
+            return (!text.is_empty()).then_some(Register {
+                text,
+                linewise,
+                block: false,
+            });
+        }
         let mut text = String::new();
         for line in start.line..=end.line.min(lines.len().saturating_sub(1)) {
             let chars: Vec<char> = lines[line].chars().collect();
@@ -141,9 +215,7 @@ impl Editor {
     pub(super) fn toggle_preview(&mut self) {
         if let Some(preview) = self.view.preview.take() {
             // moved on the page: the text opens at the line that part of the page came from
-            let cursor = preview.cursor.get();
-            let source = preview.sources.borrow().get(cursor.line).copied();
-            if let Some(line) = source.filter(|_| preview.opened.get() != Some(cursor)) {
+            if let Some(line) = preview.moved_to() {
                 self.place_cursor(Position::new(line, 0));
                 self.view.center_cursor.set(true);
             }
@@ -167,13 +239,29 @@ impl Editor {
             preview.opening_at.set(Some(self.view.cursor.pos.line));
             self.view.preview = Some(preview);
             self.show_message(
-                "Page: / search   gx follow a link   v y copy   <Tab> back to the text".to_string(),
+                "Page: / search   gx follow a link   v y copy   y copy a code block   <Tab> back"
+                    .to_string(),
             );
         } else if shows_a_picture(path) {
             self.view.picture.set(true);
         } else {
             self.jump_forward();
         }
+    }
+
+    /// Puts the text's cursor on the line the page's cursor shows, for the commands that act
+    /// on a line of the file.
+    pub fn follow_page(&mut self) {
+        let line = self.view.preview.as_ref().and_then(Preview::moved_to);
+        if let Some(line) = line {
+            self.place_cursor(Position::new(line, 0));
+        }
+    }
+
+    /// The first line of what is selected on the page.
+    pub fn page_selection(&self) -> Option<String> {
+        let selected = self.view.preview.as_ref()?.selected_text()?;
+        selected.text.lines().next().map(str::to_string)
     }
 
     /// `hjkl` in the preview; a count repeats it.
@@ -296,7 +384,7 @@ impl Editor {
         let page = Buffer::from_text(&text);
         let at = Position::new(0, preview.cursor.get().col);
         let word = TextObject::Word(WordKind::Word).range(&page, at, false, 1);
-        if let Some(Range::Chars { start, end }) = word {
+        if let Some(vim::Range::Chars { start, end }) = word {
             preview.selection = Some((Position::new(line, start.col), false));
             preview.cursor.set(Position::new(
                 line,
@@ -318,11 +406,15 @@ impl Editor {
     }
 
     /// `y` in the preview: the selected text, as shown, to the clipboard; as in vim, the
-    /// cursor goes to the selection's start.
+    /// cursor goes to the selection's start. With nothing selected, the code block's code.
     pub(super) fn preview_yank(&mut self) {
         let Some(preview) = &mut self.view.preview else {
             return;
         };
+        if preview.selection.is_none() {
+            self.preview_yank_code();
+            return;
+        }
         let (Some(content), Some((start, end, linewise))) =
             (preview.selected_text(), preview.selected())
         else {
@@ -336,6 +428,41 @@ impl Editor {
             return;
         }
         self.status = self.registers.take_warning();
+    }
+
+    /// The whole code block at the page's cursor to the clipboard, as the file has it.
+    fn preview_yank_code(&mut self) {
+        let Some(preview) = &self.view.preview else {
+            return;
+        };
+        let line = preview.cursor.get().line;
+        let block = {
+            let blocks = preview.code_blocks.borrow();
+            blocks
+                .iter()
+                .find(|block| block.row(line).is_some())
+                .cloned()
+        };
+        let Some(block) = block else {
+            self.show_message("Nothing to copy: select with v, or go to a code block".to_string());
+            return;
+        };
+        let last = block.first + block.rows.len() - 1;
+        let (start, end) = (Position::new(block.first, 0), Position::new(last, 0));
+        let copied = counted(block.code.lines().count(), "line");
+        let content = Register {
+            text: block.code,
+            linewise: true,
+            block: false,
+        };
+        self.start_flash(Flash::Page(start, end, true));
+        self.status = match self.registers.store(None, content, true) {
+            Err(message) => Some(message),
+            Ok(()) => self
+                .registers
+                .take_warning()
+                .or(Some(format!("Copied the code block ({copied})"))),
+        };
     }
 
     /// `<Esc>` in the preview: no selection.
@@ -510,6 +637,77 @@ mod tests {
         assert!(editor.view.picture.get());
         type_keys(&mut editor, "<Tab>");
         assert!(!editor.view.picture.get());
+    }
+
+    /// What `keys` copy from the page of `text`, drawn 30 columns wide; None if nothing.
+    fn copied(text: &str, keys: &str) -> Option<String> {
+        // tests run side by side: each call has a folder of its own
+        static CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let call = CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = crate::testing::TempDir::new(&format!("copy-code-{call}"));
+        let path = dir.join("a.md");
+        std::fs::write(&path, text).unwrap();
+        let mut editor = Editor::for_test(Buffer::open(&path).unwrap());
+        type_keys(&mut editor, "<Tab>");
+        let backend = ratatui::backend::TestBackend::new(30, 20);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| {
+                crate::ui::render(frame, &crate::ui::Screen::of(&editor));
+            })
+            .unwrap();
+        type_keys(&mut editor, keys);
+        let text = editor.registers.get(None).unwrap().text;
+        (!text.is_empty()).then_some(text)
+    }
+
+    #[test]
+    fn y_on_a_code_block_copies_its_code_as_written() {
+        let page = "Run:\n\n```sh\nmake build\n\n\tcd bin\n```\n\nthen stop\n";
+        let code = Some("make build\n\n\tcd bin\n".to_string());
+        // from any of its lines
+        for keys in ["/make<CR>y", "/make<CR>jy", "/cd<CR>y"] {
+            assert_eq!(copied(page, keys), code, "{keys}");
+        }
+        assert_eq!(copied(page, "y"), None, "no block at the cursor");
+        assert_eq!(copied(page, "/then<CR>y"), None);
+
+        // a line wrapped on the page is one line; a block in a list loses the list's indent
+        let long = "echo one two three four five six seven eight";
+        let wrapped = format!("```\n{long}\nls\n```\n");
+        assert_eq!(
+            copied(&wrapped, "/eight<CR>y"),
+            Some(format!("{long}\nls\n"))
+        );
+        let listed = "- first\n\n  ```\n  if x:\n    y\n  ```\n";
+        let code = Some("if x:\n  y\n".to_string());
+        assert_eq!(copied(listed, "/if<CR>y"), code);
+    }
+
+    #[test]
+    fn a_selection_in_a_code_block_leaves_out_what_is_drawn_around_the_code() {
+        let page = "Run:\n\n```sh\nmake build\n\tcd bin\nls\n```\n";
+        // whole lines, without the block's margin, padding and language
+        let lines = Some("make build\n\tcd bin\n".to_string());
+        assert_eq!(copied(page, "/make<CR>Vjy"), lines);
+        assert_eq!(copied(page, "/build<CR>vey"), Some("build".to_string()));
+        assert_eq!(copied(page, "/build<CR>v$y"), Some("build".to_string()));
+        let over_lines = Some("build\n  cd".to_string());
+        assert_eq!(copied(page, "/build<CR>v/cd<CR>ey"), over_lines);
+        // spaces the file has at a line's end are code
+        let spaced = "```\nls  \npwd\n```\n";
+        assert_eq!(copied(spaced, "/ls<CR>v$y"), Some("ls  ".to_string()));
+        // a wrapped line's parts are joined
+        let long = "echo one two three four five six seven eight";
+        let wrapped = format!("```\n{long}\n```\n");
+        assert_eq!(
+            copied(&wrapped, "/echo<CR>v/eight<CR>ey"),
+            Some(long.to_string())
+        );
+        assert_eq!(copied(&wrapped, "/echo<CR>Vy"), Some(format!("{long}\n")));
+        // a selection that leaves the block is copied as it is shown
+        let shown = copied(page, "Vjjy").unwrap();
+        assert!(shown.starts_with("Run:\n\n make build"), "{shown}");
     }
 
     #[test]

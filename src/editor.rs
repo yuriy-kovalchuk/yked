@@ -22,7 +22,7 @@ pub use document::{Document, View};
 pub use folds::Folds;
 pub use jump_labels::JumpLabels;
 pub use layout::{Area, Direction, Layout, WindowId};
-pub use preview::{PageLink, Preview};
+pub use preview::{CodeBlock, PageLink, Preview};
 pub use viewport::Viewport;
 pub use windows::WindowContent;
 
@@ -88,6 +88,8 @@ pub struct Editor {
     should_quit: bool,
     /// Ctrl+Z or `:suspend` asked to hand the terminal back to the shell.
     should_suspend: bool,
+    /// The last tab of the last window was closed, leaving an empty buffer.
+    closed_last_tab: bool,
     /// What the last yank copied and when, lit up for a moment.
     flash: Option<(Flash, Instant)>,
     /// Marks `A` to `Z`, which name a file too.
@@ -178,6 +180,7 @@ impl Editor {
             status,
             should_quit: false,
             should_suspend: false,
+            closed_last_tab: false,
             flash: None,
             global_marks: HashMap::new(),
             show_whitespace: false,
@@ -311,6 +314,9 @@ impl Editor {
         self.record_jump();
         self.place_cursor(pos);
         self.view.center_cursor.set(true);
+        if let Some(preview) = &self.view.preview {
+            preview.opening_at.set(Some(pos.line));
+        }
     }
 
     /// A click in the text: the cursor goes there, and a selection ends. In Insert mode it
@@ -430,6 +436,13 @@ impl Editor {
     /// Whether Ctrl+Z or `:suspend` asked to suspend since the last call.
     pub fn take_suspend(&mut self) -> bool {
         std::mem::take(&mut self.should_suspend)
+    }
+
+    /// Whether the last tab was closed since the last call, and nothing opened or typed since.
+    pub fn take_closed_last_tab(&mut self) -> bool {
+        std::mem::take(&mut self.closed_last_tab)
+            && self.mode == Mode::Normal
+            && self.doc.is_blank()
     }
 
     /// Carries out `action`. Edits made outside Insert mode close into one undo step at once;
@@ -1039,10 +1052,20 @@ impl Editor {
     }
 
     /// The run of chars around the cursor that `is_part` accepts (none when the cursor isn't
-    /// on one), for `gx` and `gf`.
+    /// on one), for `gx`, `gf` and `<Space>sw`; on a Markdown preview, of the page.
     pub fn text_under_cursor(&self, is_part: impl Fn(char) -> bool) -> Option<String> {
-        let Position { line, col } = self.view.cursor.pos;
-        let text: Vec<char> = self.doc.buffer.line(line).chars().collect();
+        let (text, col): (Vec<char>, usize) = match &self.view.preview {
+            Some(preview) => {
+                let Position { line, col } = preview.cursor.get();
+                let lines = preview.lines.borrow();
+                let text = lines.get(line).map(|text| text.chars().collect());
+                (text.unwrap_or_default(), col)
+            }
+            None => {
+                let Position { line, col } = self.view.cursor.pos;
+                (self.doc.buffer.line(line).chars().collect(), col)
+            }
+        };
         if !text.get(col).is_some_and(|&c| is_part(c)) {
             return None;
         }

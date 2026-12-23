@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 
 use super::diff::{change_blocks, side_by_side};
 use super::run;
+use crate::text::counted;
 
 /// A stretch of the base text and what each side made of it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -131,24 +132,136 @@ pub enum Operation {
     Rebase,
     /// Finished by continuing the revert (`git revert --continue`).
     Revert,
+    /// Finished by continuing the cherry-pick.
+    CherryPick,
     /// Unstashed local changes (after Update Project or Smart Checkout): nothing to finish.
     Other,
 }
 
 pub fn operation(root: &Path) -> Operation {
-    let exists = |name: &str| {
-        run(root, &["rev-parse", "--git-path", name])
-            .map(|path| root.join(String::from_utf8_lossy(&path).trim()))
-            .is_ok_and(|path| path.exists())
-    };
+    let exists = |name: &str| git_path(root, name).is_some_and(|path| path.exists());
     if exists("rebase-merge") || exists("rebase-apply") {
         Operation::Rebase
     } else if exists("REVERT_HEAD") {
         Operation::Revert
+    } else if exists("CHERRY_PICK_HEAD") {
+        Operation::CherryPick
     } else if exists("MERGE_HEAD") {
         Operation::Merge
     } else {
         Operation::Other
+    }
+}
+
+/// Where git keeps its file `name`.
+fn git_path(root: &Path, name: &str) -> Option<PathBuf> {
+    let path = run(root, &["rev-parse", "--git-path", name]).ok()?;
+    Some(root.join(String::from_utf8_lossy(&path).trim()))
+}
+
+/// The names of what is being put together.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Sides {
+    pub yours: String,
+    pub theirs: String,
+    /// `merging feature into main`.
+    pub what: String,
+}
+
+pub fn sides(root: &Path) -> Sides {
+    let text = |args: &[&str]| {
+        let output = run(root, args).unwrap_or_default();
+        String::from_utf8_lossy(&output).trim().to_string()
+    };
+    let short = |revision: &str| text(&["rev-parse", "--short=8", revision]);
+    // the branch at a commit, else its hash
+    let name = |revision: &str| {
+        let format = "--format=%(refname:short)";
+        let at = format!("--points-at={revision}");
+        let found = text(&[
+            "for-each-ref",
+            "--count=1",
+            &at,
+            format,
+            "refs/heads",
+            "refs/remotes",
+        ]);
+        if found.is_empty() {
+            short(revision)
+        } else {
+            found
+        }
+    };
+    let on = match text(&["rev-parse", "--abbrev-ref", "HEAD"]) {
+        branch if branch == "HEAD" => short("HEAD"),
+        branch => branch,
+    };
+    let (yours, theirs, what) = match operation(root) {
+        Operation::Merge => {
+            let theirs = name("MERGE_HEAD");
+            let what = format!("merging {theirs} into {on}");
+            (on, theirs, what)
+        }
+        Operation::Rebase => {
+            let read = |file: &str| {
+                let kept = ["rebase-merge", "rebase-apply"].iter().find_map(|folder| {
+                    std::fs::read_to_string(git_path(root, &format!("{folder}/{file}"))?).ok()
+                });
+                kept.unwrap_or_default().trim().to_string()
+            };
+            let yours = read("head-name");
+            let yours = yours.trim_start_matches("refs/heads/").to_string();
+            let theirs = name(&read("onto"));
+            let what = format!("rebasing {yours} onto {theirs}");
+            (yours, theirs, what)
+        }
+        Operation::CherryPick => {
+            let theirs = short("CHERRY_PICK_HEAD");
+            let what = format!("cherry-picking {theirs} onto {on}");
+            (on, theirs, what)
+        }
+        Operation::Revert => {
+            let commit = short("REVERT_HEAD");
+            let what = format!("reverting {commit} on {on}");
+            (on, format!("without {commit}"), what)
+        }
+        Operation::Other => {
+            let what = format!("putting your changes back on {on}");
+            (on, "your changes".to_string(), what)
+        }
+    };
+    Sides {
+        yours,
+        theirs,
+        what,
+    }
+}
+
+/// What is in conflict in a file: `2 conflicts`, or which side deleted it.
+pub fn describe(root: &Path, path: &Path) -> String {
+    let (ours, theirs) = stages(root);
+    let listed = relative(root, path)
+        .ok()
+        .and_then(|relative| run(root, &["ls-files", "-u", "--", &relative]).ok())
+        .unwrap_or_default();
+    let listed = String::from_utf8_lossy(&listed);
+    let has = |stage: u8| {
+        let mut stages = listed.lines().map(|line| line.split_whitespace().nth(2));
+        stages.any(|found| found == Some(&stage.to_string()))
+    };
+    if !has(ours) {
+        return "deleted in yours".to_string();
+    }
+    if !has(theirs) {
+        return "deleted in theirs".to_string();
+    }
+    match versions(root, path) {
+        Ok(versions) => {
+            let regions = regions(&versions.base, &versions.ours, &versions.theirs);
+            let conflicts = regions.iter().filter(|it| it.kind == RegionKind::Conflict);
+            counted(conflicts.count(), "conflict")
+        }
+        Err(_) => "binary".to_string(),
     }
 }
 
@@ -222,11 +335,23 @@ pub fn continue_rebase(root: &Path) -> Result<(), String> {
         .map_err(|error| error.to_string())
 }
 
+/// Makes the commit a cherry-pick stopped at, now that its conflicts are resolved; when they
+/// were resolved to what is here already, there is none to make.
+pub fn continue_pick(root: &Path) -> Result<(), String> {
+    let is_empty = run(root, &["diff", "--cached", "--quiet"]).is_ok();
+    let step = if is_empty { "--skip" } else { "--continue" };
+    // the commit message is kept as it was: no editor to open
+    run(root, &["-c", "core.editor=true", "cherry-pick", step])
+        .map(drop)
+        .map_err(|error| error.to_string())
+}
+
 /// Abort: the merge or rebase is undone, back to before it started.
 pub fn abort(root: &Path) -> Result<(), String> {
     let args: &[&str] = match operation(root) {
         Operation::Rebase => &["rebase", "--abort"],
         Operation::Revert => &["revert", "--abort"],
+        Operation::CherryPick => &["cherry-pick", "--abort"],
         Operation::Merge => &["merge", "--abort"],
         Operation::Other => return Err("Nothing to abort".to_string()),
     };
@@ -235,9 +360,7 @@ pub fn abort(root: &Path) -> Result<(), String> {
 
 /// The merge's prepared commit message, for the Commit dialog.
 pub fn merge_message(root: &Path) -> Option<String> {
-    let path = run(root, &["rev-parse", "--git-path", "MERGE_MSG"]).ok()?;
-    let path: PathBuf = root.join(String::from_utf8_lossy(&path).trim());
-    let text = std::fs::read_to_string(path).ok()?;
+    let text = std::fs::read_to_string(git_path(root, "MERGE_MSG")?).ok()?;
     let lines: Vec<&str> = text.lines().filter(|line| !line.starts_with('#')).collect();
     Some(lines.join("\n").trim().to_string())
 }

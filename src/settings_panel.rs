@@ -152,7 +152,7 @@ mod tests {
     fn the_panel_draws_the_theme_it_keeps() {
         let mut settings = Settings::new(None);
         let mut panel = SettingsPanel::new(&settings);
-        assert_eq!(panel.theme(), "darcula");
+        assert_eq!(panel.theme(), "graphite");
         settings.set_theme("nord");
         panel.refresh(&settings);
         assert_eq!(panel.theme(), "nord");

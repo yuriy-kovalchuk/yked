@@ -95,7 +95,7 @@ fn main() {
 }
 
 /// Writes `themes.rs` into `OUT_DIR`: `THEME_FILES`, every `themes/*.toml` as its name (the
-/// file name without `.toml`) and its text. Darcula, the default, comes first; the rest by name.
+/// file name without `.toml`) and its text. Graphite, the default, comes first; the rest by name.
 fn embed_themes() {
     println!("cargo:rerun-if-changed=themes");
     let folder = std::path::Path::new(&std::env::var("CARGO_MANIFEST_DIR").unwrap()).join("themes");
@@ -113,7 +113,7 @@ fn embed_themes() {
             )
         })
         .collect();
-    themes.sort_by_key(|(name, _)| (name != "darcula", name.clone()));
+    themes.sort_by_key(|(name, _)| (name != "graphite", name.clone()));
     let mut code = format!(
         "pub const THEME_FILES: [(&str, &str); {}] = [\n",
         themes.len()

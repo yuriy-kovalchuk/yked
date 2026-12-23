@@ -21,3 +21,7 @@ function = "#98971a"
 field = "#458588"
 attribute = "#d79921"
 tag = "#458588"
+
+[overrides]
+mode_command_background = "#458588"
+mode_panel_background = "#7c6f64"

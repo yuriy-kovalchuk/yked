@@ -17,8 +17,8 @@ pub mod trust;
 
 pub use diff::{
     ChangeBlock, ChangedChars, DiffLine, DiffLineKind, DiffRow, Hunk, HunkKind, LineChanges,
-    LineId, RowKind, apply_lines, change_blocks, change_texts, changed_chars, side_by_side,
-    unified,
+    LineId, RowKind, apply_lines, change_blocks, change_texts, changed_chars, line_counts,
+    side_by_side, unified,
 };
 pub use status::{Change, FileStatus, Status};
 

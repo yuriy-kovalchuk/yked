@@ -15,22 +15,28 @@ use crate::editor::{Document, WindowContent};
 use crate::git::Status as GitStatus;
 
 fn bar_style() -> Style {
-    Style::new().bg(theme::active().background)
+    Style::new().bg(theme::active().panel_background)
 }
 fn tab_style() -> Style {
     Style::new().fg(theme::active().tab_inactive)
 }
+/// The active tab: open to the text below it, over an accent line.
 fn active_tab_style() -> Style {
     let p = theme::active();
     Style::new()
         .fg(p.text_bright)
-        .bg(p.active_background)
-        .add_modifier(Modifier::BOLD)
+        .bg(p.editor_background)
+        .underline_color(p.link)
+        .add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
 }
 /// The shown tab of a window without the focus.
 fn shown_tab_style() -> Style {
     let p = theme::active();
-    Style::new().fg(p.foreground).bg(p.shown_background)
+    Style::new()
+        .fg(p.foreground)
+        .bg(p.editor_background)
+        .underline_color(p.muted)
+        .add_modifier(Modifier::UNDERLINED)
 }
 const MODIFIED_MARK: &str = " ●";
 

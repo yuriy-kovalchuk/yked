@@ -1,17 +1,20 @@
 //! Search Everywhere (files): the project's files, fuzzy-matched against what is typed.
 
-use std::cell::Cell;
+use std::cell::{Cell, Ref, RefCell};
 use std::path::{Path, PathBuf};
 
 use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Config, Matcher, Utf32Str};
 
+use crate::find_in_files::{OpenTexts, Preview};
 use crate::popup::QueryInput;
 use crate::project::FileFilter;
 use crate::text::moved_within;
 
 /// More results than this aren't worth drawing or ranking further.
 const MAX_RESULTS: usize = 200;
+/// This many of the files shown lately come first, before anything is typed.
+const MAX_RECENT: usize = 5;
 
 /// A file that matches, and which of its path's chars matched (for highlighting).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -24,6 +27,8 @@ pub struct SearchResult {
 pub struct FileSearch {
     root: PathBuf,
     files: Vec<String>,
+    /// The files shown lately, the last one first; listed apart until something is typed.
+    recent: Vec<String>,
     query: String,
     /// The cursor's char offset into the query.
     cursor: usize,
@@ -32,6 +37,18 @@ pub struct FileSearch {
     matcher: Matcher,
     /// The first result shown; drawing moves it to keep the selection in sight.
     pub scroll: Cell<usize>,
+    open_texts: OpenTexts,
+    /// The selected file as last previewed, or why it can't be; kept until another is selected.
+    preview: RefCell<Option<(PathBuf, Result<Preview, &'static str>)>>,
+}
+
+/// A row of the drawn list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Row {
+    Title(&'static str),
+    Blank,
+    /// An index into the results.
+    Result(usize),
 }
 
 impl FileSearch {
@@ -57,15 +74,81 @@ impl FileSearch {
         let mut search = Self {
             root: root.to_path_buf(),
             files,
+            recent: Vec::new(),
             query: String::new(),
             cursor: 0,
             results: Vec::new(),
             selected: 0,
             matcher: Matcher::new(Config::DEFAULT.match_paths()),
             scroll: Cell::new(0),
+            open_texts: OpenTexts::new(),
+            preview: RefCell::new(None),
         };
         search.refresh();
         search
+    }
+
+    /// `recent` (full paths, the last shown first) go before the other files, in a section of
+    /// their own, until something is typed; those not listed are left out.
+    pub fn set_recent<'a>(&mut self, recent: impl Iterator<Item = &'a Path>) {
+        self.recent = recent
+            .filter_map(|path| path.strip_prefix(&self.root).ok())
+            .map(|path| path.to_string_lossy().replace('\\', "/"))
+            .filter(|path| self.files.contains(path))
+            .take(MAX_RECENT)
+            .collect();
+        self.refresh();
+    }
+
+    /// The unsaved text of open files, previewed instead of what is on disk.
+    pub fn set_open_texts(&mut self, texts: OpenTexts) {
+        self.open_texts = texts;
+    }
+
+    /// How many of the results are the recent files' section.
+    fn recent_count(&self) -> usize {
+        if self.query.is_empty() {
+            self.recent.len()
+        } else {
+            0
+        }
+    }
+
+    /// The list as drawn: the results, under a title per section while there are two.
+    pub fn rows(&self) -> Vec<Row> {
+        let recent = self.recent_count();
+        let mut rows = Vec::with_capacity(self.results.len() + 3);
+        if recent > 0 {
+            rows.push(Row::Title("Recent"));
+        }
+        rows.extend((0..recent).map(Row::Result));
+        if recent > 0 && recent < self.results.len() {
+            rows.extend([Row::Blank, Row::Title("Project files")]);
+        }
+        rows.extend((recent..self.results.len()).map(Row::Result));
+        rows
+    }
+
+    /// The selected file, loaded (and parsed) only when the selection reaches a new one, or
+    /// why it has no preview; None when nothing is selected.
+    pub fn preview(&self) -> Option<Result<Ref<'_, Preview>, &'static str>> {
+        let path = self.selected_path()?;
+        let is_stale = self
+            .preview
+            .borrow()
+            .as_ref()
+            .is_none_or(|(shown, _)| *shown != path);
+        if is_stale {
+            let loaded = Preview::load(&path, &self.open_texts);
+            *self.preview.borrow_mut() = Some((path, loaded));
+        }
+        let kept = self.preview.borrow();
+        if let Some((_, Err(reason))) = kept.as_ref() {
+            return Some(Err(reason));
+        }
+        Ref::filter_map(kept, |kept| kept.as_ref()?.1.as_ref().ok())
+            .ok()
+            .map(Ok)
     }
 
     pub fn query(&self) -> &str {
@@ -98,20 +181,42 @@ impl FileSearch {
         self.selected = moved_within(self.selected, rows, self.results.len());
     }
 
+    /// A click on row `row` of the drawn list.
     pub fn select(&mut self, row: usize) {
-        if row < self.results.len() {
-            self.selected = row;
+        if let Some(Row::Result(index)) = self.rows().get(row) {
+            self.selected = *index;
         }
+    }
+
+    /// The full path of a result.
+    pub fn full_path(&self, result: &SearchResult) -> PathBuf {
+        self.root.join(&result.path)
     }
 
     /// The full path of the selected file.
     pub fn selected_path(&self) -> Option<PathBuf> {
         let result = self.results.get(self.selected)?;
-        Some(self.root.join(&result.path))
+        Some(self.full_path(result))
     }
 
     /// Ranks the files against the query; best first, ties in path order.
     fn refresh(&mut self) {
+        self.selected = 0;
+        self.scroll.set(0);
+        if self.query.is_empty() {
+            let others = self.files.iter().filter(|file| !self.recent.contains(file));
+            self.results = self
+                .recent
+                .iter()
+                .chain(others)
+                .take(MAX_RESULTS)
+                .map(|path| SearchResult {
+                    path: path.clone(),
+                    matched: Vec::new(),
+                })
+                .collect();
+            return;
+        }
         let pattern = Pattern::parse(&self.query, CaseMatching::Smart, Normalization::Smart);
         let ranked = pattern.match_list(&self.files, &mut self.matcher);
         let mut chars = Vec::new();
@@ -133,8 +238,6 @@ impl FileSearch {
                 }
             })
             .collect();
-        self.selected = 0;
-        self.scroll.set(0);
     }
 }
 
@@ -190,6 +293,75 @@ mod tests {
             .iter()
             .map(|result| result.path.as_str())
             .collect()
+    }
+
+    #[test]
+    fn recent_files_come_first_in_their_own_section_until_something_is_typed() {
+        let root = project("recent");
+        let mut search = FileSearch::open(&root, FileFilter::default());
+        assert_eq!(search.rows()[0], Row::Result(0), "one section has no title");
+        let recent = ["src/main.rs", "gone.rs", "docs/guide.md"].map(|name| root.join(name));
+        search.set_recent(recent.iter().map(PathBuf::as_path));
+        let files = ["src/main.rs", "docs/guide.md", "src/editor/mod.rs"];
+        assert_eq!(paths(&search)[..3], files);
+        assert_eq!(
+            search.rows(),
+            [
+                Row::Title("Recent"),
+                Row::Result(0),
+                Row::Result(1),
+                Row::Blank,
+                Row::Title("Project files"),
+                Row::Result(2),
+                Row::Result(3),
+            ]
+        );
+        // a click selects what is drawn there; on a title, nothing
+        search.select(5);
+        assert_eq!(search.selected(), 2);
+        search.select(4);
+        assert_eq!(search.selected(), 2);
+        search.type_char('g');
+        assert!(
+            search
+                .rows()
+                .iter()
+                .all(|row| matches!(row, Row::Result(_)))
+        );
+        search.backspace();
+        assert_eq!(paths(&search)[..3], files);
+    }
+
+    #[test]
+    fn the_preview_follows_the_selection_and_says_why_there_is_none() {
+        let root = project("preview");
+        std::fs::write(root.join("a.txt"), "on disk\n").unwrap();
+        std::fs::write(root.join("b.bin"), [0, 1, 2]).unwrap();
+        std::fs::write(root.join("c.txt"), vec![b'x'; 600 * 1024]).unwrap();
+        std::fs::write(root.join("d.png"), "").unwrap();
+        std::fs::write(root.join("dd.txt"), "old\n").unwrap();
+        let mut search = FileSearch::open(&root, FileFilter::default());
+        search.set_open_texts(OpenTexts::from([(root.join("dd.txt"), "unsaved".into())]));
+        let mut shown = Vec::new();
+        for _ in 0..5 {
+            shown.push(match search.preview().unwrap() {
+                Ok(preview) => preview.buffer.text(),
+                Err(reason) => reason.to_string(),
+            });
+            search.move_by(1);
+        }
+        assert_eq!(
+            shown,
+            [
+                "on disk",
+                "Not a text file",
+                "Too large to preview",
+                "An image",
+                "unsaved"
+            ]
+        );
+        search.set_query("no such file");
+        assert!(search.preview().is_none());
     }
 
     #[test]

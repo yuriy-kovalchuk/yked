@@ -10,6 +10,9 @@ use std::path::{Path, PathBuf};
 use crate::git::{self, Change};
 use crate::popup::QueryInput;
 
+/// Files counted in a folder about to go; one more says there are more.
+pub const MOST_COUNTED: usize = 1000;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FileDialog {
     /// A name typed, inside `folder`: a new file, or a folder when it ends in `/`; `a/b.rs`
@@ -37,7 +40,12 @@ pub enum FileDialog {
         cursor: usize,
     },
     /// Delete `path`? Enter says yes.
-    Delete { path: PathBuf, shown: String },
+    Delete {
+        path: PathBuf,
+        shown: String,
+        /// How many files a folder holds, counted up to `MOST_COUNTED`; None for a file.
+        files: Option<usize>,
+    },
     /// Roll `change` back to the last commit, in the repository at `root`? Enter says yes.
     RollBack {
         root: PathBuf,
@@ -111,7 +119,23 @@ impl FileDialog {
         FileDialog::Delete {
             path: path.to_path_buf(),
             shown: shown(path, root),
+            files: is_folder(path).then(|| {
+                let mut count = 0;
+                count_files(path, &mut count);
+                count
+            }),
         }
+    }
+
+    /// Why the name typed can't be taken.
+    pub fn problem(&self) -> Option<String> {
+        let target = match self.open()? {
+            Request::Create { path, .. } => path,
+            Request::Rename { from, to } if from == to => return None,
+            Request::Rename { to, .. } | Request::Copy { to, .. } => to,
+            Request::Delete(_) | Request::RollBack { .. } => return None,
+        };
+        taken(&target).err().map(|error| error.to_string())
     }
 
     /// `d` in the Commit dialog: asks before rolling `change` back, in the repository at
@@ -246,6 +270,25 @@ fn copy_path(from: &Path, to: &Path) -> io::Result<()> {
         fs::copy(from, to)?;
     }
     Ok(())
+}
+
+/// Whether `path` is a folder itself, not a link to one.
+fn is_folder(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|data| data.is_dir())
+}
+
+/// Adds the files under `folder` to `count`, until it is past `MOST_COUNTED`.
+fn count_files(folder: &Path, count: &mut usize) {
+    for entry in fs::read_dir(folder).into_iter().flatten().flatten() {
+        if *count > MOST_COUNTED {
+            return;
+        }
+        if is_folder(&entry.path()) {
+            count_files(&entry.path(), count);
+        } else {
+            *count += 1;
+        }
+    }
 }
 
 /// An error when something is at `path` already.

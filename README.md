@@ -20,7 +20,7 @@ plugins to install, no runtime files and no configuration needed. Copy it anywhe
   viewer, branches, a log graph, blame, and a three-pane merge window for conflicts.
 - **Syntax highlighting** for 50+ languages with [tree-sitter](https://tree-sitter.github.io),
   and a Markdown preview with images.
-- **Themes.** Darcula, Dracula, Nord, Solarized, Gruvbox, Catppuccin, Tokyo Night, One Dark and
+- **Themes.** Graphite (the default), Darcula, Dracula, Nord, Solarized, Gruvbox, Catppuccin, Tokyo Night, One Dark and
   Monokai, switchable from the settings panel (`<Space>us`).
 - **Discoverable.** Press `F1` for every key and command, each with an example.
 

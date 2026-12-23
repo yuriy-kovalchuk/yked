@@ -6,7 +6,8 @@ use std::cell::Cell;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
-use crate::git::merge::{self, Region, RegionKind, Versions};
+use crate::diff_view::Sideways;
+use crate::git::merge::{self, Region, RegionKind, Sides, Versions};
 use crate::syntax::{self, LineHighlights};
 use crate::text::moved_within;
 
@@ -39,6 +40,8 @@ pub struct MergeView {
     pub path: PathBuf,
     /// The file, as shown in the title.
     pub title: String,
+    /// What yours and theirs are.
+    pub sides: Sides,
     base: Vec<String>,
     ours: Vec<String>,
     theirs: Vec<String>,
@@ -52,13 +55,18 @@ pub struct MergeView {
     result: Vec<String>,
     /// The region the keys act on, after a jump.
     current: Option<usize>,
+    /// Each choice made: its region, and what that was before.
+    choices: Vec<(usize, Resolution)>,
+    /// Leaving would lose the choices, which is asked about.
+    pub is_leaving: bool,
     /// The first row shown; drawing keeps it within the rows.
     pub top: Cell<usize>,
+    pub sideways: Sideways,
 }
 
 impl MergeView {
     /// The three versions lined up; what doesn't conflict is applied already.
-    pub fn new(path: &Path, title: String, versions: &Versions) -> Self {
+    pub fn new(path: &Path, title: String, sides: Sides, versions: &Versions) -> Self {
         let regions = merge::regions(&versions.base, &versions.ours, &versions.theirs);
         let resolutions = regions
             .iter()
@@ -73,6 +81,7 @@ impl MergeView {
         let mut view = Self {
             path: path.to_path_buf(),
             title,
+            sides,
             base: lines(&versions.base),
             ours: lines(&versions.ours),
             theirs: lines(&versions.theirs),
@@ -84,7 +93,10 @@ impl MergeView {
             regions,
             resolutions,
             current: None,
+            choices: Vec::new(),
+            is_leaving: false,
             top: Cell::new(0),
+            sideways: Sideways::default(),
         };
         view.refresh_result();
         view.current = view.next_unresolved(0);
@@ -108,6 +120,19 @@ impl MergeView {
             .iter()
             .filter(|resolution| **resolution == Resolution::Unresolved)
             .count()
+    }
+
+    /// Which conflict is current, from 1, and how many there are; none on a change that
+    /// doesn't conflict.
+    pub fn conflict_number(&self) -> Option<(usize, usize)> {
+        let is_conflict = |index: &usize| self.regions[*index].kind == RegionKind::Conflict;
+        let conflicts: Vec<usize> = (0..self.regions.len()).filter(is_conflict).collect();
+        let at = conflicts.iter().position(|&it| Some(it) == self.current)?;
+        Some((at + 1, conflicts.len()))
+    }
+
+    pub fn has_choices(&self) -> bool {
+        !self.choices.is_empty()
     }
 
     /// The result as it stands, as the file's text.
@@ -169,20 +194,37 @@ impl MergeView {
             return;
         };
         use Resolution::*;
-        self.resolutions[index] = match (self.resolutions[index], yours) {
+        self.choose(match (self.resolutions[index], yours) {
             (Theirs, true) => TheirsThenOurs,
             (Ours, false) => OursThenTheirs,
             (_, true) => Ours,
             (_, false) => Theirs,
-        };
-        self.resolved();
+        });
     }
 
-    /// `x`: neither side; the base text stays, decided.
-    pub fn ignore(&mut self) {
+    /// `y` / `t` / `b` / `x`: what the current change becomes, whatever it was. Then the next
+    /// unresolved conflict becomes current.
+    pub fn choose(&mut self, resolution: Resolution) {
         if let Some(index) = self.current {
-            self.resolutions[index] = Resolution::Ignored;
+            self.choices.push((index, self.resolutions[index]));
+            self.resolutions[index] = resolution;
             self.resolved();
+        }
+    }
+
+    /// `u`: the last choice is taken back, and its change is current again.
+    pub fn undo(&mut self) {
+        if let Some((index, before)) = self.choices.pop() {
+            self.resolutions[index] = before;
+            self.refresh_result();
+            self.show(index);
+        }
+    }
+
+    /// To a conflict that still needs a choice.
+    pub fn show_unresolved(&mut self) {
+        if let Some(index) = self.next_unresolved(0) {
+            self.show(index);
         }
     }
 
@@ -286,7 +328,12 @@ mod tests {
             ours: ours.into(),
             theirs: theirs.into(),
         };
-        MergeView::new(Path::new("x.txt"), "x.txt".into(), &versions)
+        MergeView::new(
+            Path::new("x.txt"),
+            "x.txt".into(),
+            Sides::default(),
+            &versions,
+        )
     }
 
     #[test]
@@ -314,7 +361,7 @@ mod tests {
         let mut view = self::view(base, ours, theirs);
         view.take(false);
         assert_eq!(view.result_text(), theirs);
-        view.ignore();
+        view.choose(Resolution::Ignored);
         assert_eq!(view.result_text(), base);
     }
 
@@ -330,5 +377,30 @@ mod tests {
         );
         assert_eq!(view.ours_line(1).0, "b1");
         assert_eq!(view.result_line(1).0, "b");
+    }
+
+    #[test]
+    fn a_choice_replaces_the_one_before_and_undo_takes_it_back() {
+        let base = "a\nb\nc\nd\ne\n";
+        let mut view = view(base, "a\nB1\nc\nD1\ne\n", "a\nB2\nc\nD2\ne\n");
+        assert_eq!(view.conflict_number(), Some((1, 2)));
+        assert!(!view.has_choices());
+        view.choose(Resolution::Ours);
+        assert_eq!(view.conflict_number(), Some((2, 2)), "on to the next");
+        view.choose(Resolution::Theirs);
+        assert_eq!(view.result_text(), "a\nB1\nc\nD2\ne\n");
+        // the last one stays current: another choice replaces it
+        view.choose(Resolution::OursThenTheirs);
+        assert_eq!(view.result_text(), "a\nB1\nc\nD1\nD2\ne\n");
+        view.undo();
+        assert_eq!(view.result_text(), "a\nB1\nc\nD2\ne\n");
+        view.undo();
+        view.undo();
+        assert_eq!(
+            (view.result_text().as_str(), view.unresolved_count()),
+            (base, 2)
+        );
+        assert_eq!(view.conflict_number(), Some((1, 2)));
+        assert!(!view.has_choices());
     }
 }

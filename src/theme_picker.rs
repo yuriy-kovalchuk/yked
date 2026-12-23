@@ -1,4 +1,5 @@
 //! `<Space>us` → the theme's row: every theme as a list, typing narrows it, `<CR>` takes it.
+//! The session draws the whole screen with the selected one meanwhile.
 
 use crate::popup::QueryInput;
 use crate::text::moved_within;
@@ -15,7 +16,8 @@ pub struct ThemePicker {
 }
 
 impl ThemePicker {
-    pub fn new() -> Self {
+    /// The list with the theme called `current` selected.
+    pub fn new(current: &str) -> Self {
         let mut picker = Self {
             themes: palettes::all().to_vec(),
             query: String::new(),
@@ -24,6 +26,7 @@ impl ThemePicker {
             selected: 0,
         };
         picker.narrow();
+        picker.select_named(current);
         picker
     }
 
@@ -56,12 +59,19 @@ impl ThemePicker {
         }
     }
 
+    /// Selects the theme called `name`, or the first one when it isn't shown.
+    fn select_named(&mut self, name: &str) {
+        let index = self.shown().position(|theme| theme.name == name);
+        self.selected = index.unwrap_or(0);
+    }
+
     fn narrow(&mut self) {
+        let chosen = self.chosen().map_or("", |theme| theme.name);
         let query = self.query.to_lowercase();
         self.shown = (0..self.themes.len())
             .filter(|&index| self.themes[index].name.to_lowercase().contains(&query))
             .collect();
-        self.selected = 0;
+        self.select_named(chosen);
     }
 }
 
@@ -90,14 +100,14 @@ mod tests {
 
     #[test]
     fn typing_narrows_the_list_and_the_chosen_theme_follows() {
-        let mut picker = ThemePicker::new();
+        let mut picker = ThemePicker::new("graphite");
         assert_eq!(picker.shown_count(), palettes::all().len());
-        assert_eq!(picker.chosen().unwrap().name, "darcula");
+        assert_eq!(picker.chosen().unwrap().name, "graphite");
         picker.move_by(1);
         assert_eq!(picker.chosen().unwrap().name, "catppuccin-latte");
         // the movement stops at the ends of the list
         picker.move_by(-100);
-        assert_eq!(picker.chosen().unwrap().name, "darcula");
+        assert_eq!(picker.chosen().unwrap().name, "graphite");
         picker.move_by(100);
         assert_eq!(picker.chosen().unwrap().name, "tokyo-night");
         picker.move_by(-100);
@@ -110,5 +120,10 @@ mod tests {
         // nothing matches: nothing is chosen
         picker.type_char('z');
         assert!(picker.chosen().is_none());
+        // the theme in force is selected at first, and stays so while it is shown
+        let mut picker = ThemePicker::new("nord");
+        assert_eq!(picker.chosen().unwrap().name, "nord");
+        picker.type_char('o');
+        assert_eq!(picker.chosen().unwrap().name, "nord");
     }
 }

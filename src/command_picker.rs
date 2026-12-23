@@ -1,5 +1,11 @@
-//! `<Space>sc`: the `:` commands run before, newest first; typing narrows them, `<CR>` runs
-//! the chosen one again.
+//! `<Space>sc`: the `:` commands run before, newest first; typing parts of one narrows them,
+//! `<CR>` runs the chosen one again and `<Tab>` puts it on the `:` line to change it first.
+
+use std::cell::Cell;
+use std::cmp::Reverse;
+
+use nucleo_matcher::pattern::{AtomKind, CaseMatching, Normalization, Pattern};
+use nucleo_matcher::{Config, Matcher, Utf32Str};
 
 use crate::popup::QueryInput;
 use crate::text::moved_within;
@@ -9,9 +15,19 @@ pub struct CommandPicker {
     commands: Vec<String>,
     query: String,
     cursor: usize,
-    /// Indexes into `commands` of those containing the query.
-    shown: Vec<usize>,
+    shown: Vec<Shown>,
     selected: usize,
+    /// The first row shown; drawing moves it to keep the selection in sight.
+    pub scroll: Cell<usize>,
+    matcher: Matcher,
+}
+
+/// A command that fits the query.
+struct Shown {
+    /// Into `commands`.
+    index: usize,
+    /// The chars the query matched.
+    matched: Vec<usize>,
 }
 
 impl CommandPicker {
@@ -23,16 +39,24 @@ impl CommandPicker {
             cursor: 0,
             shown: Vec::new(),
             selected: 0,
+            scroll: Cell::new(0),
+            matcher: Matcher::new(Config::DEFAULT),
         };
         picker.narrow();
         picker
     }
 
-    /// The commands containing the query (ignoring case), newest first.
-    pub fn shown(&self) -> impl Iterator<Item = &str> {
+    /// The commands that fit the query, the best first, the newest before older ones as good;
+    /// each with the chars that matched.
+    pub fn shown(&self) -> impl Iterator<Item = (&str, &[usize])> {
         self.shown
             .iter()
-            .map(|&index| self.commands[index].as_str())
+            .map(|shown| (self.commands[shown.index].as_str(), &shown.matched[..]))
+    }
+
+    /// How many commands there are, whatever is typed.
+    pub fn count(&self) -> usize {
+        self.commands.len()
     }
 
     pub fn shown_count(&self) -> usize {
@@ -45,8 +69,8 @@ impl CommandPicker {
 
     /// The command `<CR>` runs.
     pub fn chosen(&self) -> Option<&str> {
-        let index = *self.shown.get(self.selected)?;
-        Some(&self.commands[index])
+        let shown = self.shown.get(self.selected)?;
+        Some(&self.commands[shown.index])
     }
 
     pub fn move_by(&mut self, rows: isize) {
@@ -60,11 +84,29 @@ impl CommandPicker {
     }
 
     fn narrow(&mut self) {
-        let query = self.query.to_lowercase();
-        self.shown = (0..self.commands.len())
-            .filter(|&index| self.commands[index].to_lowercase().contains(&query))
-            .collect();
+        // not `Pattern::parse`: `$`, `^` and `!` are common in commands, so they stay themselves
+        let pattern = Pattern::new(
+            &self.query,
+            CaseMatching::Smart,
+            Normalization::Smart,
+            AtomKind::Fuzzy,
+        );
+        let mut chars = Vec::new();
+        let mut found = Vec::new();
+        for (index, command) in self.commands.iter().enumerate() {
+            let mut matched = Vec::new();
+            let text = Utf32Str::new(command, &mut chars);
+            let Some(score) = pattern.indices(text, &mut self.matcher, &mut matched) else {
+                continue;
+            };
+            let matched = matched.into_iter().map(|at| at as usize).collect();
+            found.push((score, Shown { index, matched }));
+        }
+        // a stable sort: the newest first among equals
+        found.sort_by_key(|(score, _)| Reverse(*score));
+        self.shown = found.into_iter().map(|(_, shown)| shown).collect();
         self.selected = 0;
+        self.scroll.set(0);
     }
 }
 
@@ -91,20 +133,41 @@ impl QueryInput for CommandPicker {
 mod tests {
     use super::*;
 
+    impl CommandPicker {
+        fn set_query(&mut self, query: &str) {
+            self.edit_query(|typed| *typed = query.to_string());
+        }
+    }
+
+    fn shown(picker: &CommandPicker) -> Vec<&str> {
+        picker.shown().map(|(command, _)| command).collect()
+    }
+
+    #[test]
+    fn parts_of_a_command_find_it_and_its_signs_are_only_signs() {
+        let history = ["%s/foo/bar/g", "w", "g/todo/d", "$", "qa!"].map(str::to_string);
+        let mut picker = CommandPicker::new(&history);
+        picker.set_query("sbar");
+        let found: Vec<_> = picker.shown().collect();
+        assert_eq!(found, [("%s/foo/bar/g", &[1, 7, 8, 9][..])]);
+        for (query, command) in [("$", "$"), ("!", "qa!"), ("todo d", "g/todo/d")] {
+            picker.set_query(query);
+            assert_eq!(shown(&picker), [command], "{query}");
+        }
+        assert_eq!(picker.count(), 5);
+    }
+
     #[test]
     fn newest_first_and_typing_narrows_the_list() {
         let history = ["w", "s/a/b/", "noh", "S/c/d/"].map(str::to_string);
         let mut picker = CommandPicker::new(&history);
-        assert_eq!(
-            picker.shown().collect::<Vec<_>>(),
-            ["S/c/d/", "noh", "s/a/b/", "w"]
-        );
+        assert_eq!(shown(&picker), ["S/c/d/", "noh", "s/a/b/", "w"]);
         picker.move_by(1);
         assert_eq!(picker.chosen(), Some("noh"));
         for c in "s/".chars() {
             picker.type_char(c);
         }
-        assert_eq!(picker.shown().collect::<Vec<_>>(), ["S/c/d/", "s/a/b/"]);
+        assert_eq!(shown(&picker), ["S/c/d/", "s/a/b/"]);
         assert_eq!(picker.chosen(), Some("S/c/d/"));
         picker.type_char('x');
         assert_eq!(picker.chosen(), None);

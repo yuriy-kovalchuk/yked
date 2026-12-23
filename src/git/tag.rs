@@ -11,26 +11,32 @@ pub struct Tag {
     pub name: String,
     /// The commit, short. An annotated tag marks a tag object, so this is the commit inside it.
     pub commit: String,
+    /// How long ago it was made: `3 days ago`.
+    pub age: String,
 }
 
 type Done = Result<(), String>;
 
-/// Every tag, by name.
+/// Every tag, the newest first.
 pub fn tags(root: &Path) -> Result<Vec<Tag>, String> {
-    let format = "--format=%(refname:short)%00%(objectname:short)%00%(*objectname:short)";
-    let listed =
-        run(root, &["for-each-ref", format, "refs/tags"]).map_err(|error| error.to_string())?;
+    let format = "--format=%(refname:short)%00%(objectname:short)%00%(*objectname:short)%00%(creatordate:relative)";
+    let listed = run(
+        root,
+        &["for-each-ref", "--sort=-creatordate", format, "refs/tags"],
+    )
+    .map_err(|error| error.to_string())?;
     Ok(String::from_utf8_lossy(&listed)
         .lines()
         .filter_map(|line| {
             let fields: Vec<&str> = line.split('\0').collect();
-            let [name, object, peeled] = fields[..] else {
+            let [name, object, peeled, age] = fields[..] else {
                 return None;
             };
             let commit = if peeled.is_empty() { object } else { peeled };
             Some(Tag {
                 name: name.to_string(),
                 commit: commit.to_string(),
+                age: super::branch::short_age(age),
             })
         })
         .collect())

@@ -112,14 +112,14 @@ fn delete_word_before(text: &mut String, at: usize) -> usize {
 }
 
 pub enum Popup {
-    /// Boxed, as Find in Files' state is much larger than a pointer.
+    /// Boxed, as a text search's state is much larger than a pointer.
     Everywhere(Box<Everywhere>),
-    /// Find in Files, or Replace in Files.
-    Text(Box<FindInFiles>),
+    /// Replace in Files.
+    Replace(Box<FindInFiles>),
     /// `:help`.
     Help(Help),
     /// Git Branches.
-    Branches(Branches),
+    Branches(Box<Branches>),
     /// The files with conflicts.
     Conflicts(Conflicts),
     /// A new file's name, a new name, or a question before deleting, for the Project tree.
@@ -149,11 +149,12 @@ pub struct Everywhere {
 }
 
 impl Everywhere {
-    pub fn new(root: &Path, filter: FileFilter) -> Self {
+    /// `directory` is what the Text tab's Directory scope searches.
+    pub fn new(root: &Path, directory: Option<PathBuf>, filter: FileFilter) -> Self {
         Self {
             tab: EverywhereTab::Files,
             files: FileSearch::open(root, filter),
-            text: FindInFiles::open(root, None, filter),
+            text: FindInFiles::open(root, directory, filter),
             title: None,
         }
     }
@@ -233,7 +234,7 @@ impl QueryInput for Popup {
     fn typed(&self) -> &str {
         match self {
             Popup::Everywhere(everywhere) => everywhere.typed(),
-            Popup::Text(find) => find.typed(),
+            Popup::Replace(find) => find.typed(),
             Popup::Help(help) => help.typed(),
             Popup::Branches(branches) => branches.typed(),
             Popup::File(dialog) => dialog.typed(),
@@ -247,7 +248,7 @@ impl QueryInput for Popup {
     fn cursor(&self) -> usize {
         match self {
             Popup::Everywhere(everywhere) => everywhere.cursor(),
-            Popup::Text(find) => find.cursor(),
+            Popup::Replace(find) => find.cursor(),
             Popup::Help(help) => help.cursor(),
             Popup::Branches(branches) => branches.cursor(),
             Popup::File(dialog) => dialog.cursor(),
@@ -260,7 +261,7 @@ impl QueryInput for Popup {
     fn set_cursor(&mut self, at: usize) {
         match self {
             Popup::Everywhere(everywhere) => everywhere.set_cursor(at),
-            Popup::Text(find) => find.set_cursor(at),
+            Popup::Replace(find) => find.set_cursor(at),
             Popup::Help(help) => help.set_cursor(at),
             Popup::Branches(branches) => branches.set_cursor(at),
             Popup::File(dialog) => dialog.set_cursor(at),
@@ -273,7 +274,7 @@ impl QueryInput for Popup {
     fn edit_query(&mut self, edit: impl FnOnce(&mut String)) {
         match self {
             Popup::Everywhere(everywhere) => everywhere.edit_query(edit),
-            Popup::Text(find) => find.edit_query(edit),
+            Popup::Replace(find) => find.edit_query(edit),
             Popup::Help(help) => help.edit_query(edit),
             Popup::Branches(branches) => branches.edit_query(edit),
             Popup::File(dialog) => dialog.edit_query(edit),
@@ -294,14 +295,29 @@ impl QueryInput for Popup {
 }
 
 impl Popup {
+    /// What the status bar calls it, in the mode's place.
+    pub fn label(&self) -> &'static str {
+        match self {
+            Popup::Everywhere(_) => "SEARCH",
+            Popup::Replace(_) => "REPLACE IN FILES",
+            Popup::Help(_) => "HELP",
+            Popup::Branches(_) => "BRANCHES",
+            Popup::Conflicts(_) => "CONFLICTS",
+            Popup::File(_) => "FILE",
+            Popup::Commands(_) => "HISTORY",
+            Popup::Settings(_) => "SETTINGS",
+            Popup::Theme(_) => "THEMES",
+        }
+    }
+
     pub fn move_by(&mut self, rows: isize) {
         match self {
             Popup::Everywhere(everywhere) => match everywhere.tab {
                 EverywhereTab::Files => everywhere.files.move_by(rows),
                 EverywhereTab::Text => everywhere.text.move_by(rows),
             },
-            Popup::Text(find) => find.move_by(rows),
-            Popup::Help(help) => help.scroll_by(rows),
+            Popup::Replace(find) => find.move_by(rows),
+            Popup::Help(help) => help.move_by(rows),
             Popup::Branches(branches) => branches.move_by(rows),
             Popup::Conflicts(conflicts) => conflicts.move_by(rows),
             Popup::Commands(picker) => picker.move_by(rows),
@@ -317,10 +333,9 @@ impl Popup {
                 EverywhereTab::Files => everywhere.files.select(row),
                 EverywhereTab::Text => everywhere.text.select(row),
             },
-            Popup::Text(find) => find.select(row),
-            // the help has no selection, only scrolling
-            Popup::Help(_) => {}
-            Popup::Branches(branches) => branches.select(row),
+            Popup::Replace(find) => find.select(row),
+            Popup::Help(help) => help.select(row),
+            Popup::Branches(branches) => branches.click(row),
             Popup::Conflicts(conflicts) => conflicts.select(row),
             Popup::Commands(picker) => picker.select(row),
             Popup::Settings(panel) => panel.select(row),
@@ -329,7 +344,7 @@ impl Popup {
         }
     }
 
-    /// The text search being shown, if any: Find in Files, or Search Everywhere's Text tab.
+    /// The text search being shown, if any: Replace in Files, or Search Everywhere's Text tab.
     pub fn text_search(&self) -> Option<&FindInFiles> {
         match self {
             Popup::Everywhere(everywhere) if everywhere.tab == EverywhereTab::Text => {
@@ -343,7 +358,7 @@ impl Popup {
             | Popup::Commands(_)
             | Popup::Settings(_)
             | Popup::Theme(_) => None,
-            Popup::Text(find) => Some(find),
+            Popup::Replace(find) => Some(find),
         }
     }
 
@@ -360,7 +375,7 @@ impl Popup {
             | Popup::Commands(_)
             | Popup::Settings(_)
             | Popup::Theme(_) => None,
-            Popup::Text(find) => Some(find),
+            Popup::Replace(find) => Some(find),
         }
     }
 
@@ -375,10 +390,10 @@ impl Popup {
     pub fn next_tab_or_field(&mut self) {
         match self {
             Popup::Everywhere(everywhere) => everywhere.switch_tab(),
-            Popup::Text(find) => find.next_field(),
+            Popup::Replace(find) => find.next_field(),
             Popup::Help(help) => help.next_section(),
-            Popup::Branches(_)
-            | Popup::Conflicts(_)
+            Popup::Branches(branches) => branches.next_tab(),
+            Popup::Conflicts(_)
             | Popup::File(_)
             | Popup::Commands(_)
             | Popup::Settings(_)
@@ -387,7 +402,7 @@ impl Popup {
     }
 
     pub fn toggle_directory(&mut self) {
-        if let Popup::Text(find) = self {
+        if let Some(find) = self.text_search_mut() {
             find.toggle_directory();
         }
     }
@@ -403,7 +418,7 @@ impl Popup {
         }
         match self {
             Popup::Everywhere(everywhere) => Some((everywhere.files.selected_path()?, None)),
-            Popup::Text(_)
+            Popup::Replace(_)
             | Popup::Help(_)
             | Popup::Branches(_)
             | Popup::Conflicts(_)

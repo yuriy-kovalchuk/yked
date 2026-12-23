@@ -2,59 +2,117 @@
 //! question before deleting; a small popup near the top.
 
 use ratatui::Frame;
+use ratatui::crossterm::event::KeyCode;
 use ratatui::layout::{Constraint, Layout, Rect};
-use ratatui::text::Span;
+use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
-use super::theme::{TITLE_STYLE, hint_style};
-use crate::file_dialog::FileDialog;
+use super::branches::{danger_style, render_text};
+use super::conflicts::Drawn;
+use super::help::{fitted, wrapped};
+use super::icons;
+use super::search::{render_clickable_keys, render_field, render_rule, tab_style};
+use super::theme::dim_hint_style;
+use crate::file_dialog::{FileDialog, MOST_COUNTED};
+use crate::input::Key;
 use crate::popup::QueryInput;
+use crate::text::counted;
 
 const WIDTH: u16 = 64;
 
-/// Draws the dialog over `screen`; returns its area (a click outside closes it) and 0.
-pub fn render(frame: &mut Frame, dialog: &FileDialog, screen: Rect) -> (Rect, usize) {
-    let width = WIDTH.min(screen.width);
-    let height = 4.min(screen.height);
-    let x = screen.x + (screen.width - width) / 2;
-    let y = screen.y + (screen.height / 8).min(screen.height - height);
-    let area = Rect::new(x, y, width, height);
-    let title = match dialog {
-        FileDialog::New { .. } => " New File or Folder ",
-        FileDialog::Rename { .. } => " Rename ",
-        FileDialog::Paste { .. } => " New name ",
-        FileDialog::Delete { .. } => " Delete ",
-        FileDialog::RollBack { .. } => " Roll Back ",
+/// Draws the dialog over `screen`; returns its area (a click outside closes it) and its keys.
+pub fn render(frame: &mut Frame, dialog: &FileDialog, screen: Rect) -> Drawn {
+    let name = |path: &std::path::Path| {
+        let name = path.file_name().unwrap_or_default();
+        name.to_string_lossy().into_owned()
     };
-    let inner = super::popup_frame(frame, area, title);
-    let [header, hint] =
-        Layout::vertical([Constraint::Length(1), Constraint::Length(1)]).areas(inner);
-    let hint_text = match dialog {
-        FileDialog::New { shown, text, .. } => {
-            super::input(frame, header, &format!(" {shown}/"), text, dialog.cursor());
-            " Enter: create (end with / for a folder)   Esc: cancel"
+    let (title, about, yes, no) = match dialog {
+        FileDialog::New { shown, .. } => {
+            let folder = format!("in {shown}/");
+            ("New file or folder", folder, "create", "cancel")
         }
-        FileDialog::Rename { text, .. } => {
-            super::input(frame, header, " New name: ", text, dialog.cursor());
-            " Enter: rename   Esc: cancel"
+        FileDialog::Rename { path, .. } => ("Rename", name(path), "rename", "cancel"),
+        FileDialog::Paste { path, .. } => {
+            let about = format!("{} under a new name", name(path));
+            ("Paste", about, "paste", "cancel")
         }
-        FileDialog::Paste { text, .. } => {
-            super::input(frame, header, " New name: ", text, dialog.cursor());
-            " Enter: paste   Esc: cancel"
-        }
-        FileDialog::Delete { shown, .. } => {
-            let question = format!(" Delete {shown}? It can't be undone.");
-            frame.render_widget(Paragraph::new(Span::styled(question, TITLE_STYLE)), header);
-            " Enter: delete   Esc: keep it"
-        }
-        FileDialog::RollBack { shown, .. } => {
-            let question = format!(" Roll {shown} back to the last commit? Its changes go.");
-            frame.render_widget(Paragraph::new(Span::styled(question, TITLE_STYLE)), header);
-            " Enter: roll back   Esc: keep the changes"
-        }
+        FileDialog::Delete { .. } => ("Delete", String::new(), "delete", "keep it"),
+        FileDialog::RollBack { .. } => ("Roll back", String::new(), "roll back", "keep it"),
     };
-    frame.render_widget(Paragraph::new(Span::styled(hint_text, hint_style())), hint);
-    (area, 0)
+    let question = question(dialog);
+    let (text, style) = match (&question, dialog.problem()) {
+        (Some(question), _) => (question.clone(), danger_style()),
+        (None, Some(problem)) => (problem, danger_style()),
+        (None, None) if matches!(dialog, FileDialog::New { .. }) => {
+            ("End with / for a folder".to_string(), dim_hint_style())
+        }
+        (None, None) => (String::new(), dim_hint_style()),
+    };
+    // as `render_text` wraps it, inside the frame
+    let text_rows = wrapped(&text, usize::from(WIDTH) - 6).len().max(1) as u16;
+    // the name typed and the rule under it
+    let input_rows = if question.is_some() { 0 } else { 2 };
+    // the frame, the title and the keys; an empty row under the title and over the keys
+    let needed = 4 + input_rows + text_rows;
+    let gap = u16::from(screen.height >= needed + 2);
+    let area = super::popup_area(screen, WIDTH, needed + 2 * gap, |free| {
+        (screen.height / 8).min(free)
+    });
+    let inner = super::popup_frame(frame, area, "");
+    let [header, _, input, rule, body, _, keys] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Length(gap),
+        Constraint::Length(input_rows / 2),
+        Constraint::Length(input_rows / 2),
+        Constraint::Fill(1),
+        Constraint::Length(gap),
+        Constraint::Length(1),
+    ])
+    .areas(inner);
+    let tab = Span::styled(format!(" {title} "), tab_style());
+    let room = usize::from(header.width).saturating_sub(tab.width() + 4);
+    let about = Span::styled(format!("  {}", fitted(&about, room)), dim_hint_style());
+    let line = Line::from(vec![Span::raw(" "), tab, about]);
+    frame.render_widget(Paragraph::new(line), header);
+    if question.is_none() {
+        let typed = dialog.typed();
+        let icon = if typed.ends_with('/') {
+            icons::for_folder(false)
+        } else {
+            icons::for_file(typed)
+        };
+        let hint = "Type a name";
+        render_field(frame, icon.0, dialog, hint, Span::raw(""), input);
+        render_rule(frame, rule);
+    }
+    render_text(frame, &text, style, body);
+    let hints = [
+        ("Enter", yes, Key::plain(KeyCode::Enter)),
+        ("Esc", no, Key::plain(KeyCode::Esc)),
+    ];
+    let keys = render_clickable_keys(frame, &hints, keys);
+    ((area, 0), keys)
+}
+
+/// What a dialog without a name asks.
+fn question(dialog: &FileDialog) -> Option<String> {
+    match dialog {
+        FileDialog::Delete { shown, files, .. } => {
+            let what = match files {
+                None => shown.clone(),
+                Some(0) => format!("{shown}, an empty folder"),
+                Some(count) if *count > MOST_COUNTED => {
+                    format!("{shown} and the more than {MOST_COUNTED} files in it")
+                }
+                Some(count) => format!("{shown} and the {} in it", counted(*count, "file")),
+            };
+            Some(format!("Delete {what}? It can't be undone."))
+        }
+        FileDialog::RollBack { shown, .. } => Some(format!(
+            "Roll {shown} back to the last commit? Its changes are lost."
+        )),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -82,26 +140,62 @@ mod tests {
         let mut dialog = FileDialog::new_file(&root.join("src"), root);
         "a.rs".chars().for_each(|c| dialog.type_char(c));
         let rows = drawn(&dialog);
-        assert!(rows[1].contains("╭ New File or Folder "), "{rows:#?}");
-        assert!(rows[2].contains("│ src/a.rs"), "{rows:#?}");
-        assert!(rows[3].contains("end with / for a folder"), "{rows:#?}");
+        assert!(
+            rows[2].contains(" New file or folder   in src/"),
+            "{rows:#?}"
+        );
+        assert!(rows[4].contains(" a.rs"), "{rows:#?}");
+        assert!(rows[6].contains("End with / for a folder"), "{rows:#?}");
+        assert!(rows[8].contains("Enter create  Esc cancel"), "{rows:#?}");
 
         let rows = drawn(&FileDialog::rename(&root.join("b.txt")));
-        assert!(rows[2].contains("New name: b.txt"), "{rows:#?}");
+        assert!(rows[2].contains(" Rename   b.txt"), "{rows:#?}");
+        assert!(rows[4].contains(" b.txt"), "{rows:#?}");
 
         let rows = drawn(&FileDialog::paste(&root.join("notes.txt"), false, root));
-        assert!(rows[2].contains("New name: notes-new.txt"), "{rows:#?}");
-        assert!(rows[3].contains("Enter: paste"), "{rows:#?}");
+        assert!(rows[2].contains(" Paste   notes.txt"), "{rows:#?}");
+        assert!(rows[4].contains(" notes-new.txt"), "{rows:#?}");
+        assert!(rows[8].contains("Enter paste"), "{rows:#?}");
 
         let rows = drawn(&FileDialog::delete(&root.join("docs"), root));
         assert!(
-            rows[2].contains("Delete docs? It can't be undone."),
+            rows[4].contains("Delete docs? It can't be undone."),
             "{rows:#?}"
         );
-        assert!(
-            rows[3].contains("Enter: delete   Esc: keep it"),
-            "{rows:#?}"
-        );
+        assert!(rows[6].contains("Enter delete  Esc keep it"), "{rows:#?}");
+    }
+
+    #[test]
+    fn a_taken_name_and_a_folders_files_are_told_before_enter() {
+        let root = crate::testing::TempDir::new("ui-file-dialog");
+        std::fs::create_dir_all(root.join("docs/deep")).unwrap();
+        for name in ["docs/a.md", "docs/deep/b.md", "c.md"] {
+            std::fs::write(root.join(name), "x").unwrap();
+        }
+        let has = |dialog: &FileDialog, text: &str| {
+            let rows = drawn(dialog);
+            assert!(rows.iter().any(|row| row.contains(text)), "{rows:#?}");
+        };
+        let mut dialog = FileDialog::new_file(&root, &root);
+        "c.md".chars().for_each(|c| dialog.type_char(c));
+        has(&dialog, "'c.md' already exists");
+        dialog.type_char('x');
+        assert_eq!(dialog.problem(), None);
+        // its own name is not taken
+        assert_eq!(FileDialog::rename(&root.join("c.md")).problem(), None);
+
+        let delete = |name: &str| FileDialog::delete(&root.join(name), &root);
+        has(&delete("docs"), "Delete docs and the 2 files in it?");
+        has(&delete("c.md"), "Delete c.md? It can't be undone.");
+        for (width, height) in [(30, 6), (8, 3), (1, 1)] {
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+            terminal
+                .draw(|frame| {
+                    render(frame, &delete("docs"), frame.area());
+                    render(frame, &dialog, frame.area());
+                })
+                .unwrap();
+        }
     }
 
     #[test]
@@ -122,7 +216,7 @@ mod tests {
         "long-name.rs".chars().for_each(|c| dialog.type_char(c));
         let rows = drawn(&dialog);
         // the path is longer than the box: the window scrolls, the name stays visible
-        assert!(rows[2].contains("long-name.rs"), "{rows:#?}");
+        assert!(rows[4].contains("long-name.rs"), "{rows:#?}");
     }
 
     #[test]

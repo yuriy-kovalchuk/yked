@@ -1,25 +1,23 @@
-//! The `:help` popup: the sections listed on the left (the one shown marked, with how many
-//! keys each has), and on the right each section's title with the modes its keys work in,
-//! a short explanation, then its keys and what they do. Keys are coloured by kind (leader,
-//! Ctrl / Alt, `:` command, plain); what the filter matched is highlighted.
+//! The `:help` popup, drawn as Search Everywhere is: the sections listed on the left (the one
+//! shown marked, with how many keys each has); on the right each section's title with the modes
+//! its keys work in, a short explanation and its keys, and under them the selected key's use
+//! with an example. Keys are coloured by kind (leader, Ctrl / Alt, `:` command, plain).
 
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
-use super::theme;
-use super::theme::{border_style, dim_hint_style as hint_style};
-use crate::help::{self, Example, Help, Row};
-use crate::popup::QueryInput;
+use super::search::{
+    CLOSE, KeyHint, NOTHING, ROOMY_HEIGHT, SELECT, SELECTED_BAR, accent_style, found_of,
+    render_keys, render_nothing, render_query, tab_style, title_style,
+};
+use super::theme::{self, border_style, dim_hint_style};
+use super::{scrolled_to, search_match_style, selection_style};
+use crate::help::{self, Entry, Example, Help, Row};
 use crate::vim::Mode;
 
-fn title_style() -> Style {
-    Style::new()
-        .fg(theme::active().keyword)
-        .add_modifier(Modifier::BOLD)
-}
 fn text_style() -> Style {
     Style::new().fg(theme::active().text_dim)
 }
@@ -47,34 +45,10 @@ fn command_style() -> Style {
         .fg(theme::active().command)
         .add_modifier(Modifier::BOLD)
 }
-/// What the filter matched, as the search results draw it.
-fn match_style() -> Style {
-    let p = theme::active();
-    Style::new().bg(p.search_match_background).fg(p.on_accent)
-}
-fn list_style() -> Style {
-    Style::new().fg(theme::active().foreground)
-}
-fn current_style() -> Style {
-    let p = theme::active();
-    Style::new()
-        .fg(p.on_accent)
-        .bg(p.list_selected_background)
-        .add_modifier(Modifier::BOLD)
-}
-fn count_style() -> Style {
-    Style::new().fg(theme::active().muted_dim)
-}
-fn example_bar_style() -> Style {
-    Style::new().fg(theme::active().border)
-}
 fn why_style() -> Style {
     Style::new()
         .fg(theme::active().text_dim)
         .add_modifier(Modifier::ITALIC)
-}
-fn label_style() -> Style {
-    Style::new().fg(theme::active().muted_dim)
 }
 fn example_text_style() -> Style {
     let p = theme::active();
@@ -86,34 +60,43 @@ fn cursor_style() -> Style {
     Style::new().fg(p.on_badge).bg(p.cursor_background)
 }
 
-/// Columns the keys take before their description; longer keys go on more lines.
+/// Columns the keys take before their description.
 const KEYS_WIDTH: usize = 24;
 /// Columns of the list of sections; a narrower popup leaves the list out.
 const LIST_WIDTH: u16 = 28;
 const LIST_FROM_WIDTH: u16 = 90;
-const INDENT: &str = "   ";
-const SEARCH_ICON: &str = "\u{f002}";
+const INDENT: &str = "  ";
+/// Rows the keys need for the selected one's use and example below them.
+const DETAIL_FROM_HEIGHT: u16 = 13;
+const KEYS: [KeyHint; 3] = [("Tab", "next section"), SELECT, CLOSE];
 
-/// Draws the popup over `screen`; returns the area of its rows and the first shown.
+/// Draws the popup over `screen`; returns the area of its rows (their lines count from its top).
 pub fn render(frame: &mut Frame, help: &Help, screen: Rect) -> (Rect, usize) {
     let area = popup_area(screen);
-    let inner = super::popup_frame(frame, area, " Help: keys and commands ");
-    let [input, rule, body, hint] = Layout::vertical([
+    let inner = super::popup_frame(frame, area, "");
+    let gap = u16::from(inner.height >= ROOMY_HEIGHT);
+    let [title, _, input, rule, body, keys] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Length(gap),
         Constraint::Length(1),
         Constraint::Length(1),
         Constraint::Fill(1),
         Constraint::Length(1),
     ])
     .areas(inner);
-    let has_list = inner.width >= LIST_FROM_WIDTH;
-    let [list, divider, rows] = Layout::horizontal([
-        Constraint::Length(if has_list { LIST_WIDTH } else { 0 }),
-        Constraint::Length(u16::from(has_list)),
-        Constraint::Fill(1),
-    ])
-    .areas(body);
+    let name = Span::styled(" Help ", tab_style());
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![Span::raw(" "), name])),
+        title,
+    );
+    let shown: usize = help.sections().iter().map(|listed| listed.entries).sum();
+    let all = help::SECTIONS.iter().map(|section| section.entries.len());
+    let status = found_of(shown, all.sum(), "key", !help.pattern().is_empty());
+    let hint = "Type a key like Ctrl+R, or a word like delete";
+    render_query(frame, help, hint, status, input);
+    render_keys(frame, &KEYS, keys);
 
-    render_input(frame, help, input);
+    let has_list = inner.width >= LIST_FROM_WIDTH && shown > 0;
     let mut ruled = "─".repeat(rule.width.into());
     if has_list {
         let at = usize::from(LIST_WIDTH);
@@ -122,59 +105,60 @@ pub fn render(frame: &mut Frame, help: &Help, screen: Rect) -> (Rect, usize) {
         }
     }
     frame.render_widget(Paragraph::new(ruled).style(border_style()), rule);
+    if shown == 0 {
+        help.drawn.borrow_mut().clear();
+        render_nothing(frame, NOTHING, "Ctrl+U clears what you typed", body);
+        return (body, 0);
+    }
+    let [list, divider, page] = Layout::horizontal([
+        Constraint::Length(if has_list { LIST_WIDTH } else { 0 }),
+        Constraint::Length(u16::from(has_list)),
+        Constraint::Fill(1),
+    ])
+    .areas(body);
     if has_list {
         frame.render_widget(Paragraph::new(list_lines(help, list.height)), list);
         let bar = vec![Line::raw("│"); divider.height.into()];
         frame.render_widget(Paragraph::new(bar).style(border_style()), divider);
     }
-    let lines = content_lines(help, rows.width.into(), rows.height.into());
-    frame.render_widget(Paragraph::new(lines), rows);
-    let examples = if help.shows_examples() {
-        "Ctrl+X hide examples"
-    } else {
-        "Ctrl+X examples"
+    let rows = match help.selected_entry() {
+        Some(entry) if page.height >= DETAIL_FROM_HEIGHT => {
+            let [rows, rule, detail] = Layout::vertical([
+                Constraint::Fill(1),
+                Constraint::Length(1),
+                Constraint::Length((page.height * 2 / 5).clamp(6, 14)),
+            ])
+            .areas(page);
+            let ruled = "─".repeat(rule.width.into());
+            frame.render_widget(Paragraph::new(ruled).style(border_style()), rule);
+            let lines = detail_lines(entry, detail.width.into(), detail.height.into());
+            frame.render_widget(Paragraph::new(lines), detail);
+            rows
+        }
+        // a section read from its title has the whole height
+        _ => page,
     };
-    let keys =
-        format!(" <Tab> next section   ↑↓ scroll   {examples}   type to filter   <Esc> close");
-    frame.render_widget(Paragraph::new(Span::styled(keys, hint_style())), hint);
-    (rows, help.top())
+    render_rows(frame, help, rows);
+    (rows, 0)
 }
 
-/// The filter, with how many keys it leaves on the right.
-fn render_input(frame: &mut Frame, help: &Help, input: Rect) {
-    let prompt = format!(" {SEARCH_ICON} ");
-    let (shown_prompt, shown_text, column) = super::input_window(
-        usize::from(input.width),
-        &prompt,
-        help.query(),
-        help.cursor(),
-    );
-    let mut spans = vec![
-        Span::styled(shown_prompt, hint_style()),
-        Span::raw(shown_text),
-    ];
-    if help.query().is_empty() {
-        spans.push(Span::styled(
-            "filter: a key like Ctrl+R, or a word like delete",
-            hint_style(),
-        ));
-    }
-    frame.render_widget(Paragraph::new(Line::from(spans)), input);
-    frame.set_cursor_position((input.x + column, input.y));
-    let shown: usize = help.sections().iter().map(|listed| listed.entries).sum();
-    let all: usize = help::SECTIONS
-        .iter()
-        .map(|section| section.entries.len())
-        .sum();
-    let count = if help.pattern().is_empty() {
-        format!("{all} keys ")
+/// The sections with their keys, scrolled to the selected one.
+fn render_rows(frame: &mut Frame, help: &Help, area: Rect) {
+    let lines = content_lines(help, area.width.into());
+    let line_of = |row: usize| lines.iter().position(|(of, _)| *of == row).unwrap_or(0);
+    let title = help.sections()[help.current_section()].row;
+    let is_first = help.current_section() == 0 && help.selected() == title + 1;
+    let top = if help.is_section_top.take() || is_first {
+        line_of(title)
     } else {
-        format!("{shown} of {all} keys ")
+        help.scroll.get()
     };
-    frame.render_widget(
-        Paragraph::new(Line::styled(count, hint_style()).right_aligned()),
-        input,
-    );
+    let top = scrolled_to(top, line_of(help.selected()), area.height.into());
+    help.scroll.set(top);
+    let shown = lines.into_iter().skip(top).take(area.height.into());
+    let (rows, lines): (Vec<usize>, Vec<Line>) = shown.unzip();
+    help.drawn.replace(rows);
+    frame.render_widget(Paragraph::new(lines), area);
 }
 
 /// Nearly the whole screen: there is a lot to read.
@@ -184,11 +168,11 @@ fn popup_area(screen: Rect) -> Rect {
     super::popup_area(screen, width, height, |free| free / 2)
 }
 
-/// The sections, the one at the top of the keys marked, scrolled to keep it in sight.
+/// The sections, the selected key's marked, scrolled to keep it in sight.
 fn list_lines(help: &Help, height: u16) -> Vec<Line<'static>> {
     let sections = help.sections();
     let current = help.current_section();
-    let top = super::scrolled_to(0, current, height.into());
+    let top = scrolled_to(0, current, height.into());
     let width = usize::from(LIST_WIDTH);
     sections
         .iter()
@@ -201,27 +185,27 @@ fn list_lines(help: &Help, height: u16) -> Vec<Line<'static>> {
                 0 => String::new(),
                 entries => entries.to_string(),
             };
-            // " ▸ " + title + " " + count + " "
-            let room = width - 3 - 1 - count.len() - 1;
+            // the bar and a space, title, space, count, space
+            let room = width - 2 - 1 - count.len() - 1;
             let title = fitted(listed.title, room);
-            let gap = room - title.chars().count();
-            if index == current {
-                Line::from(vec![Span::styled(
-                    format!(" ▸ {title}{} {count} ", " ".repeat(gap)),
-                    current_style(),
-                )])
+            let gap = " ".repeat(room - title.chars().count());
+            let is_current = index == current;
+            let line = Line::from(vec![
+                Span::styled(if is_current { SELECTED_BAR } else { " " }, accent_style()),
+                Span::raw(format!(" {title}{gap} ")),
+                Span::styled(format!("{count} "), dim_hint_style()),
+            ]);
+            if is_current {
+                line.patch_style(selection_style())
             } else {
-                Line::from(vec![
-                    Span::styled(format!("   {title}{} ", " ".repeat(gap)), list_style()),
-                    Span::styled(format!("{count} "), count_style()),
-                ])
+                line
             }
         })
         .collect()
 }
 
 /// `text` in `width` chars, cut short with `…` when longer.
-fn fitted(text: &str, width: usize) -> String {
+pub(super) fn fitted(text: &str, width: usize) -> String {
     if text.chars().count() <= width {
         return text.to_string();
     }
@@ -230,34 +214,35 @@ fn fitted(text: &str, width: usize) -> String {
     cut
 }
 
-/// The rows from the first shown, as many screen lines as fit in `height`; a long row takes
-/// more than one.
-fn content_lines(help: &Help, width: usize, height: usize) -> Vec<Line<'static>> {
+/// Every row's screen lines, each with the row's index; only explanations take more than one.
+fn content_lines(help: &Help, width: usize) -> Vec<(usize, Line<'static>)> {
     let pattern = help.pattern();
     let mut lines = Vec::new();
-    let mut rows = help.rows().iter().skip(help.top()).peekable();
-    while let Some(row) = rows.next() {
-        if lines.len() >= height {
-            break;
-        }
-        // an explanation was broken into lines by hand: its sentences flow again
-        if let Row::Text(text) = row
-            && is_prose(text)
-        {
-            let mut paragraph = text.to_string();
-            while let Some(Row::Text(next)) = rows.peek()
-                && is_prose(next)
-            {
-                paragraph.push(' ');
-                paragraph.push_str(next);
-                rows.next();
+    let mut rows = help.rows().iter().enumerate().peekable();
+    while let Some((index, row)) = rows.next() {
+        match row {
+            Row::Title(title) => lines.push((index, title_line(title, width))),
+            Row::Text(text) => {
+                // an explanation was broken into lines by hand: its sentences flow again
+                let mut paragraph = text.to_string();
+                while is_prose(text)
+                    && let Some((_, Row::Text(next))) = rows.peek()
+                    && is_prose(next)
+                {
+                    paragraph.push(' ');
+                    paragraph.push_str(next);
+                    rows.next();
+                }
+                let text = text_lines(&paragraph, width);
+                lines.extend(text.into_iter().map(|line| (index, line)));
             }
-            lines.extend(text_lines(&paragraph, width));
-            continue;
+            Row::Entry(entry) => {
+                let is_selected = index == help.selected();
+                lines.push((index, entry_line(entry, is_selected, width, &pattern)));
+            }
+            Row::Blank => lines.push((index, Line::raw(""))),
         }
-        lines.extend(row_lines(row, width, &pattern));
     }
-    lines.truncate(height);
     lines
 }
 
@@ -273,34 +258,32 @@ fn text_lines(text: &str, width: usize) -> Vec<Line<'static>> {
         .collect()
 }
 
-/// The screen lines of one row in `width` columns, with what `pattern` matches highlighted.
-fn row_lines(row: &Row, width: usize, pattern: &str) -> Vec<Line<'static>> {
-    match row {
-        Row::Title(title) => vec![title_line(title, width)],
-        Row::Text(text) => text_lines(text, width),
-        Row::Entry { keys, what } => entry_lines(keys, what, width, pattern),
-        Row::Example(example) => example_lines(example, width),
-        Row::Blank => vec![Line::raw("")],
-    }
-}
-
-/// An entry's use and example, under its description: what it is for, then the text before,
-/// the keys typed and the text after (the cursor a lit cell), or the steps to take.
-fn example_lines(example: &Example, width: usize) -> Vec<Line<'static>> {
-    let margin = format!("{INDENT}{} ", " ".repeat(KEYS_WIDTH));
-    let room = width.saturating_sub(margin.len() + 2).max(10);
+/// The selected entry in full: its keys, what they do, what it is for, then the text before, the
+/// keys typed and the text after (the cursor a lit cell), or the steps to take.
+fn detail_lines(entry: &Entry, width: usize, height: usize) -> Vec<Line<'static>> {
+    let room = width.saturating_sub(INDENT.len() + 1).max(10);
     let mut lines = Vec::new();
+    for keys in packed(entry.keys, room) {
+        let mut spans = Vec::new();
+        for key in keys {
+            spans.push(Span::raw(INDENT));
+            spans.push(Span::styled(key, key_style(key)));
+        }
+        lines.push(Line::from(spans));
+    }
     let mut push = |spans: Vec<Span<'static>>| {
-        let mut line = vec![
-            Span::raw(margin.clone()),
-            Span::styled("▏ ", example_bar_style()),
-        ];
+        let mut line = vec![Span::raw(INDENT)];
         line.extend(spans);
         lines.push(Line::from(line));
     };
-    let why = match example {
-        Example::Text { why, .. } | Example::Steps { why, .. } => why,
+    for line in wrapped(entry.what, room) {
+        push(vec![Span::raw(line)]);
+    }
+    let Some(example) = &entry.example else {
+        return lines;
     };
+    push(Vec::new());
+    let (Example::Text { why, .. } | Example::Steps { why, .. }) = example;
     for line in wrapped(why, room) {
         push(vec![Span::styled(line, why_style())]);
     }
@@ -313,7 +296,7 @@ fn example_lines(example: &Example, width: usize) -> Vec<Line<'static>> {
         } => {
             push_text(&mut push, "before", before);
             push(vec![
-                Span::styled(format!("{:<LABEL_WIDTH$}", "type"), label_style()),
+                Span::styled(format!("{:<LABEL_WIDTH$}", "type"), dim_hint_style()),
                 Span::styled(shown_keys(keys), keys_style()),
             ]);
             push_text(&mut push, "after", after);
@@ -323,6 +306,10 @@ fn example_lines(example: &Example, width: usize) -> Vec<Line<'static>> {
                 push(vec![Span::raw(line)]);
             }
         }
+    }
+    if lines.len() > height {
+        // the blank line is the first to go
+        lines.retain(|line| line.width() > INDENT.len());
     }
     lines
 }
@@ -339,7 +326,7 @@ fn push_text(push: &mut impl FnMut(Vec<Span<'static>>), label: &str, marked: &st
         let label = if index == 0 { label } else { "" };
         let mut spans = vec![Span::styled(
             format!("{label:<LABEL_WIDTH$}"),
-            label_style(),
+            dim_hint_style(),
         )];
         let at = cursor
             .filter(|&at| at >= offset && at <= offset + line.len())
@@ -400,14 +387,11 @@ fn title_line(title: &'static str, width: usize) -> Line<'static> {
     let badges_width: usize = badges.iter().map(|(label, _)| label.len() + 3).sum();
     let gap = width.saturating_sub(title.chars().count() + 1 + badges_width + 1);
     spans.push(Span::raw(" ".repeat(gap)));
-    for (label, color) in badges {
+    for (label, mode) in badges {
         spans.push(Span::raw(" "));
         spans.push(Span::styled(
             format!(" {label} "),
-            Style::new()
-                .fg(theme::active().on_badge)
-                .bg(color)
-                .add_modifier(Modifier::BOLD),
+            super::mode_style(theme::active(), mode),
         ));
     }
     Line::from(spans)
@@ -415,19 +399,15 @@ fn title_line(title: &'static str, width: usize) -> Line<'static> {
 
 /// The modes a section's keys work in, as the badges after its title: Visual, V-Line and
 /// V-Block are all VISUAL, and so on. A section for nearly every mode gets none.
-fn badges(modes: &[Mode]) -> Vec<(&'static str, Color)> {
-    let mut badges: Vec<(&'static str, Color)> = Vec::new();
+fn badges(modes: &[Mode]) -> Vec<(&'static str, Mode)> {
+    let mut badges: Vec<(&'static str, Mode)> = Vec::new();
     for &mode in modes {
         let badge = match mode {
-            Mode::Normal => ("NORMAL", Color::Rgb(0x6a, 0x9f, 0xd8)),
-            Mode::Insert | Mode::Replace => ("INSERT", Color::Rgb(0x8f, 0xbf, 0x7f)),
-            Mode::Visual | Mode::VisualLine | Mode::VisualBlock => {
-                ("VISUAL", Color::Rgb(0xc7, 0x9b, 0xd8))
-            }
-            Mode::Command => ("COMMAND", Color::Rgb(0xe0, 0xb3, 0x6a)),
+            Mode::Insert | Mode::Replace => ("INSERT", Mode::Insert),
+            Mode::Visual | Mode::VisualLine | Mode::VisualBlock => ("VISUAL", Mode::Visual),
             // keys after an operator: the motions and text objects say so themselves
             Mode::OperatorPending => continue,
-            other => (other.label(), Color::Rgb(0xa9, 0xb7, 0xc6)),
+            other => (other.label(), other),
         };
         if !badges.contains(&badge) {
             badges.push(badge);
@@ -436,38 +416,41 @@ fn badges(modes: &[Mode]) -> Vec<(&'static str, Color)> {
     if badges.len() > 3 { Vec::new() } else { badges }
 }
 
-/// An entry: its keys in a column on the left (more lines when they don't fit), what they do
-/// wrapped on the right.
-fn entry_lines(
-    keys: &[&'static str],
-    what: &str,
-    width: usize,
-    pattern: &str,
-) -> Vec<Line<'static>> {
-    let what_width = width.saturating_sub(INDENT.len() + KEYS_WIDTH + 1).max(10);
-    let key_lines = packed(keys, KEYS_WIDTH);
-    let what_lines = wrapped(what, what_width);
-    (0..key_lines.len().max(what_lines.len()))
-        .map(|index| {
-            let mut spans = vec![Span::raw(INDENT)];
-            let mut used = 0;
-            if let Some(line) = key_lines.get(index) {
-                for (at, keys) in line.iter().enumerate() {
-                    if at > 0 {
-                        spans.push(Span::raw("  "));
-                        used += 2;
-                    }
-                    spans.extend(highlighted(keys, key_style(keys), pattern));
-                    used += keys.chars().count();
-                }
-            }
-            spans.push(Span::raw(" ".repeat(KEYS_WIDTH.saturating_sub(used) + 1)));
-            if let Some(line) = what_lines.get(index) {
-                spans.extend(highlighted(line, Style::new(), pattern));
-            }
-            Line::from(spans)
-        })
-        .collect()
+/// An entry on one line: its keys in a column, then what they do; `…` stands for what doesn't
+/// fit, which the selected entry shows in full below.
+fn entry_line(entry: &Entry, is_selected: bool, width: usize, pattern: &str) -> Line<'static> {
+    let bar = if is_selected { SELECTED_BAR } else { " " };
+    let mut spans = vec![Span::styled(bar, accent_style()), Span::raw(" ")];
+    let mut used = 0;
+    for (index, keys) in entry.keys.iter().enumerate() {
+        let gap = if index == 0 { 0 } else { 2 };
+        let is_last = index + 1 == entry.keys.len();
+        // room is kept for the mark that more keys follow
+        let more = if is_last { 0 } else { 3 };
+        let length = keys.chars().count();
+        if index > 0 && used + gap + length + more > KEYS_WIDTH {
+            spans.push(Span::styled("  …", dim_hint_style()));
+            used += 3;
+            break;
+        }
+        let keys = fitted(keys, KEYS_WIDTH - used - gap - more);
+        used += gap + keys.chars().count();
+        spans.push(Span::raw(" ".repeat(gap)));
+        spans.extend(highlighted(&keys, key_style(&keys), pattern));
+    }
+    spans.push(Span::raw(" ".repeat(KEYS_WIDTH.saturating_sub(used) + 1)));
+    // the bar's two columns, the keys' and the space after them, and one free at the edge
+    let room = width.saturating_sub(2 + KEYS_WIDTH + 1 + 1);
+    let what = fitted(entry.what, room);
+    let padding = room + 1 - what.chars().count().min(room + 1);
+    spans.extend(highlighted(&what, Style::new(), pattern));
+    spans.push(Span::raw(" ".repeat(padding)));
+    let line = Line::from(spans);
+    if is_selected {
+        line.patch_style(selection_style())
+    } else {
+        line
+    }
 }
 
 /// How a key is coloured: by what starts it.
@@ -507,7 +490,7 @@ fn packed(keys: &[&'static str], width: usize) -> Vec<Vec<&'static str>> {
 /// `text` wrapped at spaces into lines of at most `width` chars (a longer word stays whole).
 /// Its leading spaces start every line, so an indented example stays indented; the spaces
 /// inside it (lining up columns) stay as they are.
-fn wrapped(text: &str, width: usize) -> Vec<String> {
+pub(super) fn wrapped(text: &str, width: usize) -> Vec<String> {
     let indent_len = text.len() - text.trim_start_matches(' ').len();
     let (indent, body) = text.split_at(indent_len);
     let mut lines: Vec<String> = Vec::new();
@@ -556,7 +539,7 @@ fn highlighted(text: &str, style: Style, pattern: &str) -> Vec<Span<'static>> {
         }
         spans.push(Span::styled(
             text[start..end].to_string(),
-            style.patch(match_style()),
+            style.patch(search_match_style()),
         ));
         from = end;
     }
@@ -578,35 +561,39 @@ mod tests {
     }
 
     #[test]
-    fn entries_line_up_their_descriptions() {
-        let short = entry_lines(&["u"], "undo", 80, "");
-        let long = entry_lines(&["<Space>e", "Alt+1"], "tree", 80, "");
-        let start = |lines: &[Line]| text(&lines[0]).find(|c: char| c.is_lowercase() && c != 'u');
-        assert_eq!(text(&short[0]).find("undo"), text(&long[0]).find("tree"));
-        assert!(start(&short).is_some());
-        assert_eq!(short[0].spans[1].style, keys_style());
+    fn entries_take_one_line_and_line_up_their_descriptions() {
+        let entries = || help::SECTIONS.iter().flat_map(|section| section.entries);
+        for width in [60, 100] {
+            for entry in entries() {
+                let line = text(&entry_line(entry, false, width, ""));
+                assert_eq!(line.chars().count(), width, "{line:?}");
+                let start: String = entry.what.chars().take(10).collect();
+                let column = line.find(&start).map(|at| line[..at].chars().count());
+                assert_eq!(column, Some(2 + KEYS_WIDTH + 1), "{line:?}");
+            }
+        }
+        let many = entries().find(|entry| entry.keys.starts_with(&["<Down>", "<Up>", "Ctrl+N"]));
+        let line = text(&entry_line(many.unwrap(), true, 100, ""));
+        assert!(line.starts_with("▌ <Down>  <Up>  "), "{line:?}");
+        assert!(line[..KEYS_WIDTH + 8].contains('…'), "{line:?}");
     }
 
     #[test]
-    fn long_keys_and_descriptions_take_more_lines() {
-        let what = "move the window to the far left / bottom / top / far right, full size";
-        let keys = ["Ctrl+W H", "Ctrl+W J", "Ctrl+W K", "Ctrl+W L"];
-        let lines = entry_lines(&keys, what, 60, "");
-        let shown: Vec<String> = lines.iter().map(text).collect();
-        assert!(shown.len() >= 2, "{shown:#?}");
-        assert!(
-            shown.iter().all(|line| line.chars().count() <= 60),
-            "{shown:#?}"
-        );
-        assert!(shown[0].starts_with("   Ctrl+W H  Ctrl+W J"), "{shown:#?}");
-        assert!(shown[1].starts_with("   Ctrl+W K  Ctrl+W L"), "{shown:#?}");
-        let what_column = shown[0].find("move").unwrap();
-        assert_eq!(shown[1].chars().nth(what_column - 1), Some(' '));
-        let joined: Vec<&str> = shown
-            .iter()
-            .map(|line| line[what_column..].trim())
-            .collect();
-        assert_eq!(joined.join(" "), what);
+    fn the_selected_entry_shows_in_full_with_its_use_and_example() {
+        for entry in help::SECTIONS.iter().flat_map(|section| section.entries) {
+            let lines: Vec<String> = detail_lines(entry, 80, 12).iter().map(text).collect();
+            assert!(lines.len() <= 12, "{lines:#?}");
+            assert!(
+                lines.iter().all(|line| line.chars().count() <= 80),
+                "{lines:#?}"
+            );
+            let joined: Vec<&str> = lines.iter().map(|line| line.trim()).collect();
+            let joined = joined.join(" ");
+            for keys in entry.keys {
+                assert!(joined.contains(keys), "{keys}: {lines:#?}");
+            }
+            assert!(joined.contains(entry.what), "{lines:#?}");
+        }
     }
 
     #[test]
@@ -627,7 +614,7 @@ mod tests {
         assert_eq!(key_style("dd"), keys_style());
         let spans = highlighted("Redo the change", Style::new(), "redo");
         assert_eq!(spans[0].content, "Redo");
-        assert_eq!(spans[0].style, match_style());
+        assert_eq!(spans[0].style, search_match_style());
         assert_eq!(spans[1].content, " the change");
     }
 

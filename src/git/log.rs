@@ -1,14 +1,16 @@
 //! The history, as the Log tab shows it: the commits of every branch (or of one
 //! file), a commit's changed files, and a file's text before and after a commit.
 
+use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::io;
 use std::os::unix::ffi::OsStrExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
+use super::branch::short_age;
+use super::diff::parse_numstat;
 use super::{Change, FileStatus, run};
 
-/// How many commits the Log reads.
 /// How many commits the Log reads at a time; more are read as the selection nears the end.
 pub const PAGE: usize = 10_000;
 /// Between a commit's fields in git's output.
@@ -22,6 +24,8 @@ pub struct Commit {
     pub author: String,
     /// When it was made, in local time.
     pub date: String,
+    /// How long ago that was: `3 days ago`.
+    pub age: String,
     /// The branches and tags pointing at it.
     pub refs: Vec<String>,
     pub subject: String,
@@ -44,7 +48,7 @@ pub fn log(
 ) -> io::Result<Vec<Commit>> {
     let max_count = format!("--max-count={limit}");
     let branch = branch.map(super::revision).transpose()?;
-    let format = format!("--format=%H{FIELD}%P{FIELD}%an{FIELD}%ad{FIELD}%D{FIELD}%s");
+    let format = format!("--format=%H{FIELD}%P{FIELD}%an{FIELD}%ad{FIELD}%ar{FIELD}%D{FIELD}%s");
     let mut args = vec![
         "log",
         "-z",
@@ -77,7 +81,8 @@ fn parse_commit(record: &str) -> Option<Commit> {
     let mut next = || fields.next().map(str::to_string);
     let hash = next()?;
     let parents = next()?.split_whitespace().map(str::to_string).collect();
-    let (author, date, refs, subject) = (next()?, next()?, next()?, next()?);
+    let (author, date, age) = (next()?, next()?, next()?);
+    let (refs, subject) = (next()?, next()?);
     let refs = refs
         .split(", ")
         .filter(|name| !name.is_empty() && !name.ends_with("/HEAD"))
@@ -88,6 +93,7 @@ fn parse_commit(record: &str) -> Option<Commit> {
         parents,
         author,
         date,
+        age: short_age(&age),
         refs,
         subject,
     })
@@ -149,6 +155,16 @@ pub fn changed_files(root: &Path, commit: &Commit) -> io::Result<Vec<Change>> {
         changes.push(change);
     }
     Ok(changes)
+}
+
+/// The lines each file `commit` changed adds and removes, against its first parent; a binary
+/// file has no count.
+pub fn line_counts(root: &Path, commit: &Commit) -> io::Result<HashMap<PathBuf, (usize, usize)>> {
+    let from = commit.parents.first().map_or("--root", String::as_str);
+    let options = ["diff-tree", "-r", "-z", "-M", "--numstat", "--no-commit-id"];
+    let mut args = options.to_vec();
+    args.extend([from, &commit.hash]);
+    Ok(parse_numstat(root, &run(root, &args)?))
 }
 
 /// A file `commit` changed: its text before (in the first parent) and after.
@@ -220,7 +236,9 @@ mod tests {
             file_texts(&dir, main, &files[0]).unwrap(),
             ("1\n".to_string(), "2\n".to_string())
         );
+        assert_eq!(line_counts(&dir, main).unwrap()[&files[0].path], (1, 1));
         let start = &commits[2];
+        assert_eq!(line_counts(&dir, start).unwrap().len(), 2);
         assert_eq!(
             changed_files(&dir, start).unwrap().len(),
             2,

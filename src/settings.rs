@@ -6,8 +6,8 @@
 
 use std::path::{Path, PathBuf};
 
-/// The theme used when no file names one: yked's own Darcula look.
-pub const DEFAULT_THEME: &str = "darcula";
+/// The theme used when no file names one: yked's own look.
+pub const DEFAULT_THEME: &str = "graphite";
 
 /// The toggles with no file to read them from.
 const DEFAULTS: [bool; 5] = [true, false, true, false, false];
@@ -168,7 +168,7 @@ impl Settings {
         self.save();
     }
 
-    /// The theme in force: the project's, else the global one, else Darcula.
+    /// The theme in force: the project's, else the global one, else the default.
     pub fn theme(&self) -> &str {
         self.project
             .theme
@@ -293,7 +293,7 @@ mod tests {
     }
 
     #[test]
-    fn the_theme_comes_from_the_project_over_the_global_over_darcula() {
+    fn the_theme_comes_from_the_project_over_the_global_over_the_default() {
         let (_dir, root, global) = layers("settings-theme", "theme = dracula\n", "");
         let settings = Settings::for_root(&root, Some(&global));
         assert_eq!(settings.theme(), "dracula");

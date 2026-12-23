@@ -280,6 +280,64 @@ pub fn change_texts(root: &Path, change: &Change) -> Result<(String, String), St
     }
 }
 
+/// The biggest new file whose lines are counted.
+const COUNTED_BYTES: u64 = 1 << 20;
+
+/// The lines each file adds and removes, from git's `--numstat -z`.
+pub(super) fn parse_numstat(root: &Path, output: &[u8]) -> HashMap<PathBuf, (usize, usize)> {
+    let output = String::from_utf8_lossy(output);
+    let mut counts = HashMap::new();
+    let mut fields = output.split('\0');
+    while let Some(field) = fields.next() {
+        let mut parts = field.splitn(3, '\t');
+        let (Some(added), Some(removed), Some(path)) = (parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
+        // a renamed file has its old and its new path in fields of their own
+        let path = if path.is_empty() {
+            fields.next();
+            fields.next().unwrap_or_default()
+        } else {
+            path
+        };
+        if let (Ok(added), Ok(removed)) = (added.parse(), removed.parse()) {
+            counts.insert(root.join(path), (added, removed));
+        }
+    }
+    counts
+}
+
+/// How many lines each of `changes` adds and removes, by path; a binary file has no count.
+pub fn line_counts(root: &Path, changes: &[Change]) -> HashMap<PathBuf, (usize, usize)> {
+    let args = [
+        "diff",
+        "--numstat",
+        "-z",
+        "--no-ext-diff",
+        "--no-textconv",
+        "HEAD",
+    ];
+    // fails before the first commit: every file is new then
+    let output = run(root, &args).unwrap_or_default();
+    let mut counts = parse_numstat(root, &output);
+    for change in changes {
+        let is_new = matches!(change.status, FileStatus::Untracked | FileStatus::Added);
+        let is_small = || {
+            let size = std::fs::metadata(&change.path).map(|it| (it.is_file(), it.len()));
+            matches!(size, Ok((true, len)) if len <= COUNTED_BYTES)
+        };
+        if is_new
+            && !counts.contains_key(&change.path)
+            && is_small()
+            && let Ok(text) = std::fs::read_to_string(&change.path)
+        {
+            counts.insert(change.path.clone(), (text.lines().count(), 0));
+        }
+    }
+    counts
+}
+
 /// The hunks that turn `base` into `current`, lines numbered as in `current`.
 pub fn hunks(base: &str, current: &str) -> Vec<Hunk> {
     let diff = TextDiff::configure()
@@ -597,6 +655,35 @@ mod tests {
                 hunk(0..1, HunkKind::Modified),
                 hunk(4..4, HunkKind::Deleted)
             ]
+        );
+    }
+
+    #[test]
+    fn line_counts_tell_what_each_file_adds_and_removes() {
+        let files = [
+            ("a.txt", "1\n2\n3\n"),
+            ("gone.txt", "x\ny\n"),
+            ("bin", "a\n"),
+        ];
+        let dir = crate::testing::git_repository("line-counts", &files);
+        std::fs::write(dir.join("a.txt"), "1\nTWO\n3\n4\n").unwrap();
+        std::fs::remove_file(dir.join("gone.txt")).unwrap();
+        std::fs::write(dir.join("bin"), [0, 159, 146, 150]).unwrap();
+        std::fs::write(dir.join("new.txt"), "n\nm\n").unwrap();
+        let status = crate::git::status(&dir).unwrap();
+        let counts = line_counts(&dir, status.changes());
+        assert_eq!(counts[&dir.join("a.txt")], (2, 1));
+        assert_eq!(counts[&dir.join("gone.txt")], (0, 2));
+        assert_eq!(counts[&dir.join("new.txt")], (2, 0));
+        assert!(!counts.contains_key(&dir.join("bin")));
+
+        // a renamed file counts under its new name
+        run(&dir, &["checkout", "-q", "."]).unwrap();
+        run(&dir, &["mv", "a.txt", "b.txt"]).unwrap();
+        let status = crate::git::status(&dir).unwrap();
+        assert_eq!(
+            line_counts(&dir, status.changes())[&dir.join("b.txt")],
+            (0, 0)
         );
     }
 }

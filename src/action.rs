@@ -2,9 +2,11 @@
 //! (`ProjectAction`, `PopupAction`, `CommitAction`, `GitAction`, `MergeAction`, `DiffAction`,
 //! `PreviewAction`).
 
+use crate::commit::Pane;
 use crate::editor::Direction;
 use crate::git::remote::Operation;
 use crate::input::Key;
+use crate::merge_view::Resolution;
 use crate::vim::ex::ExCommand;
 use crate::vim::{Mode, Motion, Operator, TextObject};
 
@@ -53,42 +55,33 @@ pub enum ProjectAction {
 pub enum CommitAction {
     Down,
     Up,
-    /// `<Space>`: ticks or unticks the selected file; on a folder title: every file under
-    /// it in that group.
+    /// `<Space>`: ticks or unticks the file or folder, or in the diff the change or line.
     Toggle,
-    /// `<CR>` / `l`: opens the selected file in the editor; on a folder title: opens or
-    /// closes it.
+    /// `a`: every file of the group, changes or new files.
+    ToggleGroup,
+    /// `l`: opens the selected file in the editor; on a folder: opens or closes it.
     Open,
-    /// `<Tab>` / `i`: keys go to the message.
-    EditMessage,
-    /// `<Tab>` in the message, or `<Esc>` in its Normal mode: back to the file list.
-    LeaveMessage,
-    /// `h`: on an open folder title, closes it; on a file or a closed title, selects the
-    /// folder title above it.
+    /// `h`: closes an open folder; on a file or a closed one: selects the folder above.
     CloseOrUp,
+    /// `<Tab>`: the files, the diff, the message.
+    NextPane,
+    /// `i`: to the message; `<Esc>` in its Normal mode: to the files.
+    Focus(Pane),
+    /// `v` in the diff: line by line, or whole changes.
+    ToggleByLine,
+    /// `<Esc>` in the diff.
+    Back,
     /// `<C-a>` / `A`: Amend on or off.
     ToggleAmend,
     /// `<C-c>` / `c`: commits the ticked files.
     Commit,
     /// `<C-p>` / `P`: commits the ticked files, then pushes.
     CommitAndPush,
-    /// `<CR>`: the selected file in the side-by-side diff viewer; on a folder title: opens
-    /// or closes it.
+    /// `<CR>`: the selected file in the side-by-side diff viewer; on a folder: opens or
+    /// closes it.
     ShowDiff,
     /// `d`: the selected file back to the last commit, once confirmed.
     RollBack,
-    /// `]c` / `[c`: the next or previous change of the previewed file becomes current.
-    Chunk {
-        forward: bool,
-    },
-    /// `x`: the current change in or out of the commit (a partial commit of the file).
-    ToggleChunk,
-    /// `J` / `K`: the next or previous changed line of the previewed file becomes current.
-    Line {
-        forward: bool,
-    },
-    /// `X`: just the current line in or out of the commit.
-    ToggleLine,
     /// `<C-d>` / `<C-u>`: scrolls the diff preview half a page down or up.
     ScrollPreview {
         down: bool,
@@ -106,14 +99,19 @@ pub enum GitAction {
     HalfPage { down: bool },
     /// `gg` / `G`.
     ToEnd { bottom: bool },
-    /// `<Tab>`: Branches, Log, Files.
+    /// `<Tab>`: Branches, Log, Files, Diff.
     NextPane,
-    /// `<CR>`: a branch's actions, a commit's files, a file's diff.
+    /// `<CR>`: only a branch's commits (again: all), a commit's files, a file's diff.
     Open,
+    /// `<Space>`: what can be done with the branch, tag, remote or commit.
+    Actions,
+    /// `l` / `h` among the files: opens a folder, closes it or goes to the one above.
+    Fold { open: bool },
+    /// `n`: a new branch, tag or remote, as the group the selection is in; from a commit, a
+    /// branch.
+    New,
     /// `/`: typing filters the log.
     Filter,
-    /// `<Space>` on a branch or tag: the log shows only its commits (again: every branch).
-    FilterBranch,
     /// `t` on a commit: give it a tag; its name is typed in the Branches popup.
     TagCommit,
     /// `P`: send the branch over what is on the remote, after asking.
@@ -125,7 +123,9 @@ pub enum GitAction {
     /// Left / Right / Home / End while filtering: the cursor in the filter, `chars` at a
     /// time (Home / End as the two extremes).
     MoveCursor { chars: isize },
-    /// `q` / `<Esc>`.
+    /// `<Esc>`: from the diff to the files, from those to the log; there it closes.
+    Back,
+    /// `q`.
     Close,
 }
 
@@ -136,7 +136,7 @@ pub enum PreviewAction {
     Move(Direction),
     /// `v` / `V`: select chars or lines (again: stop).
     Select { linewise: bool },
-    /// `y`: copy the selection.
+    /// `y`: copy the selection, or the code block at the cursor when there is none.
     Yank,
     /// `<Esc>`: no selection.
     Cancel,
@@ -145,8 +145,12 @@ pub enum PreviewAction {
 /// What the side-by-side diff viewer's keys do.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DiffAction {
-    /// `j` / `k`: a row down or up.
-    Scroll { down: bool },
+    /// `j` / `k`: the next or previous change, through a tall one first.
+    Next { forward: bool },
+    /// `h` / `l`: long lines to the right or left.
+    Side { right: bool },
+    /// `z`: every line, or long unchanged stretches folded.
+    ToggleWhole,
     /// `<C-d>` / `<C-u>`: half a page down or up.
     HalfPage { down: bool },
     /// `gg` / `G`.
@@ -155,6 +159,8 @@ pub enum DiffAction {
     Change { forward: bool },
     /// `>>` / `do`: the current change goes back to the last commit's text.
     RollBack,
+    /// `x`: the same, asking first when it would change the file on disk.
+    AskRollBack,
     /// `q` / `<Esc>`.
     Close,
 }
@@ -164,19 +170,23 @@ pub enum DiffAction {
 pub enum MergeAction {
     /// `>>` / `<<`: the current change takes yours or theirs (both, after both).
     Take { yours: bool },
-    /// `x`: neither side.
-    Ignore,
-    /// `]c` / `[c`.
+    /// `y` / `t` / `b` / `x`: yours, theirs, both or neither.
+    Choose(Resolution),
+    /// `u`: the last choice is taken back.
+    Undo,
+    /// `j` / `k`, `]c` / `[c`.
     Change { forward: bool },
-    /// `j` / `k`.
-    Scroll { down: bool },
+    /// `h` / `l`: long lines to the right or left.
+    Side { right: bool },
     /// `<C-d>` / `<C-u>`.
     HalfPage { down: bool },
     /// `gg` / `G`.
     ToEnd { bottom: bool },
     /// `<C-s>`: the result becomes the file's resolution.
     Save,
-    /// `q` / `<Esc>`: back to the Conflicts dialog, nothing saved.
+    /// `<CR>`: saves too, or answers that leaving is meant.
+    Confirm,
+    /// `q` / `<Esc>`: back to the Conflicts dialog, nothing saved; asks when choices were made.
     Close,
 }
 
@@ -195,18 +205,16 @@ pub enum PopupAction {
     MoveCursor {
         chars: isize,
     },
-    /// Find in Files' Cc, W and .* buttons.
+    /// The text search's Cc, W and .* buttons.
     ToggleMatchCase,
     ToggleWholeWords,
     ToggleRegex,
-    /// Find in Files' scope: the whole project or the active file's folder.
+    /// The text search's scope: the whole project or the active file's folder.
     ToggleDirectory,
     /// Tab: Search Everywhere's other tab, or Replace in Files' other input.
     NextTab,
     ReplaceSelected,
     ReplaceAll,
-    /// `Ctrl+X` in the help: each key's use and example shown or hidden.
-    ToggleExamples,
 }
 
 /// What a fold key does, at the cursor's line.
@@ -525,12 +533,12 @@ pub enum Action {
     OpenSettings,
     /// `<leader>,`: a list of the open files, the one shown before this first.
     OpenTabSwitcher,
-    /// `<Space>sw`: Find in Files for the word under the cursor (in Visual mode, the
+    /// `<Space>sw`: the text search for the word under the cursor (in Visual mode, the
     /// selection).
     SearchWordInFiles,
-    /// `<Space>sb`: Find in Files over the current file only.
+    /// `<Space>sb`: the text search over the current file only.
     SearchFileLines,
-    /// `<Space>sR`: the last Search Everywhere or Find in Files popup again, as it was left.
+    /// `<Space>sR`: the last Search Everywhere or Replace in Files popup again, as it was left.
     ResumeSearch,
     /// `<Space>sc`: the `:` commands run before, to run one again.
     OpenCommandHistory,
@@ -543,11 +551,11 @@ pub enum Action {
         register: char,
         count: Option<usize>,
     },
-    /// Opens Find in Files: text search across the project.
+    /// Opens Search Everywhere on its Text tab: text search across the project.
     OpenFindInFiles,
-    /// Opens Replace in Files: Find in Files with a replacement.
+    /// Opens Replace in Files: the text search with a replacement.
     OpenReplaceInFiles,
-    /// Keys in a popup (Search Everywhere, Find in Files); the session carries these out.
+    /// Keys in a popup (Search Everywhere, Replace in Files); the session carries these out.
     Popup(PopupAction),
     Undo,
     Redo,

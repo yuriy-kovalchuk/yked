@@ -4,10 +4,12 @@
 mod action;
 mod app;
 mod branches;
+mod change_tree;
 mod clipboard;
 mod command_picker;
 mod commit;
 mod conflicts;
+mod diff_pane;
 mod diff_view;
 mod editor;
 mod file_dialog;

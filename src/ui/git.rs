@@ -1,43 +1,52 @@
-//! The Git panel: Branches | Log with its graph | the selected
-//! commit's files and message, with the one-key actions along the bottom.
+//! The Git panel: the branches at the left; the log with its graph; under it the selected
+//! commit, its message and files, with the selected file's diff beside them; along the bottom
+//! the keys of the focused pane.
 
 use ratatui::Frame;
-use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Paragraph, Wrap};
+use ratatui::widgets::Paragraph;
 
-use super::theme::{TITLE_STYLE, border_style, hint_style};
-use super::{branches, selection_style, theme};
+use super::branches::{self, BRANCH_ICON, TAG_ICON, current_style};
+use super::change_tree::{count_spans, file_line, folder_line};
+use super::diff_pane::{self, Marks};
+use super::help::{fitted, wrapped};
+use super::project::{separator_style, unfocused_selection_style};
+use super::search::{
+    ClickableKey, SELECTED_BAR, accent_style, render_clickable_keys, render_nothing, render_rule,
+    tab_style, title_style,
+};
+use super::theme::{self, dim_hint_style};
+use super::{scrolled_to, selection_style};
+use crate::branches::Row;
+use crate::change_tree::DisplayRow;
 use crate::git::graph::Cell as GraphCell;
 use crate::git::log::Commit;
-use crate::git_panel::{GitPanel, Pane};
+use crate::git_panel::{Details, Divider, GitPanel, Pane};
+use crate::input::Key;
 use crate::popup::QueryInput;
+use crate::session::MouseTarget;
 use crate::text::counted;
 
-/// The selection in a pane without focus.
-fn unfocused_selection_style() -> Style {
-    Style::new().bg(theme::active().background)
-}
-fn ref_style() -> Style {
-    Style::new()
-        .fg(theme::active().function)
-        .add_modifier(Modifier::BOLD)
-}
 /// The graph's columns at most; a wider graph is cut, as the subject matters more.
 const MAX_GRAPH_WIDTH: usize = 24;
-/// Author and date, right of the subject.
+/// The author's columns at most, right of the subject; the commit's age is after it.
 const AUTHOR_WIDTH: usize = 14;
-/// A subject shorter than this is not worth reading: the author and date step out instead.
-const MIN_SUBJECT_WIDTH: usize = 12;
-const HINTS: &str = " Tab pane   Enter open   / filter   Space branch/tag only   t Tag commit   u Update   p Push   P Force   f Fetch   c Commit…   q close";
+/// What a subject keeps: beside less, the author goes, then the age.
+const MIN_SUBJECT_WIDTH: usize = 24;
+/// A branch's or tag's label on a commit is cut to this; more of them than `MAX_LABELS` are
+/// counted.
+const LABEL_WIDTH: usize = 24;
+const MAX_LABELS: usize = 2;
 
-/// Where the panel drew what the mouse can point at: the two divider columns a drag moves,
-/// and each pane's rows with the first line shown, so a click finds its line.
+/// Where the panel drew what the mouse can point at.
 #[derive(Debug, Clone)]
 pub struct Drawn {
-    pub dividers: [Rect; 2],
-    pub rows: [Rows; 3],
+    pub dividers: Vec<(Divider, Rect)>,
+    pub rows: Vec<Rows>,
+    /// The keys along the bottom.
+    pub keys: Vec<(Rect, Key)>,
 }
 
 /// One pane's drawn rows.
@@ -45,12 +54,33 @@ pub struct Drawn {
 pub struct Rows {
     pub pane: Pane,
     pub area: Rect,
-    /// The list line shown at the pane's top.
-    pub first: usize,
+    /// What each screen line is, as the panel numbers the pane's list; empty lines are none.
+    pub lines: Vec<Option<usize>>,
 }
 
-/// Draws the panel over `screen` (all of it but the status and message lines), and returns
-/// the two columns a drag of which resizes the panes.
+impl Drawn {
+    /// What a mouse event at `point` is on.
+    pub fn target_at(&self, point: Position) -> Option<MouseTarget> {
+        if let Some((_, key)) = self.keys.iter().find(|(area, _)| area.contains(point)) {
+            return Some(MouseTarget::Key(*key));
+        }
+        let mut dividers = self.dividers.iter();
+        if let Some(&(divider, _)) = dividers.find(|(_, area)| area.contains(point)) {
+            return Some(MouseTarget::GitEdge {
+                divider,
+                at: divider.position(point.x, point.y),
+            });
+        }
+        let rows = self.rows.iter().find(|rows| rows.area.contains(point))?;
+        let line = (*rows.lines.get(usize::from(point.y - rows.area.y))?)?;
+        Some(MouseTarget::GitRow {
+            pane: rows.pane,
+            line,
+        })
+    }
+}
+
+/// Draws the panel over `screen` (all of it but the status and message lines).
 pub fn render(frame: &mut Frame, panel: &GitPanel, screen: Rect) -> Drawn {
     let area = Rect::new(
         screen.x,
@@ -58,300 +88,541 @@ pub fn render(frame: &mut Frame, panel: &GitPanel, screen: Rect) -> Drawn {
         screen.width,
         screen.height.saturating_sub(2),
     );
-    let inner = super::popup_frame(frame, area, &format!(" {} ", panel.title()));
-    let [body, hints] = Layout::vertical([Constraint::Fill(1), Constraint::Length(1)]).areas(inner);
-    frame.render_widget(Paragraph::new(Span::styled(HINTS, hint_style())), hints);
-    let (branches_width, details_width) = panel.widths();
-    let [branch_area, divider, log_area, divider_2, details_area] = Layout::horizontal([
-        Constraint::Length(branches_width),
+    let inner = super::popup_frame(frame, area, "");
+    let gap = u16::from(inner.height >= super::search::ROOMY_HEIGHT);
+    let [title, _, body, _, keys] = Layout::vertical([
         Constraint::Length(1),
+        Constraint::Length(gap),
         Constraint::Fill(1),
+        Constraint::Length(gap),
         Constraint::Length(1),
-        Constraint::Length(details_width),
     ])
-    .areas(body);
-    // a drag of a divider works in screen columns of this area
-    panel.panes_area.set(body);
-    for column in [divider, divider_2] {
-        let line = vec![Line::raw("│"); column.height.into()];
-        frame.render_widget(Paragraph::new(line).style(border_style()), column);
+    .areas(inner);
+    render_title(frame, panel, title);
+    let areas = panel.areas(body);
+    for &(divider, area) in &areas.dividers {
+        if divider == Divider::Commit {
+            render_rule(frame, area);
+        } else {
+            let line = vec![Line::raw("│"); area.height.into()];
+            frame.render_widget(Paragraph::new(line).style(separator_style()), area);
+        }
     }
-    let branches_rows = render_branches(frame, panel, branch_area);
-    let log_rows = render_log(frame, panel, log_area);
-    let file_rows = render_details(frame, panel, details_area);
+    let mut rows = Vec::new();
+    if let Some(area) = areas.branches {
+        rows.push(render_branches(frame, panel, area));
+    }
+    if let Some(area) = areas.log {
+        rows.push(render_log(frame, panel, area));
+    }
+    if let Some(details) = panel.details() {
+        if let Some(area) = areas.files {
+            rows.push(render_files(frame, panel, details, area));
+        }
+        if let Some(area) = areas.diff {
+            rows.push(render_diff(frame, panel, details, area));
+        }
+    }
+    let keys = render_clickable_keys(frame, &hints(panel), keys);
     Drawn {
-        dividers: [divider, divider_2],
-        rows: [
-            Rows {
-                pane: Pane::Branches,
-                area: branches_rows.0,
-                first: branches_rows.1,
-            },
-            Rows {
-                pane: Pane::Log,
-                area: log_rows.0,
-                first: log_rows.1,
-            },
-            Rows {
-                pane: Pane::Files,
-                area: file_rows.0,
-                first: file_rows.1,
-            },
-        ],
+        dividers: areas.dividers,
+        rows,
+        keys,
     }
 }
 
-/// A pane's first row; the focused pane's in bold.
-fn header(frame: &mut Frame, area: Rect, text: &str, has_focus: bool) -> Rect {
-    let [title, rest] = Layout::vertical([Constraint::Length(1), Constraint::Fill(1)]).areas(area);
-    let style = if has_focus { TITLE_STYLE } else { hint_style() };
-    frame.render_widget(
-        Paragraph::new(Span::styled(format!(" {text}"), style)),
-        title,
-    );
-    rest
-}
-
-fn pane_selection_style(has_focus: bool) -> Style {
-    if has_focus {
-        selection_style()
+/// ` Git log `, which commits it is of and the filter; at the right how many they are, and the
+/// branch you are on.
+fn render_title(frame: &mut Frame, panel: &GitPanel, area: Rect) {
+    let width = usize::from(area.width);
+    let mut line = Line::from(vec![
+        Span::raw(" "),
+        Span::styled(" Git log ", tab_style()),
+        Span::styled(format!("  {}", panel.scope()), dim_hint_style()),
+    ]);
+    let is_filtering = panel.filtering() == Some(Pane::Log);
+    let more = if panel.is_complete() { "" } else { "+" };
+    let (shown, all) = (panel.shown().count(), panel.commit_count());
+    let count = if panel.filter().is_empty() {
+        format!("{}{more}", counted(all, "commit"))
     } else {
-        unfocused_selection_style()
+        format!("{shown} of {}{more}", counted(all, "commit"))
+    };
+    let mut right = vec![Span::raw(count)];
+    if let Some(branch) = panel.branches.current_branch() {
+        let on = format!("{BRANCH_ICON} {}{}", branch.name, branch.counts());
+        right.push(Span::styled("   on ", dim_hint_style()));
+        right.push(Span::styled(on, current_style()));
+    }
+    // the filter needs its room first
+    let filter_width = if is_filtering || !panel.filter().is_empty() {
+        24
+    } else {
+        0
+    };
+    let room = width.saturating_sub(line.width() + filter_width + 2);
+    while right.iter().map(Span::width).sum::<usize>() > room && !right.is_empty() {
+        right.pop();
+    }
+    let right_width = right.iter().map(Span::width).sum::<usize>();
+    if filter_width > 0 {
+        line.push_span("  ");
+        let start = line.width();
+        let room = width.saturating_sub(start + right_width + 2);
+        let cursor = if is_filtering { panel.cursor() } else { 0 };
+        let (slash, text, column) = super::input_window(room, "/ ", panel.filter(), cursor);
+        line.push_span(Span::styled(slash, accent_style()));
+        line.push_span(text);
+        if is_filtering {
+            let x = area.x + start as u16 + column;
+            frame.set_cursor_position((x.min(area.right().saturating_sub(1)), area.y));
+        }
+    }
+    line.push_span(" ".repeat(width.saturating_sub(line.width() + right_width + 1)));
+    line.spans.extend(right);
+    frame.render_widget(Paragraph::new(line), area);
+}
+
+/// Marks the selected line: with the bar and its colour where keys go, else quietly.
+fn selected(mut line: Line<'static>, has_focus: bool) -> Line<'static> {
+    if !has_focus {
+        return line.patch_style(unfocused_selection_style());
+    }
+    line.spans[0] = Span::styled(SELECTED_BAR, accent_style());
+    line.patch_style(selection_style())
+}
+
+/// A title in the colour of keys going to its pane.
+fn heading_style(has_focus: bool) -> Style {
+    if has_focus {
+        accent_style().add_modifier(Modifier::BOLD)
+    } else {
+        title_style()
     }
 }
 
-/// `lines` from the one that keeps `selected` in view, the selected one highlighted, and the
-/// first line shown.
-fn shown_lines(
-    lines: Vec<Line<'static>>,
-    selected: Option<usize>,
-    height: usize,
-    style: Style,
-) -> (Vec<Line<'static>>, usize) {
-    let top = selected.map_or(0, |row| row.saturating_sub(height.saturating_sub(1)));
-    let shown = lines
+fn render_branches(frame: &mut Frame, panel: &GitPanel, area: Rect) -> Rows {
+    let has_focus = panel.pane == Pane::Branches;
+    let [title, body] = Layout::vertical([Constraint::Length(1), Constraint::Fill(1)]).areas(area);
+    let query = panel.branches.query();
+    let is_filtering = panel.filtering() == Some(Pane::Branches);
+    if is_filtering || !query.is_empty() {
+        let cursor = if is_filtering {
+            panel.branches.cursor()
+        } else {
+            0
+        };
+        let (slash, text, column) =
+            super::input_window(usize::from(area.width), " / ", query, cursor);
+        let line = Line::from(vec![Span::styled(slash, accent_style()), Span::raw(text)]);
+        frame.render_widget(Paragraph::new(line), title);
+        if is_filtering {
+            let x = title.x + column.min(title.width.saturating_sub(1));
+            frame.set_cursor_position((x, title.y));
+        }
+    } else {
+        let heading = Line::styled(" Branches", heading_style(has_focus));
+        frame.render_widget(Paragraph::new(heading), title);
+    }
+    let (lines, selected_row) = branches::list(&panel.branches, usize::from(body.width));
+    let at = lines.iter().position(|(row, _)| *row == selected_row);
+    let height = usize::from(body.height);
+    let top = scrolled_to(0, at.unwrap_or(0), height);
+    let (rows, lines): (Vec<Option<usize>>, Vec<Line>) = lines
         .into_iter()
-        .enumerate()
         .skip(top)
         .take(height)
-        .map(|(index, line)| {
-            if Some(index) == selected {
-                line.patch_style(style)
+        .map(|(row, line)| {
+            if row.is_some() && row == selected_row {
+                (row, selected(line, has_focus))
             } else {
-                line
+                (row, line)
             }
         })
-        .collect();
-    (shown, top)
+        .unzip();
+    if lines.is_empty() {
+        let nothing = Line::styled("  Nothing found", dim_hint_style());
+        frame.render_widget(Paragraph::new(nothing), body);
+    }
+    frame.render_widget(Paragraph::new(lines), body);
+    Rows {
+        pane: Pane::Branches,
+        area: body,
+        lines: rows,
+    }
 }
 
-fn render_branches(frame: &mut Frame, panel: &GitPanel, area: Rect) -> (Rect, usize) {
-    let has_focus = panel.pane == Pane::Branches;
-    let is_filtering = panel.filtering() == Some(Pane::Branches);
-    let query = panel.branches.query();
-    // the whole list has room for its name; while filtering, the filter takes it, and the
-    // title scrolls to keep the cursor in sight
-    let (title, column) = if is_filtering {
-        let (shown_prompt, shown_text, column) = super::input_window(
-            usize::from(area.width),
-            "Branches / ",
-            query,
-            panel.branches.cursor(),
-        );
-        (format!("{shown_prompt}{shown_text}"), column + 1)
-    } else if !query.is_empty() {
-        (format!("Branches / {query}"), 0)
-    } else {
-        ("Branches, Tags, Remotes".to_string(), 0)
-    };
-    let rows = header(frame, area, &title, has_focus);
-    if is_filtering {
-        frame.set_cursor_position((area.x + column.min(area.width.saturating_sub(1)), area.y));
-    }
-    let (lines, selected) = branches::list(&panel.branches, usize::from(rows.width), false);
-    let (lines, top) = shown_lines(
-        lines,
-        selected,
-        rows.height.into(),
-        pane_selection_style(has_focus),
-    );
-    frame.render_widget(Paragraph::new(lines), rows);
-    (rows, top)
-}
-
-fn render_log(frame: &mut Frame, panel: &GitPanel, area: Rect) -> (Rect, usize) {
-    let has_focus = panel.pane == Pane::Log;
-    // the branch the log is limited to, then the filter
-    let mut log = match panel.branch() {
-        Some(branch) => format!("Log: {branch}"),
-        None => "Log".to_string(),
-    };
-    // older commits are read as the selection gets near the last one read
-    if !panel.is_complete() {
-        log.push_str(" (more below)");
-    }
-    // while filtering, the filter takes the title's room, and the title scrolls to keep
-    // the cursor in sight
-    let (title, column) = if panel.filtering() == Some(Pane::Log) {
-        let (shown_prompt, shown_text, column) = super::input_window(
-            usize::from(area.width),
-            &format!("{log}  / "),
-            panel.filter(),
-            panel.cursor(),
-        );
-        (format!("{shown_prompt}{shown_text}"), column + 1)
-    } else if !panel.filter().is_empty() {
-        (format!("{log}  / {}", panel.filter()), 0)
-    } else {
-        (log.clone(), 0)
-    };
-    let rows = header(frame, area, &title, has_focus);
-    if panel.filtering() == Some(Pane::Log) {
-        frame.set_cursor_position((area.x + column.min(area.width.saturating_sub(1)), area.y));
-    }
+fn render_log(frame: &mut Frame, panel: &GitPanel, area: Rect) -> Rows {
+    let height = usize::from(area.height);
     // keep the selection in view, moving as little as possible
-    let height = usize::from(rows.height);
-    let selected = panel.selected();
-    let top = panel
-        .top
-        .get()
-        .min(selected)
-        .max((selected + 1).saturating_sub(height));
+    let top = scrolled_to(panel.top.get(), panel.selected(), height);
     panel.top.set(top);
     let shown: Vec<_> = panel.shown().skip(top).take(height).collect();
+    if shown.is_empty() {
+        render_nothing(
+            frame,
+            super::search::NOTHING,
+            "/ then Esc shows every commit",
+            area,
+        );
+    }
     let graph_width = shown
         .iter()
         .filter_map(|(_, graph)| graph.map(<[GraphCell]>::len))
         .max()
         .unwrap_or(0)
         .min(MAX_GRAPH_WIDTH);
-    let width = usize::from(rows.width);
+    let widest = |text: fn(&Commit) -> &str| {
+        let texts = shown.iter().map(|(commit, _)| text(commit));
+        texts.map(|text| Span::raw(text).width()).max().unwrap_or(0)
+    };
+    let columns = Columns {
+        graph: graph_width,
+        author: widest(|commit| &commit.author).min(AUTHOR_WIDTH),
+        age: widest(|commit| &commit.age),
+        width: area.width.into(),
+    };
     let lines: Vec<Line> = shown
-        .into_iter()
+        .iter()
         .enumerate()
         .map(|(row, (commit, graph))| {
-            let line = log_line(commit, graph.unwrap_or_default(), graph_width, width);
-            if top + row == selected {
-                line.patch_style(pane_selection_style(has_focus))
+            let line = log_line(panel, commit, graph.unwrap_or_default(), &columns);
+            if top + row == panel.selected() {
+                selected(line, panel.pane == Pane::Log)
             } else {
                 line
             }
         })
         .collect();
-    frame.render_widget(Paragraph::new(lines), rows);
-    (rows, top)
+    let rows = (top..top + lines.len()).map(Some).collect();
+    frame.render_widget(Paragraph::new(lines), area);
+    Rows {
+        pane: Pane::Log,
+        area,
+        lines: rows,
+    }
 }
 
-/// A commit's row: its graph, branches, subject, and author and date on the right.
+/// The log's columns, the same in every row.
+struct Columns {
+    graph: usize,
+    author: usize,
+    age: usize,
+    width: usize,
+}
+
+/// A commit's row: its graph, the branches and tags at it, its subject, and at the right who
+/// made it and how long ago.
 fn log_line(
+    panel: &GitPanel,
     commit: &Commit,
     graph: &[GraphCell],
-    graph_width: usize,
-    width: usize,
+    columns: &Columns,
 ) -> Line<'static> {
-    let mut spans = vec![Span::raw(" ")];
-    for cell in graph.iter().take(graph_width) {
+    let mut line = Line::raw(" ");
+    for cell in graph.iter().take(columns.graph) {
         let lanes = theme::active().lanes;
         let color = lanes[cell.color % lanes.len()];
-        spans.push(Span::styled(cell.glyph.to_string(), Style::new().fg(color)));
+        line.push_span(Span::styled(cell.glyph.to_string(), Style::new().fg(color)));
     }
-    spans.push(Span::raw(
-        " ".repeat(graph_width + 1 - graph.len().min(graph_width)),
-    ));
-    for name in &commit.refs {
-        spans.push(Span::styled(format!("{name} "), ref_style()));
+    let gap = columns.graph - graph.len().min(columns.graph);
+    line.push_span(" ".repeat(gap + 1));
+    // the labels never take the subject's room
+    let room = columns.width.saturating_sub(line.width());
+    line.spans.extend(labels(panel, commit, room / 2));
+    let room = columns.width.saturating_sub(line.width());
+    let mut end = vec![
+        Span::styled(
+            format!(
+                "  {:<1$}",
+                fitted(&commit.author, columns.author),
+                columns.author
+            ),
+            dim_hint_style(),
+        ),
+        Span::styled(
+            format!("  {:>1$} ", commit.age, columns.age),
+            dim_hint_style(),
+        ),
+    ];
+    let end_width = |end: &[Span]| end.iter().map(Span::width).sum::<usize>();
+    let wanted = Span::raw(commit.subject.as_str())
+        .width()
+        .min(MIN_SUBJECT_WIDTH);
+    while !end.is_empty() && end_width(&end) + wanted > room {
+        end.remove(0);
     }
-    let author: String = commit.author.chars().take(AUTHOR_WIDTH).collect();
-    let right = format!(" {author:<AUTHOR_WIDTH$} {} ", commit.date);
-    let used: usize = spans.iter().map(Span::width).sum();
-    let room = width.saturating_sub(used + right.chars().count());
-    // a pane this narrow is only worth reading for the subject: author and date step out
-    let right = if room < MIN_SUBJECT_WIDTH {
-        String::new()
-    } else {
-        right
-    };
-    let room = width.saturating_sub(used + right.chars().count());
-    let subject: String = commit.subject.chars().take(room).collect();
-    let gap = room - subject.chars().count();
-    spans.push(Span::raw(subject));
-    spans.push(Span::raw(" ".repeat(gap)));
-    spans.push(Span::styled(right, hint_style()));
-    Line::from(spans)
+    let room = room.saturating_sub(end_width(&end));
+    let subject = Span::raw(fitted(&commit.subject, room));
+    let gap = room.saturating_sub(subject.width());
+    line.push_span(subject);
+    line.push_span(" ".repeat(gap));
+    line.spans.extend(end);
+    line
 }
 
-fn render_details(frame: &mut Frame, panel: &GitPanel, area: Rect) -> (Rect, usize) {
-    let has_focus = panel.pane == Pane::Files;
-    let Some(details) = panel.details() else {
-        header(frame, area, "No commit selected", has_focus);
-        return (Rect::default(), 0);
-    };
-    let count = details.files.len();
-    let rest = header(
-        frame,
-        area,
-        &format!("{} changed", counted(count, "file")),
-        has_focus,
-    );
-    // the files take what they need, up to half; the message gets the rest
-    let files_height = (count as u16).min(rest.height / 2);
-    let [files_area, rule, message_area] = Layout::vertical([
-        Constraint::Length(files_height),
-        Constraint::Length(1),
-        Constraint::Fill(1),
-    ])
-    .areas(rest);
-    let width = usize::from(files_area.width);
-    let file_lines = details
-        .files
+/// The branches and tags at a commit, the one you are on first, each with its icon; those there
+/// is no room for are counted: `+2`.
+fn labels(panel: &GitPanel, commit: &Commit, room: usize) -> Vec<Span<'static>> {
+    let current = panel.branches.current_branch().map(|it| it.name.as_str());
+    let mut refs: Vec<(u8, &str, Style, &str)> = commit
+        .refs
         .iter()
-        .map(|change| {
-            let name = panel.relative(&change.path);
-            let text = format!(" {name:<width$}");
-            Line::styled(text, Style::new().fg(theme::git_color(change.status)))
+        .map(|name| match name.strip_prefix("tag: ") {
+            Some(tag) => (2, TAG_ICON, theme::style_for("string"), tag),
+            None if current == Some(name) => (0, BRANCH_ICON, current_style(), name.as_str()),
+            None if panel.branches.is_remote_branch(name) => {
+                (3, BRANCH_ICON, dim_hint_style(), name.as_str())
+            }
+            None => {
+                let style = Style::new().fg(theme::active().function);
+                (1, BRANCH_ICON, style, name.as_str())
+            }
         })
         .collect();
-    let (lines, top) = shown_lines(
-        file_lines,
-        (count > 0).then(|| panel.selected_file_index()),
-        files_area.height.into(),
-        pane_selection_style(has_focus),
-    );
-    frame.render_widget(Paragraph::new(lines), files_area);
-    frame.render_widget(
-        Paragraph::new("─".repeat(rule.width.into())).style(border_style()),
-        rule,
-    );
-    let commit = panel.selected_commit();
-    let mut message: Vec<Line> = details
-        .message
-        .lines()
-        .map(|line| Line::raw(format!(" {line}")))
-        .collect();
-    message.push(Line::raw(""));
-    if let Some(commit) = commit {
-        let about = format!(" {} {} {}", commit.short_hash(), commit.author, commit.date);
-        message.push(Line::styled(about, hint_style()));
+    refs.sort_by_key(|&(order, ..)| order);
+    let mut spans: Vec<Span> = Vec::new();
+    let mut used = 0;
+    let mut count = 0;
+    for (_, icon, style, name) in &refs {
+        let label = format!("{icon} {}  ", fitted(name, LABEL_WIDTH));
+        let label = Span::styled(label, *style);
+        if count == MAX_LABELS || used + label.width() > room {
+            break;
+        }
+        used += label.width();
+        count += 1;
+        spans.push(label);
     }
-    frame.render_widget(
-        // a long message line continues on the next row instead of being cut
-        Paragraph::new(message).wrap(Wrap { trim: false }),
-        message_area,
-    );
-    (files_area, top)
+    if count < refs.len() {
+        let more = format!("+{}  ", refs.len() - count);
+        spans.push(Span::styled(more, dim_hint_style()));
+    }
+    spans
+}
+
+/// The selected commit: its message, as much as half the pane holds, who made it and when; then
+/// a line summing up its files, and their tree.
+fn render_files(frame: &mut Frame, panel: &GitPanel, details: &Details, area: Rect) -> Rows {
+    let has_focus = panel.pane == Pane::Files;
+    let width = usize::from(area.width);
+    let mut message = message_lines(panel, details, width);
+    let most = usize::from(area.height / 2).max(2);
+    if message.len() > most {
+        // all of it is beside the line that sums up the files
+        message.truncate(most - 1);
+        message.push(Line::styled(" …", dim_hint_style()));
+    }
+    let [message_area, _, files_area] = Layout::vertical([
+        Constraint::Length(message.len() as u16),
+        Constraint::Length(u16::from(area.height >= 8)),
+        Constraint::Fill(1),
+    ])
+    .areas(area);
+    frame.render_widget(Paragraph::new(message), message_area);
+
+    let mut lines = Vec::with_capacity(details.rows.len() + 1);
+    let total = details.counts.iter().flatten();
+    let (added, removed) = total.fold((0, 0), |sum, (_, &(added, removed))| {
+        (sum.0 + added, sum.1 + removed)
+    });
+    let files = format!(" {}", counted(details.files.len(), "file"));
+    let mut sum = Line::from(vec![
+        Span::raw(" "),
+        Span::styled(files.trim_start().to_string(), title_style()),
+    ]);
+    sum.spans.extend(count_spans(added, removed));
+    sum.push_span(" ".repeat(width.saturating_sub(sum.width())));
+    lines.push(sum);
+    lines.extend(details.rows.iter().map(|row| match row {
+        DisplayRow::Folder { path, .. } => folder_line(row, None, panel.folder_counts(path), width),
+        DisplayRow::File { index, depth } => {
+            let change = &details.files[*index];
+            let counts = details.counts.as_ref();
+            let counts = counts.and_then(|it| it.get(&change.path).copied());
+            file_line(change, *depth, None, counts, width)
+        }
+    }));
+    let at = panel.selected_file_line();
+    if let Some(line) = lines.get_mut(at) {
+        *line = selected(std::mem::take(line), has_focus);
+    }
+    let height = usize::from(files_area.height);
+    let top = scrolled_to(panel.file_top.get(), at, height);
+    panel.file_top.set(top);
+    let shown: Vec<Line> = lines.into_iter().skip(top).take(height).collect();
+    let rows = (top..top + shown.len()).map(Some).collect();
+    frame.render_widget(Paragraph::new(shown), files_area);
+    Rows {
+        pane: Pane::Files,
+        area: files_area,
+        lines: rows,
+    }
+}
+
+/// The subject, who made the commit and when, then the rest of the message.
+fn message_lines(panel: &GitPanel, details: &Details, width: usize) -> Vec<Line<'static>> {
+    let room = width.saturating_sub(2).max(10);
+    let mut text = details.message.lines();
+    let subject = wrapped(text.next().unwrap_or_default(), room);
+    let mut lines: Vec<Line> = subject
+        .into_iter()
+        .map(|line| Line::styled(format!(" {line}"), title_style()))
+        .collect();
+    if let Some(commit) = panel.selected_commit() {
+        let about = format!(
+            "{}  {}  {}",
+            commit.short_hash(),
+            commit.author,
+            commit.date
+        );
+        lines.push(Line::styled(
+            format!(" {}", fitted(&about, room)),
+            dim_hint_style(),
+        ));
+    }
+    for line in text {
+        let rest = wrapped(line, room);
+        lines.extend(rest.into_iter().map(|line| Line::raw(format!(" {line}"))));
+    }
+    lines
+}
+
+/// The selected file's diff; the whole message while no file is selected.
+fn render_diff(frame: &mut Frame, panel: &GitPanel, details: &Details, area: Rect) -> Rows {
+    let has_focus = panel.pane == Pane::Diff;
+    let mut drawn = Rows {
+        pane: Pane::Diff,
+        area,
+        lines: Vec::new(),
+    };
+    let Some(change) = panel.selected_file() else {
+        let [title, body] =
+            Layout::vertical([Constraint::Length(1), Constraint::Fill(1)]).areas(area);
+        let heading = Line::styled(" Message", heading_style(has_focus));
+        frame.render_widget(Paragraph::new(heading), title);
+        let lines = message_lines(panel, details, area.width.into());
+        let most = lines.len().saturating_sub(body.height.into());
+        let top = panel.message_top.get().min(most);
+        panel.message_top.set(top);
+        let shown: Vec<Line> = lines.into_iter().skip(top).collect();
+        frame.render_widget(Paragraph::new(shown), body);
+        // a click there goes to it
+        drawn.lines = vec![Some(0); area.height.into()];
+        return drawn;
+    };
+    if panel.diff.preview().is_none() {
+        // still being read
+        let name = change
+            .path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy();
+        let heading = Line::styled(format!(" {name}"), title_style());
+        frame.render_widget(Paragraph::new(heading), area);
+        return drawn;
+    }
+    let shown = diff_pane::render(frame, &panel.diff, has_focus, Marks::default(), area);
+    if let Some((body, top)) = shown {
+        drawn.area = body;
+        drawn.lines = (top..top + usize::from(body.height)).map(Some).collect();
+    }
+    drawn
+}
+
+/// The focused pane's keys.
+fn hints(panel: &GitPanel) -> Vec<ClickableKey> {
+    use ratatui::crossterm::event::KeyCode::{Enter, Esc, Tab};
+    let (enter, tab, esc) = (Key::plain(Enter), Key::plain(Tab), Key::plain(Esc));
+    if panel.filtering().is_some() {
+        return vec![
+            ("Enter", "keep the filter", enter),
+            ("Esc", "clear it", esc),
+        ];
+    }
+    let space = ("Space", "actions", Key::char(' '));
+    let mut keys = match panel.pane {
+        Pane::Branches => {
+            let row = panel.branches.selected_row();
+            let name = match row {
+                Some(Row::Branch(index)) => Some(&panel.branches.branch(index).name),
+                Some(Row::Tag(index)) => Some(&panel.branches.tag(index).name),
+                _ => None,
+            };
+            let new = match row {
+                Some(Row::Tag(_) | Row::NewTag) => "new tag",
+                Some(Row::Remote(_) | Row::AddRemote) => "add remote",
+                _ => "new branch",
+            };
+            let mut keys = match (row, name) {
+                (Some(Row::NewTag | Row::AddRemote), _) => vec![("Enter", new, enter)],
+                (Some(Row::Remote(_)), _) => vec![space],
+                (_, Some(name)) if panel.branch() == Some(name) => {
+                    vec![("Enter", "every branch", enter), space]
+                }
+                (_, Some(_)) => vec![("Enter", "only its commits", enter), space],
+                _ => Vec::new(),
+            };
+            keys.extend([
+                ("n", new, Key::char('n')),
+                ("/", "filter", Key::char('/')),
+                ("Tab", "log", tab),
+                ("Esc", "close", esc),
+            ]);
+            keys
+        }
+        Pane::Log => vec![
+            ("Enter", "files", enter),
+            space,
+            ("/", "filter", Key::char('/')),
+            ("Tab", "next pane", tab),
+            ("t", "tag", Key::char('t')),
+            ("Esc", "close", esc),
+        ],
+        Pane::Files => {
+            let open = match panel.selected_row() {
+                Some(DisplayRow::File { .. }) => "side by side",
+                Some(DisplayRow::Folder { .. }) => "open or close",
+                None => "whole message",
+            };
+            vec![
+                ("Enter", open, enter),
+                space,
+                ("Tab", "diff", tab),
+                ("Esc", "log", esc),
+            ]
+        }
+        Pane::Diff if panel.selected_file().is_none() => vec![
+            ("j", "down", Key::char('j')),
+            ("k", "up", Key::char('k')),
+            ("Tab", "branches", tab),
+            ("Esc", "files", esc),
+        ],
+        Pane::Diff => vec![
+            ("j", "next", Key::char('j')),
+            ("k", "previous", Key::char('k')),
+            ("Enter", "side by side", enter),
+            ("Tab", "branches", tab),
+            ("Esc", "files", esc),
+        ],
+    };
+    keys.extend([
+        ("c", "commit", Key::char('c')),
+        ("u", "update", Key::char('u')),
+        ("p", "push", Key::char('p')),
+        ("f", "fetch", Key::char('f')),
+        ("P", "force push", Key::char('P')),
+        ("T", "push tags", Key::char('T')),
+    ]);
+    keys
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::git_panel::Divider;
-    use crate::popup::QueryInput;
-    use crate::testing::{commit_all, git_repository, git_repository_with_remote};
+    use crate::testing::{TempDir, commit_all, git_repository, git_repository_with_remote};
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
-
-    /// The panel is drawn on a screen this tall in these tests.
-    const HEIGHT: u16 = 12;
 
     /// The whole screen drawn `width` wide: its rows, and what the mouse can point at.
     fn drawn(panel: &GitPanel, width: u16, height: u16) -> (Vec<String>, Drawn) {
@@ -365,41 +636,103 @@ mod tests {
         (rows, drawn.unwrap())
     }
 
+    fn open(dir: &TempDir) -> GitPanel {
+        let mut panel = GitPanel::open(dir, None).unwrap();
+        panel.wait();
+        panel
+    }
+
+    fn has(rows: &[String], text: &str) {
+        assert!(
+            rows.iter().any(|row| row.contains(text)),
+            "{text} missing: {rows:#?}"
+        );
+    }
+
     #[test]
     fn the_branches_pane_notes_the_commits_to_send_without_the_remote_name() {
         let (dir, _) = git_repository_with_remote("panel-upstream");
         std::fs::write(dir.join("a.txt"), "1\n2\n3\n4\n").unwrap();
         commit_all(&dir, "one more");
-        let panel = GitPanel::open(&dir, None).unwrap();
-        let (rows, _) = drawn(&panel, 140, 40);
-        let counted: Vec<&String> = rows.iter().filter(|row| row.contains("↑1")).collect();
-        assert_eq!(
-            counted.len(),
-            1,
-            "the branch row notes the commits: {rows:?}"
-        );
-        assert!(
-            !counted[0].contains("origin/"),
-            "the name is cut here: {}",
-            counted[0]
-        );
+        let (rows, _) = drawn(&open(&dir), 140, 40);
+        let pane = rows.iter().map(|row| row.chars().take(31).collect());
+        let counted: Vec<String> = pane.filter(|row: &String| row.contains('↑')).collect();
+        assert_eq!(counted.len(), 1, "the branch's row: {rows:#?}");
+        assert!(counted[0].contains("↑1"), "{}", counted[0]);
+        assert!(!counted[0].contains("origin/"), "{}", counted[0]);
     }
 
     #[test]
-    fn the_panel_says_which_columns_a_drag_resizes() {
-        let dir = git_repository("panel-dividers", &[("a.txt", "1\n")]);
-        let panel = GitPanel::open(&dir, None).unwrap();
-        let (rows, drawn) = drawn(&panel, 140, HEIGHT);
-        let [left, right] = drawn.dividers;
-        assert_eq!(left.x, 31, "after the Branches pane");
-        assert_eq!(right.x, 94, "before the Details pane");
+    fn the_panel_shows_the_log_with_its_graph_and_the_commit_under_it() {
+        let dir = git_repository("git-panel-ui", &[("src/a.txt", "1\n")]);
+        crate::git::branch::new_branch(&dir, "topic", "main").unwrap();
+        std::fs::write(dir.join("src/a.txt"), "2\n").unwrap();
+        commit_all(&dir, "on topic");
+        crate::git::tag::create(&dir, "v1", "HEAD").unwrap();
+        crate::git::run(&dir, &["tag", "v2"]).unwrap();
+        crate::git::run(&dir, &["checkout", "-q", "main"]).unwrap();
+        let mut merge = vec!["-c", "user.name=t", "-c", "user.email=t@example.com"];
+        merge.extend(["-c", "commit.gpgsign=false", "merge", "-q", "--no-ff"]);
+        merge.extend(["-m", "merge topic\n\nIts whole story.", "topic"]);
+        crate::git::run(&dir, &merge).unwrap();
+        let mut panel = open(&dir);
+        let (rows, layout) = drawn(&panel, 150, 30);
+
+        assert!(rows[1].contains(" Git log   all branches"), "{}", rows[1]);
+        assert!(rows[1].contains(&format!("3 commits   on {BRANCH_ICON} main")));
+        // the graph, then short labels: more than two are counted
+        has(&rows, &format!("●─╮ {BRANCH_ICON} main  merge topic"));
+        has(&rows, &format!("│ ● {BRANCH_ICON} topic  {TAG_ICON} v"));
+        has(&rows, "+1  on topic");
+        has(&rows, "●─╯ start");
+        // the commit: its message, its files as a tree, the diff of the first
+        has(&rows, " merge topic");
+        has(&rows, " Its whole story.");
+        has(&rows, " 1 file  +1 -1");
+        has(&rows, "src");
+        let file = rows.iter().find(|row| row.contains("+1 -1 M")).unwrap();
+        assert!(file.contains("a.txt"), "{file}");
+        has(&rows, "a.txt  1 change");
+        has(&rows, "- 1");
+        has(&rows, "+ 2");
+        has(&rows, "Enter files  Space actions  / filter");
+        has(&rows, "u update  p push  f fetch");
+
+        // the mouse: a commit, a file, a line of the diff, a divider, a key
+        let target = |text: &str, x_after: u16| {
+            let y = rows.iter().rposition(|row| row.contains(text)).unwrap();
+            let byte = rows[y].find(text).unwrap();
+            let x = rows[y][..byte].chars().count() as u16 + x_after;
+            layout.target_at(Position::new(x, y as u16))
+        };
+        let row = |pane, line| Some(MouseTarget::GitRow { pane, line });
+        assert_eq!(target("on topic", 0), row(Pane::Log, 1));
+        assert_eq!(target("+1 -1 M", 0), row(Pane::Files, 2));
+        assert_eq!(target("+ 2", 0), row(Pane::Diff, 1));
+        assert_eq!(target("p push", 0), Some(MouseTarget::Key(Key::char('p'))));
+        let (_, line) = layout.dividers[1];
         assert_eq!(
-            (left.height, right.height),
-            (7, 7),
-            "the whole column can be grabbed"
+            layout.target_at(Position::new(line.x + 5, line.y)),
+            Some(MouseTarget::GitEdge {
+                divider: Divider::Commit,
+                at: line.y
+            })
         );
-        let row = |x: u16| rows[2].chars().nth(usize::from(x)).unwrap();
-        assert_eq!((row(31), row(94)), ('│', '│'));
+
+        // a filter counts what it finds, in place of the graph
+        panel.start_filter();
+        "topic".chars().for_each(|c| panel.type_char(c));
+        let (rows, _) = drawn(&panel, 150, 30);
+        assert!(rows[1].contains("/ topic"), "{}", rows[1]);
+        assert!(rows[1].contains("2 of 3 commits"), "{}", rows[1]);
+        has(&rows, "Enter keep the filter  Esc clear it");
+        // every size draws
+        for (width, height) in [(80, 24), (60, 12), (20, 6), (1, 1)] {
+            for _ in 0..4 {
+                drawn(&panel, width, height);
+                panel.next_pane();
+            }
+        }
     }
 
     #[test]
@@ -407,82 +740,40 @@ mod tests {
         let dir = git_repository("narrow-log", &[("a.txt", "1\n")]);
         std::fs::write(dir.join("a.txt"), "2\n").unwrap();
         commit_all(&dir, "a subject long enough to need most of the row");
-        let mut panel = GitPanel::open(&dir, None).unwrap();
-        let date = panel.shown().next().unwrap().0.date.clone();
-
-        panel.panes_area.set(Rect::new(1, 1, 138, 7));
-        panel.drag_divider(Divider::Left, 61);
-        panel.drag_divider(Divider::Right, 79);
-        let (rows, _) = drawn(&panel, 140, HEIGHT);
-        assert_eq!(panel.widths(), (60, 56), "the Log is left 20 columns");
-        assert!(rows[2].contains("a subject lo"), "{}", rows[2]);
-        assert!(
-            !rows[2].contains(&date),
-            "author and date step out: {}",
-            rows[2]
-        );
-
-        panel.panes_area.set(Rect::new(1, 1, 138, 7));
-        panel.drag_divider(Divider::Left, 11);
-        panel.drag_divider(Divider::Right, 128);
-        let (rows, _) = drawn(&panel, 140, HEIGHT);
-        assert!(rows[2].contains(&date), "they come back: {}", rows[2]);
+        let panel = open(&dir);
+        let age = panel.shown().next().unwrap().0.age.clone();
+        assert!(!age.is_empty());
+        let row = |width| {
+            let (rows, _) = drawn(&panel, width, 12);
+            rows.into_iter()
+                .find(|row| row.contains("a subject"))
+                .unwrap()
+        };
+        assert!(row(100).contains(&age), "{}", row(100));
+        assert!(!row(44).contains(&age), "{}", row(44));
+        assert!(row(44).contains("a subject long enough"), "{}", row(44));
     }
 
     #[test]
-    fn a_long_commit_message_continues_on_the_next_row() {
+    fn a_long_message_is_cut_by_the_files_and_whole_beside_their_sum() {
         let dir = git_repository("wrap-message", &[("a.txt", "1\n")]);
         std::fs::write(dir.join("a.txt"), "2\n").unwrap();
-        commit_all(&dir, &format!("{}tail", "word ".repeat(12)));
-        let panel = GitPanel::open(&dir, None).unwrap();
-        let (rows, _) = drawn(&panel, 140, HEIGHT);
-        assert!(
-            rows[4..].iter().any(|row| row.contains("tail")),
-            "the message is not cut at the pane's edge: {rows:?}"
-        );
-    }
-
-    #[test]
-    fn the_panel_shows_branches_the_log_with_its_graph_and_the_commit() {
-        let dir = git_repository("git-panel-ui", &[("a.txt", "1\n")]);
-        crate::git::branch::new_branch(&dir, "topic", "main").unwrap();
-        std::fs::write(dir.join("a.txt"), "2\n").unwrap();
-        commit_all(&dir, "on topic");
-        crate::git::run(&dir, &["checkout", "-q", "main"]).unwrap();
-        let identity = ["-c", "user.name=t", "-c", "user.email=t@example.com"];
-        let mut merge = identity.to_vec();
-        merge.extend(["-c", "commit.gpgsign=false", "merge", "-q", "--no-ff"]);
-        merge.extend(["-m", "merge topic", "topic"]);
-        crate::git::run(&dir, &merge).unwrap();
-        let panel = GitPanel::open(&dir, None).unwrap();
-
-        let (width, height) = (140, 12);
-        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
-        terminal
-            .draw(|frame| {
-                render(frame, &panel, frame.area());
-            })
-            .unwrap();
-        let screen = terminal.backend().buffer();
-        let row = |y: u16| crate::testing::screen_row(screen, y);
-        assert!(row(0).contains("Git Log"), "{}", row(0));
-        assert!(row(1).contains("Branches") && row(1).contains("1 file changed"));
-        assert!(row(2).contains("●─╮ main merge topic"), "{}", row(2));
-        assert!(row(3).contains("│ ● topic on topic"), "{}", row(3));
-        assert!(row(4).contains("●─╯ start"), "{}", row(4));
-        assert!(row(2).contains("a.txt"), "the merge's file");
-        assert!(row(height - 4).contains("u Update"), "{}", row(height - 4));
-        assert!(
-            row(height - 4).contains("Space branch/tag only"),
-            "{}",
-            row(height - 4)
-        );
-        assert!(
-            row(height - 4).contains("t Tag commit"),
-            "{}",
-            row(height - 4)
-        );
-        assert!(row(height - 4).contains("P Force"), "{}", row(height - 4));
+        let body: String = (0..20).map(|n| format!("line {n}\n")).collect();
+        commit_all(&dir, &format!("{}tail\n\n{body}", "word ".repeat(12)));
+        let mut panel = open(&dir);
+        let (rows, _) = drawn(&panel, 140, 40);
+        has(&rows, "tail");
+        has(&rows, " …");
+        has(&rows, "a.txt");
+        assert!(!rows.iter().any(|row| row.contains("line 19")), "{rows:#?}");
+        // up from the file, on the line that sums them up: all of it, scrolled with j
+        panel.next_pane();
+        panel.move_by(-1);
+        panel.next_pane();
+        panel.move_by(isize::MAX);
+        let (rows, _) = drawn(&panel, 140, 40);
+        has(&rows, " Message");
+        has(&rows, "line 19");
     }
 
     #[test]

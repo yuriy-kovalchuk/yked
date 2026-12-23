@@ -1,9 +1,10 @@
-//! Commits that are already made: taking the last one off its branch with its changes kept, and
-//! doing the opposite of any commit with a new one.
+//! Commits that are already made: taking the last one off its branch with its changes kept,
+//! doing the opposite of any commit with a new one, and making one again on this branch.
 
 use std::path::Path;
 
 use super::branch::{BranchError, conflicts_or};
+use super::merge::{Operation, abort, operation};
 use super::{head, revision, run};
 
 /// Takes the last commit off the current branch; its changes come back as uncommitted edits,
@@ -29,6 +30,25 @@ pub fn revert(root: &Path, picked: &str) -> Result<(), BranchError> {
     run(root, &["revert", "--no-commit", picked])
         .map(drop)
         .map_err(|error| conflicts_or(root, error))
+}
+
+/// Makes the commit `picked` again on the current branch, its author and message kept. It may
+/// stop at conflicts, as a merge does; one with nothing new here is refused.
+pub fn cherry_pick(root: &Path, picked: &str) -> Result<(), BranchError> {
+    revision(picked).map_err(BranchError::from_git)?;
+    let Err(error) = run(root, &["cherry-pick", picked]) else {
+        return Ok(());
+    };
+    let error = conflicts_or(root, error);
+    if !matches!(error, BranchError::Conflicts) && operation(root) == Operation::CherryPick {
+        // git waits for an empty commit to be made or dropped
+        abort(root).map_err(BranchError::Failed)?;
+        let short = &picked[..picked.len().min(8)];
+        return Err(BranchError::Failed(format!(
+            "The changes of '{short}' are on this branch already"
+        )));
+    }
+    Err(error)
 }
 
 /// Ends an applied revert without git committing it: git's own "Revert …" message, read before
@@ -129,6 +149,7 @@ mod tests {
         let added = added.trim().to_string();
         std::fs::write(dir.join("b.txt"), "b\n").unwrap();
         run(&dir, &["add", "b.txt"]).unwrap();
+        run(&dir, &["add", "b.txt"]).unwrap();
         commit_all(&dir, "and a file");
 
         revert(&dir, &added).unwrap();
@@ -173,5 +194,49 @@ mod tests {
         let dir = git_repository("revert-unknown", &[("a.txt", "1\n")]);
         let reason = revert(&dir, "-x").unwrap_err().to_string();
         assert!(reason.contains("starts with '-'"), "{reason}");
+    }
+
+    #[test]
+    fn a_commit_is_picked_onto_the_branch_once() {
+        let dir = git_repository("cherry-pick", &[("a.txt", "1\n")]);
+        crate::git::branch::new_branch(&dir, "other", "main").unwrap();
+        std::fs::write(dir.join("b.txt"), "b\n").unwrap();
+        run(&dir, &["add", "b.txt"]).unwrap();
+        commit_all(&dir, "add b");
+        let picked = head(&dir).unwrap();
+        run(&dir, &["checkout", "-q", "main"]).unwrap();
+        std::fs::write(dir.join("c.txt"), "c\n").unwrap();
+        run(&dir, &["add", "c.txt"]).unwrap();
+        commit_all(&dir, "add c");
+        cherry_pick(&dir, &picked).unwrap();
+        assert!(dir.join("b.txt").is_file() && dir.join("c.txt").is_file());
+        assert_eq!(crate::git::last_message(&dir).as_deref(), Some("add b"));
+        // again: nothing new, and git isn't left in the middle of it
+        let Err(BranchError::Failed(said)) = cherry_pick(&dir, &picked) else {
+            panic!("refused");
+        };
+        assert!(said.ends_with("are on this branch already"), "{said}");
+        assert_eq!(operation(&dir), Operation::Other);
+    }
+
+    #[test]
+    fn a_picked_commit_that_conflicts_is_finished_once_they_are_resolved() {
+        let dir = git_repository("cherry-conflict", &[("a.txt", "1\n")]);
+        crate::git::branch::new_branch(&dir, "other", "main").unwrap();
+        std::fs::write(dir.join("a.txt"), "theirs\n").unwrap();
+        commit_all(&dir, "their a");
+        let picked = head(&dir).unwrap();
+        run(&dir, &["checkout", "-q", "main"]).unwrap();
+        std::fs::write(dir.join("a.txt"), "ours\n").unwrap();
+        commit_all(&dir, "our a");
+        assert!(matches!(
+            cherry_pick(&dir, &picked),
+            Err(BranchError::Conflicts)
+        ));
+        assert_eq!(operation(&dir), Operation::CherryPick);
+        crate::git::merge::resolve(&dir, &dir.join("a.txt"), "both\n").unwrap();
+        crate::git::merge::continue_pick(&dir).unwrap();
+        assert_eq!(operation(&dir), Operation::Other);
+        assert_eq!(crate::git::last_message(&dir).as_deref(), Some("their a"));
     }
 }

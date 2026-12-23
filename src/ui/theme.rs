@@ -1,7 +1,7 @@
 //! The theme the screen draws with: the active palette, the highlight-name styles built from
-//! it, and the chrome styles every popup shares. Darcula until a setting says otherwise.
+//! it, and the chrome styles every popup shares. Graphite until a setting says otherwise.
 
-use std::sync::Mutex;
+use std::cell::Cell;
 
 use ratatui::style::{Color, Modifier, Style};
 
@@ -9,22 +9,25 @@ use crate::git::FileStatus;
 
 use super::palettes::{self, Palette};
 
-/// The theme set last; None draws with Darcula.
-static PALETTE: Mutex<Option<Palette>> = Mutex::new(None);
+thread_local! {
+    /// The theme set last; None draws with the default.
+    /// Only the thread that draws asks for it (and each test has its own).
+    static PALETTE: Cell<Option<Palette>> = const { Cell::new(None) };
+}
 
-/// The theme the screen draws with; Darcula until a setting says otherwise.
+/// The theme the screen draws with; Graphite until a setting says otherwise.
 pub fn active() -> Palette {
-    PALETTE.lock().unwrap().unwrap_or_else(palettes::darcula)
+    PALETTE.get().unwrap_or_else(palettes::standard)
 }
 
 /// Draw with `palette` from now on; startup and the settings panel call this.
 pub fn set(palette: Palette) {
-    *PALETTE.lock().unwrap() = Some(palette);
+    PALETTE.set(Some(palette));
 }
 
-/// The theme called `name`, or Darcula when there is no such theme.
-pub fn named_or_darcula(name: &str) -> Palette {
-    palettes::named(name).unwrap_or_else(palettes::darcula)
+/// The theme called `name`, or the default when there is no such theme.
+pub fn named_or_default(name: &str) -> Palette {
+    palettes::named(name).unwrap_or_else(palettes::standard)
 }
 
 /// What every cell starts as: the theme's text over its editor background. Nothing is left
@@ -176,7 +179,10 @@ pub fn style_for(name: &str) -> Style {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ui::palettes::darcula;
+
+    fn darcula() -> Palette {
+        palettes::named("darcula").unwrap()
+    }
 
     #[test]
     fn the_longest_prefix_wins() {
@@ -233,8 +239,8 @@ mod tests {
     }
 
     #[test]
-    fn an_unknown_theme_name_falls_back_to_darcula() {
-        assert_eq!(named_or_darcula("no such theme").name, "darcula");
-        assert_eq!(named_or_darcula("nord").name, "nord");
+    fn an_unknown_theme_name_falls_back_to_the_default() {
+        assert_eq!(named_or_default("no such theme").name, "graphite");
+        assert_eq!(named_or_default("nord").name, "nord");
     }
 }

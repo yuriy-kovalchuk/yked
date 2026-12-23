@@ -11,7 +11,7 @@ yked is a terminal code editor written in Rust, shipped as one binary.
   from **LazyVim** (Neovim with the LazyVim config). Where LazyVim and plain Neovim differ,
   LazyVim wins.
 - **IDE-style UI.** Project tree on the left, editor tabs on top, split windows, Search
-  Everywhere, Find/Replace in Files, Darcula colours, Nerd Font icons.
+  Everywhere, Find/Replace in Files, flat panels told apart by shade, Nerd Font icons.
 - **Syntax highlighting** with tree-sitter. Every language is a Cargo feature (`lang-*`).
 - **Targets:** macOS arm64, Linux x86_64 and arm64. No Windows, no x86_64 macOS.
 - Git through the installed `git`. Planned (see `PLAN.md`): LSP, DAP.
@@ -102,7 +102,7 @@ same change:**
      `:close<CR>`.
    - Describe the effect in plain words for someone who never used vim. Keep it short: a
      description longer than its column wraps onto more lines.
-   - **Every entry needs an example** (`Ctrl+X` in the help shows them;
+   - **Every entry needs an example** (the help shows the selected key's;
      `help::tests::every_entry_has_an_example` fails without one). `why` is one short line:
      when you would reach for the key.
      - Keys that change text or move the cursor: `.text(why, before, keys, after)`.
@@ -168,11 +168,12 @@ follows it).
 | `src/syntax/language.rs` | The language list (section 6.4). |
 | `grammars/`, `tools/grammars/` | Grammars yked compiles itself, their tables compressed (`docs/compressed-grammars.md`); `build.rs` compiles them, `src/syntax/grammars.rs` unpacks them. Never edit them by hand: change `grammars/grammars.toml` and run `make grammars`. |
 | `src/project.rs` | Project tree model; `FileFilter`, what the tree and searches leave out (`H` / `I`). |
-| `src/commit.rs` | Commit dialog model (ticks, message, Amend, commit); drawn as a popup by `src/ui/commit.rs`. Its message box (`src/message_box.rs`) is a small `Editor` with its own `Dispatcher`, borrowing the main editor's registers for each key. |
+| `src/change_tree.rs`, `src/diff_pane.rs` | What the Commit dialog and the Git panel share: changed files as a tree of folders, and a file's diff in one column with a cursor on its changes; drawn by the files of the same name in `src/ui/`. |
+| `src/commit.rs` | Commit dialog model (its three panes, ticks, line counts, message, Amend, commit); drawn as a popup by `src/ui/commit.rs`. Its message box (`src/message_box.rs`) is a small `Editor` with its own `Dispatcher`, borrowing the main editor's registers for each key. |
 | `src/branches.rs` | Git Branches popup model (list, a branch's actions, name prompt, confirmations); hands a `Request` to the session, which runs it with `src/git/branch.rs`; drawn by `src/ui/branches.rs`. |
 | `src/conflicts.rs`, `src/merge_view.rs` | Conflicts dialog and three-pane merge window models (with `src/git/merge.rs`: regions, versions, accept, resolve, continue / abort); drawn by `src/ui/conflicts.rs` and `src/ui/merge.rs`. |
-| `src/git_panel.rs` | Git panel model (Branches / Log / Files panes, filter, the selected commit's details; `reload` keeps the selection), with `src/git/log.rs` (log, a commit's files and texts) and `src/git/graph.rs` (lane graph); drawn by `src/ui/git.rs`. Open over the editor while it or what it opened (diff, Commit dialog, popup) has focus. |
-| `src/diff_view.rs` | Side-by-side diff viewer model (rows, scrolling, `]c` jumps); drawn by `src/ui/diff.rs`, which also holds `code_line` (code in syntax colours over a background) and the diff colours. |
+| `src/git_panel.rs` | Git panel model (Branches / Log / Files / Diff panes and where they go, filter, the selected commit's details, its line counts and diff read on another thread; `reload` keeps the selection), with `src/git/log.rs` (log, a commit's files and texts) and `src/git/graph.rs` (lane graph); drawn by `src/ui/git.rs`. Open over the editor while it or what it opened (diff, Commit dialog, popup) has focus. |
+| `src/diff_view.rs` | Side-by-side diff viewer model (rows, folds, scrolling, going from change to change); drawn by `src/ui/diff.rs`, which also holds `code_line` (code in syntax colours over a background) and the diff colours. |
 | `src/git/` | Git through the installed `git` command: `run` (how every command is built, and why), `GitWatch` (file watcher + worker thread), one file per operation. Tests use `testing::git_repository` and `testing::git_repository_with_remote` (a bare remote and a second clone). |
 | `src/graphics/` | Showing images in the terminal (the Markdown preview's pictures, kitty graphics protocol): `payload` (an image file's size and base64, cached), `protocol` (the escape sequences — the only place they are written), and the diff-based sync; the preview's image slots come from `src/ui/markdown.rs`. |
 | `src/search.rs`, `find_in_files.rs`, `popup.rs` | Search Everywhere, Find/Replace in Files, and the popup a query is typed in. |
@@ -190,8 +191,8 @@ follows it).
   Code in `editor.rs`, `edit.rs` and `operate.rs` only uses `self.doc` / `self.view`.
   To switch tabs or windows, only use the functions in `windows.rs` (`activate`,
   `switch_tab`, `focus_window_id`, ...); they keep this consistent. Never swap `doc` by hand.
-- **Modes:** `Mode::Normal, Insert, Replace, Command, Visual, VisualLine, VisualBlock`. Ten more are keymap layers
-  only: `OperatorPending` (keys after `d`, `c`, `y`), `ProjectTree`, `Popup`, `CommitFiles`, `CommitMessage`, `DiffView`, `MergeView`, `GitPanel`, `GitFilter`, `MarkdownPreview` (Normal mode on a tab showing its Markdown preview).
+- **Modes:** `Mode::Normal, Insert, Replace, Command, Visual, VisualLine, VisualBlock`. Eleven more are keymap layers
+  only: `OperatorPending` (keys after `d`, `c`, `y`), `ProjectTree`, `Popup`, `CommitFiles`, `CommitDiff`, `CommitMessage`, `DiffView`, `MergeView`, `GitPanel`, `GitFilter`, `MarkdownPreview` (Normal mode on a tab showing its Markdown preview).
 - **Clipboard:** the unnamed register is the system clipboard (LazyVim's `unnamedplus`).
 
 ## 6. Recipes
@@ -340,11 +341,11 @@ runtime.
 - Drawing code only reads state. The exceptions: `View.viewport` and `center_cursor`
   are `Cell`s that drawing updates to keep the cursor visible, and `Editor.windows_area`
   records where the windows were drawn, so `Ctrl+W +` resizes by screen cells.
-- Colours: Darcula palette. The styles every popup shares (background, border, hints, titles)
+- Colours: Graphite (`themes/graphite.toml`) by default. The styles every popup shares (background, border, hints, titles)
   and the theme's roles are in `src/ui/theme.rs` and `src/ui/palettes.rs`; a file's own colours
   are small functions of `theme::active()`. Draw a popup's
   box with `popup_frame` and place it with `popup_area` (`src/ui/mod.rs`); a typed field
-  with `input`.
+  with `render_field`, the keys along the bottom with `render_clickable_keys` (`src/ui/search.rs`).
 - A popup's typed query: implement `popup::QueryInput` (`edit_query`) and get typing,
   `<BS>`, `Ctrl+W` and `Ctrl+U` from it.
 - Counts in text: `text::counted(3, "file")` gives `3 files`; moving in a list:

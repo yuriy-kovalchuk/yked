@@ -12,15 +12,19 @@ use super::{icons, scrolled_to, selection_style, theme};
 use crate::git::{FileStatus, Status as GitStatus};
 use crate::project::{Entry, EntryKind, ProjectTree};
 
-/// Columns the tool window takes, separator included.
-fn header_style() -> Style {
+/// The project's name over the tree: bright while the tree has focus.
+fn header_style(has_focus: bool) -> Style {
+    let p = theme::active();
     Style::new()
-        .bg(theme::active().background)
+        .fg(if has_focus { p.link } else { p.text_dim })
         .add_modifier(Modifier::BOLD)
+}
+fn panel_style() -> Style {
+    Style::new().bg(theme::active().panel_background)
 }
 /// The selection while the editor has focus: still visible, but quieter.
 pub(super) fn unfocused_selection_style() -> Style {
-    Style::new().bg(theme::active().background)
+    Style::new().bg(theme::active().active_background)
 }
 pub(super) fn separator_style() -> Style {
     Style::new().fg(theme::active().border)
@@ -63,6 +67,19 @@ fn name_style(
     }
 }
 
+/// The letter at the end of a changed file's row.
+pub(super) fn status_letter(status: FileStatus) -> Option<char> {
+    match status {
+        FileStatus::Modified => Some('M'),
+        FileStatus::Renamed => Some('R'),
+        FileStatus::Added => Some('A'),
+        FileStatus::Deleted => Some('D'),
+        FileStatus::Untracked => Some('U'),
+        FileStatus::Conflict => Some('!'),
+        FileStatus::Ignored => None,
+    }
+}
+
 /// The tool window as drawn: its tree, and whether it has focus.
 #[derive(Clone, Copy)]
 pub struct ProjectPanel<'a> {
@@ -82,8 +99,10 @@ pub fn render(
     let [header_area, rows_area] =
         Layout::vertical([Constraint::Length(1), Constraint::Fill(1)]).areas(tree_area);
     let tree = panel.tree;
-    let title = format!(" Project: {}", tree.title());
-    frame.render_widget(Paragraph::new(title).style(header_style()), header_area);
+    frame.buffer_mut().set_style(area, panel_style());
+    let title = format!(" {}", tree.title());
+    let title = Paragraph::new(title).style(header_style(panel.has_focus));
+    frame.render_widget(title, header_area);
 
     let height = rows_area.height.into();
     let clipboard = tree.clipboard();
@@ -110,20 +129,32 @@ pub fn render(
                 EntryKind::File => ("  ", icons::for_file(&entry.name)),
             };
             let indent = format!(" {}{arrow}", "  ".repeat(entry.depth));
-            let name = format!(" {}", entry.name);
+            let status = git.and_then(|status| status.of(&entry.path));
+            let letter = status
+                .filter(|_| entry.kind == EntryKind::File)
+                .and_then(status_letter);
+            let mut name = format!(" {}", entry.name);
+            if letter.is_some() {
+                // a long name is cut, so the letter keeps its place
+                let room = width.saturating_sub(indent.chars().count() + 3);
+                name = name.chars().take(room).collect();
+            }
             // pad so a selected row is highlighted across the whole tool window
             let used = indent.chars().count() + 1 + name.chars().count();
-            let padding = " ".repeat(width.saturating_sub(used));
-            let name_style = name_style(
-                entry,
-                clipboard,
-                git.and_then(|status| status.of(&entry.path)),
-            );
+            let mut end = " ".repeat(width.saturating_sub(used));
+            if let Some(letter) = letter {
+                end.pop();
+                end.push(letter);
+            }
+            let name_style = name_style(entry, clipboard, status);
+            let end_style = status.map_or_else(Style::new, |status| {
+                Style::new().fg(theme::git_color(status))
+            });
             let line = Line::from(vec![
                 Span::raw(indent),
                 Span::styled(icon.0, Style::new().fg(icon.1)),
                 Span::styled(name, name_style),
-                Span::raw(padding),
+                Span::styled(end, end_style),
             ]);
             if row == tree.selected() {
                 line.patch_style(selection_style)
@@ -134,11 +165,13 @@ pub fn render(
         .collect();
     frame.render_widget(Paragraph::new(lines), rows_area);
 
-    let separator: Vec<Line> = (0..area.height).map(|_| Line::raw("│")).collect();
-    frame.render_widget(
-        Paragraph::new(separator).style(separator_style()),
-        separator_area,
-    );
+    // the panel's own shade ends it; a theme with one background for both gets a line
+    let p = theme::active();
+    if p.panel_background == p.editor_background {
+        let separator = vec![Line::raw("│"); area.height.into()];
+        let separator = Paragraph::new(separator).style(separator_style());
+        frame.render_widget(separator, separator_area);
+    }
     (rows_area, top)
 }
 
@@ -189,6 +222,30 @@ mod tests {
             name_style(&plain, Some((Path::new("/p/other.txt"), false)), None),
             Style::new()
         );
+    }
+
+    #[test]
+    fn a_long_changed_name_is_cut_so_its_letter_shows() {
+        let dir = crate::testing::TempDir::new("tree-letters");
+        let name = "a_very_long_file_name_that_does_not_fit_in_the_tree.txt";
+        std::fs::write(dir.join(name), "").unwrap();
+        let tree = ProjectTree::open(dir.path()).unwrap();
+        let status = GitStatus::parse(dir.path(), format!("? {name}\0").as_bytes());
+        let backend = ratatui::backend::TestBackend::new(24, 3);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        let panel = ProjectPanel {
+            tree: &tree,
+            has_focus: true,
+        };
+        terminal
+            .draw(|frame| {
+                render(frame, panel, Some(&status), frame.area());
+            })
+            .unwrap();
+        let row = crate::testing::screen_row(terminal.backend().buffer(), 1);
+        assert!(row.contains("a_very_long"), "{row}");
+        assert_eq!(row.trim_end().chars().count(), 23, "{row}");
+        assert!(row.trim_end().ends_with(" U"), "{row}");
     }
 
     #[test]

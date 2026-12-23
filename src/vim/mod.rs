@@ -44,11 +44,13 @@ pub enum Mode {
     OperatorPending,
     /// The keymap layer of the Project tool window, while it has focus.
     ProjectTree,
-    /// The keymap layer of the Search Everywhere and Find in Files popups: typed text goes
+    /// The keymap layer of the Search Everywhere and Replace in Files popups: typed text goes
     /// into the query.
     Popup,
     /// The keymap layer of the Commit tool window's file list.
     CommitFiles,
+    /// The keymap layer of the Commit window's diff.
+    CommitDiff,
     /// The keymap layer of the Commit tool window's message: typed text goes into it.
     CommitMessage,
     /// The keymap layer of the side-by-side diff viewer.
@@ -77,6 +79,7 @@ impl Mode {
             Mode::ProjectTree => "PROJECT",
             Mode::Popup => "SEARCH",
             Mode::CommitFiles => "COMMIT",
+            Mode::CommitDiff => "CHANGES",
             Mode::CommitMessage => "MESSAGE",
             Mode::DiffView => "DIFF",
             Mode::MergeView => "MERGE",
@@ -100,6 +103,7 @@ impl Mode {
                 | Mode::VisualBlock
                 | Mode::ProjectTree
                 | Mode::CommitFiles
+                | Mode::CommitDiff
                 | Mode::DiffView
                 | Mode::MergeView
                 | Mode::GitPanel

@@ -103,10 +103,10 @@ install: build
 	install -m 0755 $(BINARY) $(INSTALL_DIR)/yked
 	@echo "installed $(INSTALL_DIR)/yked (version $(VERSION)); make sure $(INSTALL_DIR) is on PATH; settings land in ~/.yked on the first run"
 
-# make uninstall PURGE=1 also removes ~/.yked (settings, themes, logs)
+# make uninstall PURGE=1 also removes ~/.yked (settings, undo history, crash recovery, recent files)
 uninstall:
 	rm -f $(INSTALL_DIR)/yked
-	@if [ -n "$(PURGE)" ]; then rm -rf "$${YKED_HOME:-$(HOME)/.yked}"; echo "removed $(INSTALL_DIR)/yked and ~/.yked"; else echo "removed $(INSTALL_DIR)/yked; settings and logs kept"; fi
+	@if [ -n "$(PURGE)" ]; then rm -rf "$${YKED_HOME:-$(HOME)/.yked}"; echo "removed $(INSTALL_DIR)/yked and ~/.yked"; else echo "removed $(INSTALL_DIR)/yked; ~/.yked kept (PURGE=1 removes it)"; fi
 
 # release cross-builds the binaries one tagged version ships as; zig links every target,
 # so it runs the same on a Mac and on Linux

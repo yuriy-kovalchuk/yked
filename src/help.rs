@@ -475,11 +475,11 @@ pub const SECTIONS: &[Section] = &[
             ),
             entry(
                 &["<Space>uW"],
-                "show spaces as faint dots and tabs as arrows (again: hide them)",
+                "show the spaces of an indent as faint dots and its tabs as arrows (again: hide them)",
             )
             .steps(
-                "spot trailing spaces, or tabs mixed with spaces in an indent",
-                "<Space>uW: every space shows as · and every tab as →; <Space>uW again hides them",
+                "see how deep a line is, or tabs mixed with spaces in an indent",
+                "<Space>uW: before a line's first character, a space shows as · and a tab as →; <Space>uW again hides them",
             ),
             entry(
                 &["<Space>us"],
@@ -2314,6 +2314,42 @@ pub const SECTIONS: &[Section] = &[
         ],
     },
     Section {
+        title: "Command palette",
+        modes: &[
+            Mode::Normal,
+            Mode::Visual,
+            Mode::VisualLine,
+            Mode::VisualBlock,
+            Mode::ProjectTree,
+            Mode::MarkdownPreview,
+            Mode::Popup,
+        ],
+        intro: &[
+            "The toggles, git, files, searches, windows and themes in one list, each found by its",
+            "name or what others call it, with its own keys beside it. What you ran last comes",
+            "first; what can't run now is left out. Many terminals send Ctrl+Shift+P as Ctrl+P, and",
+            "some keep it for themselves; Ctrl+P and <Space>sC work in all of them.",
+        ],
+        entries: &[
+            entry(
+                &["Ctrl+P", "Ctrl+Shift+P", "<Space>sC"],
+                "open the command palette",
+            )
+            .steps(
+                "do something whose key you don't remember",
+                "Ctrl+P, type pull, <CR>: Update Project runs",
+            ),
+            entry(
+                &["<CR>"],
+                "run the selected command; a toggle flips and the list stays open",
+            )
+            .steps(
+                "set a few toggles in one go",
+                "Ctrl+P, type show, <CR> flips the selected one; <Down> <CR> the next; <Esc> closes",
+            ),
+        ],
+    },
+    Section {
         title: "Search Everywhere",
         modes: &[Mode::Popup, Mode::Normal, Mode::ProjectTree, Mode::MarkdownPreview],
         intro: &[
@@ -2487,6 +2523,14 @@ pub const SECTIONS: &[Section] = &[
                     "save the file",
                     ":w<CR> writes it and says how many lines",
                 ),
+            entry(
+                &[":w!"],
+                "save over what another program changed in the file (:w refuses then)",
+            )
+            .steps(
+                "keep your version when a file also changed outside yked",
+                ":w<CR> says the file changed on disk; :w!<CR> writes yours, :e!<CR> takes the other",
+            ),
             entry(
                 &[":w {path}"],
                 "write a copy to {path} (:w! over an existing file); a new file takes the name",

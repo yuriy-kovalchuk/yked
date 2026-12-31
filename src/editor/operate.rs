@@ -1,12 +1,12 @@
 //! Operators, `p`/`P` and Visual-mode selection handling.
 
 use super::edit::swap_case;
-use super::{Editor, Flash};
+use super::{Editor, Flash, position_after};
 use crate::action::PutStyle;
 use crate::text::{Cursor, Position};
 use crate::vim::register::Register;
 use crate::vim::{
-    Mode, Motion, MotionContext, Operator, Range, TextObject, first_non_blank, indent,
+    Mode, Motion, MotionContext, Operator, Range, TextObject, first_non_blank, indent, last_col,
 };
 
 impl Editor {
@@ -107,7 +107,11 @@ impl Editor {
         if let Operator::Indent | Operator::Outdent = operator {
             // LazyVim maps Visual `>`/`<` to `>gv`/`<gv`, so the selection stays for another shift
             self.mode = mode;
-            self.view.anchor = anchor;
+            // kept on its line, which `<` made shorter
+            let col = anchor
+                .col
+                .min(last_col(&self.doc.buffer, anchor.line, mode));
+            self.view.anchor = Position::new(anchor.line, col);
             self.place_cursor(cursor);
         }
     }
@@ -281,10 +285,8 @@ impl Editor {
         } else {
             let at = self.put_chars(&text, before);
             if style == PutStyle::CursorAfter {
-                let end = self.doc.buffer.char_index(at) + text.chars().count();
-                let end = self.doc.buffer.position_of(end);
                 // the cursor may stand just past the line's end, as in vim
-                self.view.cursor = Cursor::at(end);
+                self.view.cursor = Cursor::at(position_after(at, &text));
             }
         }
     }
@@ -557,6 +559,19 @@ impl Editor {
             return;
         };
         let replaced = self.content_of(range);
+        // undo brings the cursor back to where the selection began, as in vim
+        if !self.doc.buffer.has_uncommitted_edits() {
+            let cursor = self.view.cursor.pos;
+            self.view.change_start = match range {
+                Range::Chars { start, .. } => start,
+                Range::Lines { .. } if cursor.line < self.view.anchor.line => cursor,
+                Range::Lines { first, .. } => Position::new(first, 0),
+                Range::Block { first, .. } => match range.on_line(&self.doc.buffer, first) {
+                    Range::Chars { start, .. } => start,
+                    _ => Position::new(first, 0),
+                },
+            };
+        }
         self.mode = Mode::Normal;
         match range {
             Range::Chars { start, end } => {
@@ -576,8 +591,16 @@ impl Editor {
                 } else {
                     format!("{text}\n")
                 };
+                let is_every_line = first == 0 && last == self.doc.buffer.last_line();
                 self.remove_lines(first, last);
-                self.insert_lines(first, &lines);
+                if is_every_line {
+                    // the empty line left is no line of the text: the new ones take its place
+                    let body = lines.strip_suffix('\n').unwrap_or(&lines);
+                    self.doc.buffer.insert(Position::new(0, 0), body);
+                    self.place_cursor(Position::new(0, first_non_blank(&self.doc.buffer, 0)));
+                } else {
+                    self.insert_lines(first, &lines);
+                }
             }
             Range::Block { first, last, .. } => {
                 self.delete_block(range, first, last);
@@ -608,8 +631,48 @@ fn range_start(range: Range, chars_start: Position) -> Position {
 
 #[cfg(test)]
 mod tests {
-    use crate::testing::{assert_normal, type_keys};
+    use crate::testing::{assert_normal, editor_after, type_keys};
+    use crate::text::Buffer;
     use crate::vim::Mode;
+
+    #[test]
+    fn undoing_a_put_over_a_selection_goes_back_to_its_start() {
+        // where Neovim leaves the cursor
+        let start = "|abc def\nghi jkl\nmno pqr";
+        let (abc, ghi) = ("abc def\n", "ghi jkl\nmno pqr");
+        for (keys, expected) in [
+            ("yyVGpu", start.to_string()),
+            ("yyjllVpu", format!("{abc}|{ghi}")),
+            ("yyjllVhpu", format!("{abc}|{ghi}")),
+            ("yyjllVjpu", format!("{abc}|{ghi}")),
+            ("yyjllVjopu", format!("{abc}gh|i jkl\nmno pqr")),
+            ("yyjllVkpu", format!("ab|c def\n{ghi}")),
+            ("yyjllVkPu", format!("ab|c def\n{ghi}")),
+            ("yiwwvjpu", format!("abc |def\n{ghi}")),
+            ("yiwjwvbpu", format!("{abc}|{ghi}")),
+            ("yyjllvkpu", format!("ab|c def\n{ghi}")),
+            ("yiwjll<C-v>jhpu", format!("{abc}g|hi jkl\nmno pqr")),
+            ("yyjll<C-v>khpu", format!("a|bc def\n{ghi}")),
+        ] {
+            assert_normal(&[(start, keys, &expected)]);
+        }
+    }
+
+    #[test]
+    fn putting_over_every_line_leaves_no_empty_one() {
+        assert_normal(&[
+            ("|a\nb", "yyVGp", "|a"),
+            ("|a\nb", "yyVGP", "|a"),
+            ("|  a\nb", "yyVG2p", "  |a\n  a"),
+            ("|a\nb\nc", "yjVGp", "|a\nb"),
+            ("|ab\nc", "ylVGp", "|a"),
+            ("a\n|", "yykVGp", "|"),
+            // not every line
+            ("|a\nb", "yyjVp", "a\n|a"),
+        ]);
+        let undone = editor_after(Buffer::from_text("a\nb"), "yyVGpu");
+        assert_eq!(undone.buffer().text(), "a\nb");
+    }
 
     #[test]
     fn case_operators_take_a_motion_a_text_object_or_lines() {
@@ -852,5 +915,12 @@ mod tests {
             ("|ab\ncd", "Vvd", "|b\ncd"),
             ("|a\nb", "yyjVp", "a\n|a"),
         ]);
+    }
+
+    #[test]
+    fn shifting_a_selection_left_keeps_its_start_on_the_text() {
+        let buffer = Buffer::from_text("        a\nb");
+        let editor = editor_after(buffer, "$vj<lt><lt><lt><lt>d");
+        assert_eq!(editor.buffer().text(), "");
     }
 }

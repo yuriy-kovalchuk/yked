@@ -83,7 +83,9 @@ impl std::fmt::Display for BranchError {
 impl BranchError {
     pub(crate) fn from_git(error: std::io::Error) -> Self {
         let message = error.to_string();
-        if message.contains("would be overwritten") {
+        if let Some(files) = untracked_in_the_way(&message) {
+            BranchError::Failed(format!("untracked files are in the way: {files}"))
+        } else if message.contains("would be overwritten") {
             BranchError::LocalChanges
         } else if message.contains("not fully merged") {
             BranchError::NotMerged
@@ -91,6 +93,17 @@ impl BranchError {
             BranchError::Failed(first_line(&message))
         }
     }
+}
+
+/// The untracked files git says it would overwrite, when they are all that is in the way:
+/// stashing leaves them where they are, so it can't help.
+fn untracked_in_the_way(message: &str) -> Option<String> {
+    if message.contains("local changes") {
+        return None;
+    }
+    let (_, files) = message.split_once("untracked working tree files would be overwritten")?;
+    let files = files.lines().filter_map(|line| line.strip_prefix('\t'));
+    Some(files.collect::<Vec<_>>().join(", "))
 }
 
 type Done = Result<(), BranchError>;
@@ -236,11 +249,19 @@ pub fn checkout(root: &Path, branch: &Branch) -> Done {
 /// Smart Checkout: local changes are put away, the branch checked out, and the
 /// changes brought back. Bringing them back can stop at conflicts.
 pub fn smart_checkout(root: &Path, branch: &Branch) -> Done {
-    run(root, &["stash", "push", "-m", "yked: Smart Checkout"]).map_err(BranchError::from_git)?;
-    if let Err(error) = checkout(root, branch) {
+    let is_stashed = super::stash(root, "yked: Smart Checkout").map_err(BranchError::from_git)?;
+    let checked_out = checkout(root, branch);
+    if !is_stashed {
+        return checked_out;
+    }
+    if let Err(error) = checked_out {
         // the checkout failed after all: the changes go back where they were
-        let _ = run(root, &["stash", "pop"]);
-        return Err(error);
+        return Err(match run(root, &["stash", "pop"]) {
+            Ok(_) => error,
+            Err(_) => BranchError::Failed(format!(
+                "{error} (your local changes are kept in the stash)"
+            )),
+        });
     }
     run(root, &["stash", "pop"])
         .map(drop)
@@ -445,6 +466,31 @@ mod tests {
             std::fs::read_to_string(dir.join("b.txt")).unwrap(),
             "other\n"
         );
+    }
+
+    #[test]
+    fn smart_checkout_with_nothing_to_stash_leaves_an_older_stash_alone() {
+        let dir = git_repository("smart-older-stash", &[("a.txt", "a\n")]);
+        new_branch(&dir, "other", "main").unwrap();
+        std::fs::write(dir.join("new.txt"), "theirs\n").unwrap();
+        run(&dir, &["add", "new.txt"]).unwrap();
+        commit_all(&dir, "other's file");
+        checkout(&dir, &local(&dir, "main")).unwrap();
+        std::fs::write(dir.join("a.txt"), "put away long ago\n").unwrap();
+        run(&dir, &["stash", "push", "-m", "older"]).unwrap();
+        // no change git would stash: the file in the way is untracked
+        std::fs::write(dir.join("new.txt"), "mine\n").unwrap();
+
+        let other = local(&dir, "other");
+        let in_the_way = BranchError::Failed("untracked files are in the way: new.txt".into());
+        // Smart Checkout can't help with it, so it is not offered
+        assert_eq!(checkout(&dir, &other), Err(in_the_way.clone()));
+        assert_eq!(smart_checkout(&dir, &other), Err(in_the_way));
+        let text = |name: &str| std::fs::read_to_string(dir.join(name)).unwrap();
+        assert_eq!(text("a.txt"), "a\n");
+        assert_eq!(text("new.txt"), "mine\n");
+        let stashes = run(&dir, &["stash", "list"]).unwrap();
+        assert!(String::from_utf8_lossy(&stashes).contains("older"));
     }
 
     #[test]

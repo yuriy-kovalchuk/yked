@@ -423,7 +423,7 @@ pub enum Action {
     },
     /// `<C-w>=`: every window the same size again.
     EqualizeWindows,
-    /// `<leader>uW`: spaces and tabs shown as `·` and `→`, or hidden again.
+    /// `<leader>uW`: an indent's spaces and tabs shown as `·` and `→`, or hidden again.
     ToggleWhitespace,
     /// `<leader>uL`: line numbers relative to the cursor's line, or counted from the top.
     ToggleRelativeNumbers,
@@ -542,6 +542,8 @@ pub enum Action {
     ResumeSearch,
     /// `<Space>sc`: the `:` commands run before, to run one again.
     OpenCommandHistory,
+    /// `Ctrl+P`, `Ctrl+Shift+P` / `<Space>sC`: the command palette.
+    OpenPalette,
     /// `q{reg}`: the keys typed from now until `q` go into the register (the session
     /// records them).
     RecordMacro(char),

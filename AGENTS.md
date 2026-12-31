@@ -179,6 +179,7 @@ follows it).
 | `src/search.rs`, `find_in_files.rs`, `popup.rs` | Search Everywhere, Find/Replace in Files, and the popup a query is typed in. |
 | `src/blame_card.rs` | The card about one line (`<Space>ghb`), filled from `src/git/blame.rs`, which the session reads in the background (`BlameRead`); drawn by `src/ui/blame.rs`, with the blame column. |
 | `src/prompt_history.rs`, `command_picker.rs` | The `:` line's and the search prompt's history (`<Up>` / `<Down>`), and `<Space>sc`'s list of earlier commands (drawn by `src/ui/command_picker.rs`); `theme_picker.rs` is the theme picker the settings panel's theme row opens (drawn by `src/ui/theme_picker.rs`). |
+| `src/palette.rs` | The command palette (`Ctrl+P`): `ENTRIES`, what it lists (add a new action worth finding by name there); the session runs them; drawn by `src/ui/palette.rs`. |
 | `src/file_dialog.rs` | The Project tree's New / Rename / Delete dialogs (a `Popup`) and carrying them out on disk; drawn by `src/ui/file_dialog.rs`. |
 | `src/settings.rs`, `settings_panel.rs` | The settings (`<Space>us` / `:settings`): the view toggles and the theme, kept in the project's `.yked/settings` under a global `~/.yked/settings`, and the panel's list and selection; drawn by `src/ui/settings.rs`. |
 | `src/which_key.rs` | The leader's guide (which-key): short names for leader keys and groups (`LABELS`, `GROUPS`; name a new leader key there), the keys that can follow; drawn by `src/ui/which_key.rs`. |

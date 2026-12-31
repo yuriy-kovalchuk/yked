@@ -416,7 +416,7 @@ impl Editor {
         if let Some(range) = self.selection() {
             self.mode = Mode::Normal;
             self.map_chars(range, |c| {
-                if c == '\n' {
+                if matches!(c, '\n' | '\r') {
                     c.to_string()
                 } else {
                     ch.to_string()

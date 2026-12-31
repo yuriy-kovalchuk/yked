@@ -162,6 +162,17 @@ impl Document {
         self.syntax = load_syntax(&self.buffer).0;
     }
 
+    /// Writes the file; one that another program changed since it was read only with `force`.
+    pub(super) fn save(&mut self, force: bool) -> std::io::Result<()> {
+        if !force && self.buffer.is_changed_outside() {
+            return Err(std::io::Error::other(format!(
+                "\"{}\" changed on disk since it was read (:w! writes over it, :e! reads it again)",
+                self.name()
+            )));
+        }
+        self.buffer.save()
+    }
+
     /// The lines folds can cover, outer ones first: by the syntax tree, or else by indent (a
     /// line and the more indented lines after it).
     pub(super) fn fold_ranges(&self) -> Vec<(usize, usize)> {

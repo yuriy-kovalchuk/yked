@@ -17,20 +17,32 @@ impl Editor {
     /// Keeps the text of changed buffers under `folder` between runs (crash recovery).
     pub fn with_recovery_folder(mut self, folder: PathBuf) -> Self {
         self.recovery = Some(Recovery::new(folder));
+        // the files open already, as the first one named on the command line
+        let offers = self
+            .documents()
+            .filter_map(|(_, doc)| self.recovery_offer_for(&doc.buffer))
+            .collect();
+        self.recovery_offers = offers;
         self
     }
 
-    /// Whether a file with kept unsaved text waits for the answer to loading it.
+    /// Whether the active file has kept unsaved text and waits for the answer to loading it.
     pub fn is_offering_recovery(&self) -> bool {
-        self.recovery_offer.is_some()
+        self.offer_index().is_some()
+    }
+
+    fn offer_index(&self) -> Option<usize> {
+        let path = self.doc.buffer.path()?;
+        self.recovery_offers.iter().position(|offer| offer == path)
     }
 
     /// The answer to the offer: `Some(true)` loads the kept text as one change (`u` takes
     /// it back), `Some(false)` drops it, `None` (any other key) leaves both alone.
     pub fn answer_recovery(&mut self, answer: Option<bool>) {
-        let Some(path) = self.recovery_offer.take() else {
+        let Some(index) = self.offer_index() else {
             return;
         };
+        let path = self.recovery_offers.remove(index);
         match answer {
             Some(true) => {
                 if let Some(text) = self
@@ -71,23 +83,34 @@ impl Editor {
         self.view.cursor = Cursor::at(Position::new(0, 0));
     }
 
-    /// Keeps the changed buffer's text, and drops the kept text of a buffer this editor
-    /// changed and is clean again (saved or undone back). A file kept by an earlier session
-    /// is left alone until this one changes it. Called at the end of every `apply`.
+    /// Keeps the changed buffer's text, and drops the kept text of files this editor changed
+    /// that have no unsaved changes any more: saved, undone back, closed, or dropped by
+    /// quitting. A file kept by an earlier session is left alone until this one changes it.
+    /// Called at the end of every `apply`.
     pub(super) fn note_recovery(&mut self) {
+        let is_unsaved = |path: &PathBuf| {
+            !self.should_quit
+                && self
+                    .documents()
+                    .any(|(_, doc)| doc.buffer.path() == Some(path) && doc.buffer.is_dirty())
+        };
+        let (kept, done) = self.kept.iter().cloned().partition(is_unsaved);
+        self.kept = kept;
         let Some(recovery) = &mut self.recovery else {
             return;
         };
-        let Some(path) = self.doc.buffer.path() else {
+        let done: Vec<PathBuf> = done;
+        for path in &done {
+            recovery.clear(path);
+        }
+        if self.should_quit || !self.doc.buffer.is_dirty() {
             return;
-        };
-        let path = path.to_path_buf();
-        if self.doc.buffer.is_dirty() {
-            recovery.store(&path, &self.doc.buffer.text());
-            self.last_kept = Some(path);
-        } else if self.last_kept.as_ref() == Some(&path) {
-            recovery.clear(&path);
-            self.last_kept = None;
+        }
+        if let Some(path) = self.doc.buffer.path() {
+            recovery.store(path, &self.doc.buffer.text());
+            if !self.kept.iter().any(|kept| kept == path) {
+                self.kept.push(path.to_path_buf());
+            }
         }
     }
 
@@ -201,5 +224,56 @@ mod tests {
         editor.apply(&Action::SetMode(Mode::Normal));
         editor.apply(&Action::Undo);
         assert!(!kept.has(&file));
+    }
+
+    #[test]
+    fn the_first_file_asks_for_its_kept_text() {
+        let dir = TempDir::new("recovery-first");
+        let (_, file, _) = offering(&dir);
+        let mut editor = Editor::for_test(Buffer::open(&file).unwrap())
+            .with_recovery_folder(dir.path().join("kept"));
+        assert_eq!(editor.status(), Some(OFFER));
+        editor.apply(&Action::RecoveryAnswer(Some(true)));
+        assert_eq!(editor.buffer().text(), "kept text");
+    }
+
+    #[test]
+    fn kept_text_is_only_asked_for_and_loaded_in_its_own_file() {
+        let dir = TempDir::new("recovery-two-files");
+        let (_, file, _) = offering(&dir);
+        let other = dir.path().join("other.txt");
+        std::fs::write(&other, "other\n").unwrap();
+        // as `yked other.txt a.txt` opens them
+        let mut editor = Editor::for_test(Buffer::open(&other).unwrap())
+            .with_recovery_folder(dir.path().join("kept"));
+        editor.open(Buffer::open(&file).unwrap());
+        editor.switch_tab(0);
+        assert!(!editor.is_offering_recovery());
+        assert_ne!(editor.status(), Some(OFFER));
+        editor.apply(&Action::RecoveryAnswer(Some(true)));
+        assert_eq!(editor.buffer().text(), "other");
+
+        editor.switch_tab(1);
+        assert_eq!(editor.status(), Some(OFFER));
+        editor.apply(&Action::RecoveryAnswer(Some(true)));
+        assert_eq!(editor.buffer().text(), "kept text");
+    }
+
+    #[test]
+    fn saved_or_dropped_changes_are_not_asked_for_again() {
+        for keys in [
+            ":wq<CR>", "ZZ", ":q!<CR>", ":qa!<CR>", ":wqa<CR>", ":e!<CR>",
+        ] {
+            let dir = TempDir::new("recovery-left-over");
+            let file = dir.path().join("a.txt");
+            std::fs::write(&file, "a\n").unwrap();
+            let mut editor = Editor::for_test(Buffer::open(&file).unwrap())
+                .with_recovery_folder(dir.path().join("kept"));
+            let kept = Recovery::new(dir.path().join("kept"));
+            editor = crate::testing::typed_into(editor, "x");
+            assert!(kept.has(&file), "{keys}");
+            editor = crate::testing::typed_into(editor, keys);
+            assert!(!kept.has(&file), "{keys}");
+        }
     }
 }

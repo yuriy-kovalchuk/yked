@@ -24,7 +24,7 @@ const GROUPS: [(&str, &str); 8] = [
 ];
 
 /// Short names for what each leader and window sequence does (the help says more).
-const LABELS: [(&str, &str); 64] = [
+const LABELS: [(&str, &str); 65] = [
     ("<Space><Space>", "Search Everywhere"),
     ("<Space>/", "Find in Files"),
     ("<Space>-", "Split Below"),
@@ -55,6 +55,7 @@ const LABELS: [(&str, &str); 64] = [
     ("<Space>ghp", "Preview Change"),
     ("<Space>sb", "Lines in File"),
     ("<Space>sc", "Command History"),
+    ("<Space>sC", "Command Palette"),
     ("<Space>sg", "Find in Files"),
     ("<Space>sk", "Keys (help)"),
     ("<Space>sr", "Replace in Files"),

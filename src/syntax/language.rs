@@ -28,6 +28,9 @@ pub struct Language {
     pub comment: &'static str,
 }
 
+/// The Helm language's name.
+pub(super) const HELM: &str = "Helm";
+
 impl Language {
     /// The language for a file, by its whole name first, then by its extension.
     pub fn for_path(path: &Path) -> Option<Language> {
@@ -40,6 +43,11 @@ impl Language {
             {
                 return Some(*language);
             }
+        }
+        if is_helm_template(path)
+            && let Some(helm) = languages.iter().find(|language| language.name == HELM)
+        {
+            return Some(*helm);
         }
         let extension = path.extension()?.to_str()?;
         languages
@@ -703,6 +711,22 @@ pub fn all() -> Vec<Language> {
             later_rules_win: true,
             comment: "{{/* %s */}}",
         },
+        // a chart's templates: YAML around Go templates (`is_helm_template`)
+        #[cfg(feature = "lang-gotmpl")]
+        Language {
+            name: HELM,
+            aliases: &[],
+            extensions: &[],
+            names: &[],
+            grammar: super::grammars::helm,
+            highlights: &[
+                include_str!("../../grammars/gotmpl/queries/gotmpl/highlights.scm"),
+                include_str!("../../grammars/gotmpl/queries/helm/highlights.scm"),
+            ],
+            injections: include_str!("../../grammars/gotmpl/queries/helm/injections.scm"),
+            later_rules_win: true,
+            comment: "{{/* %s */}}",
+        },
         #[cfg(feature = "lang-jinja")]
         Language {
             name: "Jinja",
@@ -971,12 +995,59 @@ pub fn all() -> Vec<Language> {
     .into()
 }
 
+/// Whether `path` is a template of a Helm chart (a file in the `templates` folder beside a
+/// `Chart.yaml`) or a helmfile, as LazyVim's Helm extra tells them; the `Chart.yaml` keeps
+/// other tools' `templates` folders out.
+fn is_helm_template(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    let ends_with = |endings: &[&str]| endings.iter().any(|ending| name.ends_with(ending));
+    if name.starts_with("helmfile") {
+        return ends_with(&[".yaml", ".yml", ".yaml.gotmpl", ".yml.gotmpl"]);
+    }
+    if !ends_with(&[".yaml", ".yml", ".tpl", ".txt"]) {
+        return false;
+    }
+    // a file opened by a relative path may be in a chart above the current folder
+    let path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    path.ancestors()
+        .skip(1)
+        .filter(|folder| folder.ends_with("templates"))
+        .any(|folder| folder.with_file_name("Chart.yaml").is_file())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn named(path: &str) -> Option<&'static str> {
         Language::for_path(Path::new(path)).map(|language| language.name)
+    }
+
+    #[test]
+    #[cfg(all(feature = "lang-gotmpl", feature = "lang-yaml"))]
+    fn a_charts_templates_are_helm() {
+        let dir = crate::testing::TempDir::new("helm-chart");
+        std::fs::create_dir_all(dir.join("app/templates/tests")).unwrap();
+        std::fs::write(dir.join("app/Chart.yaml"), "name: app\n").unwrap();
+        let of = |name: &str| named(dir.join(name).to_str().unwrap());
+        for name in [
+            "pvc.yaml",
+            "a.yml",
+            "_helpers.tpl",
+            "NOTES.txt",
+            "tests/a.yaml",
+        ] {
+            assert_eq!(of(&format!("app/templates/{name}")), Some("Helm"), "{name}");
+        }
+        assert_eq!(of("app/values.yaml"), Some("YAML"));
+        assert_eq!(of("app/templates/a.json"), named("a.json"));
+        // another tool's templates
+        assert_eq!(of("other/templates/a.yaml"), Some("YAML"));
+        assert_eq!(of("other/templates/a.txt"), None);
+        assert_eq!(named("helmfile.yaml"), Some("Helm"));
+        assert_eq!(named("helmfile.d.yaml.gotmpl"), Some("Helm"));
     }
 
     #[test]

@@ -7,6 +7,61 @@ refuses a tag with no section or an empty one rather than publishing notes nobod
 
 ## [Unreleased]
 
+### Added
+
+- **Command palette** (`Ctrl+P`, `Ctrl+Shift+P` where the terminal passes it on, or `<Space>sC`):
+  toggles, git, files, searches, windows and themes in one list to search, each with its keys.
+  The ones run last come first; Force Push, Undo last commit and Roll back file ask first.
+- **Helm templates in colour**: files in a chart's `templates` folder (beside its `Chart.yaml`)
+  and helmfiles are YAML around Go templates, each part in its own colours. `gc` comments with
+  `{{/* */}}` there.
+
+### Changed
+
+- **Lines are numbered from the top** unless you turn on relative numbers (`<Space>uL`, or the
+  settings panel); a project that already keeps that setting is left as it is.
+- **Show whitespace** marks only a line's indent, not the spaces between words or after them.
+- **A smaller binary**: 1.7 MB less (10%), built for size except for the libraries that do the
+  work of each key, search and highlight.
+- **`:w` refuses to write over a file another program changed** since yked read it, and says so:
+  `:w!` writes it anyway, `:e!` reads it again. `:wa`, `:wq`, `:x` and `Ctrl+S` do the same.
+
+### Fixed
+
+- **Lost work**
+  - Rolling back or committing a file named like `[id].tsx` no longer takes `i.tsx` along: git is
+    told that names are no patterns.
+  - Copying a folder and pasting it with that folder selected is refused, instead of copying it
+    into itself hundreds of times.
+  - Unsaved text kept from a crash is offered for the first file on the command line too, is only
+    loaded into its own file, and is dropped once the file is saved, closed or its changes are
+    dropped. Files of the same relative name in two projects no longer share it.
+  - Replace in Files reaches every line of a tab with unsaved changes, and counts what it
+    replaced.
+  - Text typed into a file with no bytes is saved with a final newline, as in a new file.
+  - Lines added to a file with Windows line endings (`\r\n`) end like its others.
+  - Smart Checkout and Update Project no longer bring back an older stash when there was nothing
+    to put away. An untracked file in the way of a checkout is named.
+  - An Update Project that fails brings your local changes back, or says they are in the stash.
+  - A file with conflict markers left in it is not committed.
+  - A file deleted by another program keeps its text in its tab, instead of turning empty.
+- **Crashes**
+  - `:m` and `:t` to a line past the end say `E16: Invalid range`.
+  - `:e!`, or a reload from disk, that leaves the file shorter than where the cursor was.
+  - `<BS>` at the start of a line in a block insert (`Ctrl+V I`).
+  - `<` on a Visual selection that starts in the indent it takes away.
+  - Replace in Files in an open file that became shorter or longer on disk.
+  - A long code line with an emoji like ⚠️ in the Markdown preview.
+  - The diff of a file with a carriage return inside a line.
+  - An image on screen that changes its size on disk; it could also stay or vanish.
+- **Putting text**
+  - `p` over a selection of every line (`ggVGp`) no longer leaves an empty line at the end.
+  - Undoing a `p` over a selection brings the cursor back to where the selection began.
+- **Out of date on screen**
+  - Open files outside a git repository are read again when another program changes them.
+  - The project tree keeps following an open folder that was deleted and made again.
+  - Commits made in another terminal show in a git worktree and a submodule too.
+
 ## [0.1.0-alpha.5] - 2026-12-23
 
 ### Added

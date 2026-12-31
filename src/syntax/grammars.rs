@@ -396,6 +396,14 @@ grammar!(
     yked_tables_gotmpl_count
 );
 grammar!(
+    "lang-gotmpl",
+    helm,
+    "gotmpl/dialects/helm/src",
+    tree_sitter_helm,
+    yked_tables_helm,
+    yked_tables_helm_count
+);
+grammar!(
     "lang-jinja",
     jinja,
     "jinja/tree-sitter-jinja/src",

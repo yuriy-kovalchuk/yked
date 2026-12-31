@@ -10,6 +10,7 @@ use crate::conflicts::Conflicts;
 use crate::file_dialog::FileDialog;
 use crate::find_in_files::{FindInFiles, Options};
 use crate::help::Help;
+use crate::palette::Palette;
 use crate::project::FileFilter;
 use crate::search::FileSearch;
 use crate::settings_panel::SettingsPanel;
@@ -127,6 +128,8 @@ pub enum Popup {
     File(FileDialog),
     /// `<Space>sc`: the commands run before.
     Commands(CommandPicker),
+    /// `Ctrl+P`: the command palette.
+    Palette(Palette),
     /// `<Space>us`: the project's settings.
     Settings(SettingsPanel),
     /// `<Space>us` → the theme's row: every theme to take from.
@@ -242,6 +245,7 @@ impl QueryInput for Popup {
             Popup::Branches(branches) => branches.typed(),
             Popup::File(dialog) => dialog.typed(),
             Popup::Commands(picker) => picker.typed(),
+            Popup::Palette(palette) => palette.typed(),
             Popup::Theme(picker) => picker.typed(),
             // no text of its own
             Popup::Conflicts(_) | Popup::Settings(_) | Popup::Blame(_) => "",
@@ -256,6 +260,7 @@ impl QueryInput for Popup {
             Popup::Branches(branches) => branches.cursor(),
             Popup::File(dialog) => dialog.cursor(),
             Popup::Commands(picker) => picker.cursor(),
+            Popup::Palette(palette) => palette.cursor(),
             Popup::Theme(picker) => picker.cursor(),
             Popup::Conflicts(_) | Popup::Settings(_) | Popup::Blame(_) => 0,
         }
@@ -269,6 +274,7 @@ impl QueryInput for Popup {
             Popup::Branches(branches) => branches.set_cursor(at),
             Popup::File(dialog) => dialog.set_cursor(at),
             Popup::Commands(picker) => picker.set_cursor(at),
+            Popup::Palette(palette) => palette.set_cursor(at),
             Popup::Theme(picker) => picker.set_cursor(at),
             Popup::Conflicts(_) | Popup::Settings(_) | Popup::Blame(_) => {}
         }
@@ -282,6 +288,7 @@ impl QueryInput for Popup {
             Popup::Branches(branches) => branches.edit_query(edit),
             Popup::File(dialog) => dialog.edit_query(edit),
             Popup::Commands(picker) => picker.edit_query(edit),
+            Popup::Palette(palette) => palette.edit_query(edit),
             Popup::Theme(picker) => picker.edit_query(edit),
             // the session gives its letters their meaning
             Popup::Conflicts(_) | Popup::Settings(_) | Popup::Blame(_) => {}
@@ -308,6 +315,7 @@ impl Popup {
             Popup::Conflicts(_) => "CONFLICTS",
             Popup::File(_) => "FILE",
             Popup::Commands(_) => "HISTORY",
+            Popup::Palette(_) => "COMMANDS",
             Popup::Settings(_) => "SETTINGS",
             Popup::Theme(_) => "THEMES",
             Popup::Blame(_) => "BLAME",
@@ -325,6 +333,7 @@ impl Popup {
             Popup::Branches(branches) => branches.move_by(rows),
             Popup::Conflicts(conflicts) => conflicts.move_by(rows),
             Popup::Commands(picker) => picker.move_by(rows),
+            Popup::Palette(palette) => palette.move_by(rows),
             Popup::Settings(panel) => panel.move_by(rows),
             Popup::Theme(picker) => picker.move_by(rows),
             Popup::File(_) | Popup::Blame(_) => {}
@@ -342,6 +351,7 @@ impl Popup {
             Popup::Branches(branches) => branches.click(row),
             Popup::Conflicts(conflicts) => conflicts.select(row),
             Popup::Commands(picker) => picker.select(row),
+            Popup::Palette(palette) => palette.select(row),
             Popup::Settings(panel) => panel.select(row),
             Popup::Theme(picker) => picker.select(row),
             Popup::File(_) | Popup::Blame(_) => {}
@@ -360,6 +370,7 @@ impl Popup {
             | Popup::Conflicts(_)
             | Popup::File(_)
             | Popup::Commands(_)
+            | Popup::Palette(_)
             | Popup::Settings(_)
             | Popup::Theme(_)
             | Popup::Blame(_) => None,
@@ -378,6 +389,7 @@ impl Popup {
             | Popup::Conflicts(_)
             | Popup::File(_)
             | Popup::Commands(_)
+            | Popup::Palette(_)
             | Popup::Settings(_)
             | Popup::Theme(_)
             | Popup::Blame(_) => None,
@@ -402,6 +414,7 @@ impl Popup {
             Popup::Conflicts(_)
             | Popup::File(_)
             | Popup::Commands(_)
+            | Popup::Palette(_)
             | Popup::Settings(_)
             | Popup::Theme(_)
             | Popup::Blame(_) => {}
@@ -431,6 +444,7 @@ impl Popup {
             | Popup::Conflicts(_)
             | Popup::File(_)
             | Popup::Commands(_)
+            | Popup::Palette(_)
             | Popup::Settings(_)
             | Popup::Theme(_)
             | Popup::Blame(_) => None,

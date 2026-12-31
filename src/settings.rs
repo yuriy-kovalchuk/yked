@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 pub const DEFAULT_THEME: &str = "graphite";
 
 /// The toggles with no file to read them from.
-const DEFAULTS: [bool; 5] = [true, false, true, false, false];
+const DEFAULTS: [bool; 5] = [false, false, true, false, false];
 
 /// One setting: a toggle the `<Space>us` panel shows and a key flips.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -218,11 +218,11 @@ mod tests {
         let dir = TempDir::new("settings-keep");
         let root = dir.path();
         let mut settings = Settings::for_root(root, None);
-        assert!(settings.get(Setting::RelativeNumbers));
-        settings.set(Setting::RelativeNumbers, false);
+        assert!(!settings.get(Setting::RelativeNumbers));
+        settings.set(Setting::RelativeNumbers, true);
         settings.set(Setting::ShowsHidden, true);
         let again = Settings::for_root(root, None);
-        assert!(!again.get(Setting::RelativeNumbers));
+        assert!(again.get(Setting::RelativeNumbers));
         assert!(again.get(Setting::ShowsHidden));
         // the ones not touched keep their defaults
         assert!(again.get(Setting::AutoPairs));
@@ -235,7 +235,7 @@ mod tests {
         let settings = Settings::for_root(dir.path(), None);
         assert_eq!(
             Setting::ALL.map(|setting| settings.get(setting)),
-            [true, false, true, false, false]
+            [false, false, true, false, false]
         );
         assert!(!dir.path().join(".yked").exists());
     }
@@ -275,7 +275,9 @@ mod tests {
         assert!(!settings.get(Setting::Whitespace));
         // ...and a key only the global holds still comes from it
         assert!(settings.get(Setting::ShowsHidden));
-        assert!(settings.get(Setting::RelativeNumbers));
+        // and one neither holds is the default
+        assert!(settings.get(Setting::AutoPairs));
+        assert!(!settings.get(Setting::RelativeNumbers));
     }
 
     #[test]

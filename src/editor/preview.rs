@@ -189,10 +189,22 @@ impl Preview {
     }
 }
 
+fn is_markdown(path: &Path) -> bool {
+    let extension = path.extension().and_then(|extension| extension.to_str());
+    extension.is_some_and(|extension| MARKDOWN_EXTENSIONS.contains(&extension))
+}
+
 impl Editor {
     /// Whether the tab shows its Markdown preview.
     pub fn is_previewing(&self) -> bool {
         self.view.preview.is_some()
+    }
+
+    /// Whether the tab shows its page or picture; none when its file has neither.
+    pub fn preview_state(&self) -> Option<bool> {
+        let path = self.doc.buffer.path()?;
+        (is_markdown(path) || shows_a_picture(path))
+            .then(|| self.is_previewing() || self.view.picture.get())
     }
 
     /// The images the terminal should show: every window's preview images, or an image
@@ -229,12 +241,7 @@ impl Editor {
             self.jump_forward();
             return;
         };
-        if MARKDOWN_EXTENSIONS.contains(
-            &path
-                .extension()
-                .and_then(|ext| ext.to_str())
-                .unwrap_or_default(),
-        ) {
+        if is_markdown(path) {
             let preview = Preview::default();
             preview.opening_at.set(Some(self.view.cursor.pos.line));
             self.view.preview = Some(preview);

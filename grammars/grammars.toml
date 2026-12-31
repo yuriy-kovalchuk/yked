@@ -434,15 +434,16 @@ queries = [
 ]
 
 [gotmpl]
-# the revision nvim-treesitter pins (its dialects/helm is left out until yked can tell a Helm
-# chart's templates by their folder)
+# the revision nvim-treesitter pins; dialects/helm is for a Helm chart's templates
 url = "https://github.com/ngalaiko/tree-sitter-go-template"
 revision = "06b2fd2ac32a7be71cdcf925eeeb868a68e2acde"
 sha256 = "aa5091511e7f01851d6ac0bd1521b36bb02d322e4ff5bf300999c0cb96a83280"
 license = "MIT"
-parsers = ["."]
+parsers = [".", "dialects/helm"]
 queries = [
     "nvim-treesitter:runtime/queries/gotmpl/highlights.scm",
+    "nvim-treesitter:runtime/queries/helm/highlights.scm",
+    "nvim-treesitter:runtime/queries/helm/injections.scm",
 ]
 
 [jinja]

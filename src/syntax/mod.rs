@@ -335,6 +335,8 @@ fn draws(name: &str) -> bool {
 /// A capture found while highlighting, before it becomes a span.
 struct Found<'a> {
     bytes: Range<usize>,
+    /// Its node's length: more than `bytes` when that is one of the parts it spans.
+    size: usize,
     depth: usize,
     pattern: usize,
     name: &'a str,
@@ -610,15 +612,10 @@ impl Syntax {
             start..end,
             buffer,
             0,
+            None,
             &mut found,
         );
-        found.sort_by_key(|found| {
-            (
-                found.depth,
-                Reverse(found.bytes.len()),
-                Reverse(found.pattern),
-            )
-        });
+        found.sort_by_key(|found| (found.depth, Reverse(found.size), Reverse(found.pattern)));
         found
             .into_iter()
             .map(|found| HighlightSpan {
@@ -630,7 +627,9 @@ impl Syntax {
     }
 
     /// Highlights of `grammar`'s tree under `root` within `bytes`, then of the parts it says
-    /// are in other languages.
+    /// are in other languages. A tree of joined parts is given those as `joined`: its nodes also
+    /// span what is between them, which is not theirs to colour.
+    #[expect(clippy::too_many_arguments, reason = "one recursive walk")]
     fn collect<'a>(
         &'a self,
         grammar: &'a Grammar,
@@ -638,6 +637,7 @@ impl Syntax {
         bytes: Range<usize>,
         buffer: &Buffer,
         depth: usize,
+        joined: Option<&[tree_sitter::Range]>,
         found: &mut Vec<Found<'a>>,
     ) {
         let mut cursor = QueryCursor::new();
@@ -660,24 +660,39 @@ impl Syntax {
                 } else {
                     found_match.pattern_index
                 };
-                found.push(Found {
-                    bytes: capture.node.byte_range(),
-                    depth,
-                    pattern,
-                    name,
-                });
+                let node = capture.node.byte_range();
+                let mut push = |bytes: Range<usize>| {
+                    found.push(Found {
+                        bytes,
+                        size: node.len(),
+                        depth,
+                        pattern,
+                        name,
+                    });
+                };
+                let Some(joined) = joined else {
+                    push(node.clone());
+                    continue;
+                };
+                for part in joined {
+                    let start = part.start_byte.max(node.start);
+                    let end = part.end_byte.min(node.end);
+                    if start < end {
+                        push(start..end);
+                    }
+                }
             }
         }
         if depth >= MAX_INJECTION_DEPTH {
             return;
         }
-        for (name, range) in injections(grammar, root, bytes.clone(), buffer) {
+        for (name, ranges) in injections(grammar, root, bytes.clone(), buffer) {
             let Some(injected) = self.injected_grammar(&name) else {
                 continue;
             };
             let mut parser = Parser::new();
             if parser.set_language(&injected.grammar).is_err()
-                || parser.set_included_ranges(&[range]).is_err()
+                || parser.set_included_ranges(&ranges).is_err()
             {
                 continue;
             }
@@ -689,6 +704,7 @@ impl Syntax {
                     bytes.clone(),
                     buffer,
                     depth + 1,
+                    (ranges.len() > 1).then_some(&ranges),
                     found,
                 );
             }
@@ -708,22 +724,29 @@ impl Syntax {
 
 /// The parts of `root` within `bytes` that `grammar`'s injection rules put in another language:
 /// the language's name (from the text, like a code fence's, or set by the rule) and the range.
+/// The text around a Helm chart's templates is one YAML file, so all of it is one part.
 fn injections(
     grammar: &Grammar,
     root: Node,
     bytes: Range<usize>,
     buffer: &Buffer,
-) -> Vec<(String, tree_sitter::Range)> {
+) -> Vec<(String, Vec<tree_sitter::Range>)> {
     let Some(query) = &grammar.injections else {
         return Vec::new();
     };
     let content = query.capture_index_for_name("injection.content");
     let language = query.capture_index_for_name("injection.language");
+    // a Dockerfile's rule says `injection.combined` too, but its commands are apart
+    let has_joined = grammar.language.name == language::HELM;
     let mut cursor = QueryCursor::new();
-    cursor.set_byte_range(bytes);
+    if !has_joined {
+        cursor.set_byte_range(bytes.clone());
+    }
     let text = |node: Node| buffer.byte_chunks(node.byte_range());
     let mut matches = cursor.matches(query, root, text);
-    let mut parts = Vec::new();
+    let mut parts: Vec<(String, Vec<tree_sitter::Range>)> = Vec::new();
+    let mut joined: Vec<tree_sitter::Range> = Vec::new();
+    let mut joined_name = None;
     while let Some(found_match) = matches.next() {
         if !holds(query, found_match) {
             continue;
@@ -752,8 +775,23 @@ fn injections(
             })
             .or_else(set_by_rule);
         if let (Some(name), Some(capture)) = (name, named(content)) {
-            parts.push((name, capture.node.range()));
+            let range = capture.node.range();
+            let is_combined = || {
+                let settings = query.property_settings(found_match.pattern_index);
+                settings.iter().any(|set| &*set.key == "injection.combined")
+            };
+            if has_joined && is_combined() {
+                joined.push(range);
+                joined_name = Some(name);
+            } else if range.start_byte < bytes.end && range.end_byte > bytes.start {
+                parts.push((name, vec![range]));
+            }
         }
+    }
+    if let Some(name) = joined_name {
+        joined.sort_by_key(|range| range.start_byte);
+        // under the parts inside the templates, which come after
+        parts.insert(0, (name, joined));
     }
     parts
 }
@@ -1046,6 +1084,65 @@ mod tests {
         assert_eq!(name_at(&spans, 0, 6), Some("string"));
         assert_eq!(name_at(&spans, 1, 6), Some("boolean"));
         assert_eq!(name_at(&spans, 1, 12), Some("comment"));
+    }
+
+    #[test]
+    #[cfg(all(feature = "lang-gotmpl", feature = "lang-yaml"))]
+    fn a_helm_template_is_yaml_around_go_templates() {
+        let text = "\
+{{- range $what := list \"state\" \"steering\" }}
+{{- if and .enabled (not .existing) }}
+---
+apiVersion: v1
+metadata:
+  name: {{ include \"app.fullname\" $ }}-{{ $what }}
+  labels:
+    {{- include \"app.labels\" $ | nindent 4 }}
+  annotations:
+    {{- if .keep }}
+    helm.sh/resource-policy: keep
+    {{- end }}
+  image: \"repo/{{ .Values.image }}:latest\"
+spec: # why
+  size: {{ .size }}
+{{- end }}
+{{- end }}
+";
+        let buffer = Buffer::from_text(text);
+        let language = Language::named("Helm").unwrap();
+        let syntax = Syntax::new(language, &buffer).unwrap();
+        let expected = [
+            ((0, 4), "keyword.repeat"),
+            ((0, 10), "variable"),
+            ((0, 19), "function.builtin"),
+            ((0, 24), "string"),
+            ((1, 4), "keyword.conditional"),
+            ((3, 0), "property"),
+            ((3, 12), "string"),
+            ((5, 2), "property"),
+            ((5, 11), "function.builtin"),
+            ((5, 19), "string"),
+            ((5, 39), "punctuation.bracket"),
+            ((7, 33), "function.builtin"),
+            ((10, 4), "property"),
+            ((10, 29), "string"),
+            ((11, 8), "keyword.conditional"),
+            ((12, 10), "string"),
+            // the YAML string goes around the template, not over it
+            ((12, 20), "constant.builtin"),
+            ((12, 38), "string"),
+            ((13, 0), "property"),
+            ((13, 6), "comment"),
+            ((14, 2), "property"),
+            ((16, 4), "keyword.repeat"),
+        ];
+        let all = syntax.highlights(&buffer, 0..buffer.line_count());
+        for ((line, col), name) in expected {
+            assert_eq!(name_at(&all, line, col), Some(name), "{line}:{col}");
+            // and the same when only that line is on screen
+            let one = syntax.highlights(&buffer, line..line + 1);
+            assert_eq!(name_at(&one, line, col), Some(name), "only {line}:{col}");
+        }
     }
 
     #[test]

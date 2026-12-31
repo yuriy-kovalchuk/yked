@@ -1078,7 +1078,9 @@ impl Renderer<'_> {
                 let lead = if part == 0 { " " } else { "↪" };
                 let mut line = vec![Span::styled(lead, more)];
                 let length: usize = piece.iter().map(|span| span.content.chars().count()).sum();
-                let mut padding = width - piece.iter().map(Span::width).sum::<usize>();
+                // a char wider than the whole width leaves none
+                let mut padding =
+                    width.saturating_sub(piece.iter().map(Span::width).sum::<usize>());
                 line.extend(piece);
                 let label = (index == 0 && part == 0 && !language.is_empty())
                     .then(|| format!("{language} "))
@@ -1280,10 +1282,17 @@ fn share_out(widths: &[usize], room: usize) -> Vec<usize> {
 fn cut(spans: &[Span<'static>], width: usize) -> Vec<Vec<Span<'static>>> {
     let mut lines = vec![Vec::new()];
     let mut used = 0;
+    let mut before = None;
     for span in spans {
         let mut text = String::new();
         for c in span.content.chars() {
-            let c_width = c.to_string().width();
+            // what it adds after the char before: an emoji's variation selector widens it
+            let c_width = match before.replace(c) {
+                Some(before) => String::from_iter([before, c])
+                    .width()
+                    .saturating_sub(before.to_string().width()),
+                None => c.to_string().width(),
+            };
             if used + c_width > width && used > 0 {
                 let line = lines.last_mut().expect("there is a line");
                 line.push(Span::styled(std::mem::take(&mut text), span.style));
@@ -1976,5 +1985,16 @@ mod tests {
         assert!(Rc::ptr_eq(&before, &page(&buffer, 40, None)));
         theme::set(theme::named_or_default("nord"));
         assert!(!Rc::ptr_eq(&before, &page(&buffer, 40, None)));
+    }
+
+    #[test]
+    fn a_long_code_line_with_an_emoji_wraps() {
+        // the emoji is two columns wide, but its first char alone is one
+        let text = format!("```\n\u{26a0}\u{fe0f} {}\n```\n", "x".repeat(60));
+        for line in all(&text, 30) {
+            assert!(line.width() <= 30, "{line}");
+        }
+        // a char wider than the whole page
+        all("```\n\u{65e5}\u{65e5}\n```\n", 2);
     }
 }

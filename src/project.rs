@@ -75,24 +75,28 @@ pub struct ProjectTree {
     clipboard: Option<(PathBuf, bool)>,
 }
 
-/// The folders the tree shows (the root and every open folder), each watched on its own, so
-/// a big folder nobody opened (`target/`) costs nothing. Changes that come together (a build
-/// writing many files) are read once: the session takes them at most every quarter second.
-struct Watch {
-    changes: Receiver<()>,
+/// Watches folders, each on its own: those the tree shows (the root and every open folder), so
+/// a big folder nobody opened (`target/`) costs nothing, or those of the open files. Changes
+/// that come together (a build writing many files) are read once: the session takes them at
+/// most every quarter second.
+pub struct Watch {
+    /// The paths of each change.
+    changes: Receiver<Vec<PathBuf>>,
     watcher: RecommendedWatcher,
     watched: HashSet<PathBuf>,
 }
 
 impl Watch {
-    fn start() -> Option<Self> {
+    pub fn start() -> Option<Self> {
         let (sender, changes) = mpsc::channel();
         let watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
             // a folder only read (as reading the tree does) is no change: counting it would
             // read the folders again and again
-            if event.is_ok_and(|event| !event.kind.is_access()) {
+            if let Ok(event) = event
+                && !event.kind.is_access()
+            {
                 // nobody listens once the tree has gone; nothing left to do then
-                let _ = sender.send(());
+                let _ = sender.send(event.paths);
             }
         })
         .ok()?;
@@ -103,18 +107,44 @@ impl Watch {
         })
     }
 
-    /// Watches exactly `folders`.
-    fn follow(&mut self, folders: HashSet<PathBuf>) {
+    /// Watches exactly `folders`; whether there was one to begin with.
+    pub fn follow(&mut self, folders: &HashSet<PathBuf>) -> bool {
+        self.stop(|watched| !folders.contains(watched));
+        let mut is_new = false;
+        for folder in folders {
+            // one that can't be watched (gone, no permission) is tried again next time
+            if !self.watched.contains(folder)
+                && self
+                    .watcher
+                    .watch(folder, RecursiveMode::NonRecursive)
+                    .is_ok()
+            {
+                self.watched.insert(folder.clone());
+                is_new = true;
+            }
+        }
+        is_new
+    }
+
+    /// The paths that changed since the last call. A watched folder among them, or one it is
+    /// in, may have been deleted or moved and made again: what is watched is then the old one,
+    /// so the next `follow` begins anew.
+    pub fn take(&mut self) -> HashSet<PathBuf> {
+        let changed: HashSet<PathBuf> = self.changes.try_iter().flatten().collect();
+        self.stop(|watched| watched.ancestors().any(|folder| changed.contains(folder)));
+        changed
+    }
+
+    fn stop(&mut self, is_over: impl Fn(&Path) -> bool) {
         let watcher = &mut self.watcher;
-        for gone in self.watched.difference(&folders) {
-            // a folder deleted outside is no longer watched anyway
-            let _ = watcher.unwatch(gone);
-        }
-        for new in folders.difference(&self.watched) {
-            // one that can't be watched (no permission) just doesn't update by itself
-            let _ = watcher.watch(new, RecursiveMode::NonRecursive);
-        }
-        self.watched = folders;
+        self.watched.retain(|folder| {
+            if is_over(folder) {
+                // one deleted outside is no longer watched anyway
+                let _ = watcher.unwatch(folder);
+                return false;
+            }
+            true
+        });
     }
 }
 
@@ -307,10 +337,10 @@ impl ProjectTree {
 
     /// After files changed in a shown folder: reads them again and says whether rows changed.
     pub fn take_changes(&mut self) -> bool {
-        let Some(watch) = &self.watch else {
+        let Some(watch) = &mut self.watch else {
             return false;
         };
-        if watch.changes.try_iter().count() == 0 {
+        if watch.take().is_empty() {
             return false;
         }
         // a folder that can't be read any more keeps its rows until the next change
@@ -362,7 +392,7 @@ impl ProjectTree {
         let mut shown: HashSet<PathBuf> = self.open_folders().collect();
         shown.insert(self.root.clone());
         if let Some(watch) = &mut self.watch {
-            watch.follow(shown);
+            watch.follow(&shown);
         }
     }
 
@@ -682,6 +712,32 @@ mod tests {
         assert!(wait_for(&mut tree, "docs"), "{:?}", rows(&tree));
         std::fs::write(root.join("src/added.rs"), "").unwrap();
         assert!(wait_for(&mut tree, "added.rs"), "{:?}", rows(&tree));
+    }
+
+    #[test]
+    fn an_open_folder_deleted_and_made_again_is_still_watched() {
+        let root = sample("watch-again");
+        let mut tree = ProjectTree::open(&root).unwrap();
+        tree.open_selected().unwrap(); // src
+        let pause = || std::thread::sleep(std::time::Duration::from_millis(300));
+        for (round, name) in ["one.rs", "two.rs"].into_iter().enumerate() {
+            // both at once, as a checkout or a build does, so the tree never sees it gone
+            if round == 0 {
+                std::fs::remove_dir_all(root.join("src")).unwrap();
+            } else {
+                std::fs::rename(root.join("src"), root.join("old")).unwrap();
+            }
+            std::fs::create_dir(root.join("src")).unwrap();
+            pause();
+            tree.take_changes();
+            pause();
+            tree.take_changes();
+            std::fs::write(root.join("src").join(name), "").unwrap();
+            pause();
+            tree.take_changes();
+            let rows = rows(&tree);
+            assert!(rows.iter().any(|row| row.trim() == name), "{rows:?}");
+        }
     }
 
     #[test]

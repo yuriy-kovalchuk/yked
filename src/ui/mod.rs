@@ -17,6 +17,7 @@ mod markdown;
 
 pub(crate) use markdown::PageImage;
 mod merge;
+mod palette;
 pub mod palettes;
 mod project;
 mod search;
@@ -574,6 +575,7 @@ pub fn render(frame: &mut Frame, screen: &Screen) -> ScreenLayout {
         Some(Popup::Conflicts(list)) => with_keys(conflicts::render(frame, list, frame.area())),
         Some(Popup::File(dialog)) => with_keys(file_dialog::render(frame, dialog, frame.area())),
         Some(Popup::Commands(picker)) => Some(command_picker::render(frame, picker, frame.area())),
+        Some(Popup::Palette(palette)) => with_keys(palette::render(frame, palette, frame.area())),
         Some(Popup::Settings(panel)) => with_keys(settings::render(frame, panel, frame.area())),
         Some(Popup::Theme(picker)) => with_keys(theme_picker::render(frame, picker, frame.area())),
         Some(Popup::Blame(card)) => with_keys(blame::render(frame, card, cursor_at, main_area)),
@@ -1482,7 +1484,8 @@ fn visible_line(line: RopeSlice, left: usize, width: usize, styles: &[Style]) ->
     drawn_line(line, left, width, styles, false)
 }
 
-/// `visible_line`, with spaces and tabs drawn as faint `·` and `→` when `whitespace` is set.
+/// `visible_line`, with the indent's spaces and tabs drawn as faint `·` and `→` when
+/// `whitespace` is set.
 fn drawn_line(
     line: RopeSlice,
     left: usize,
@@ -1496,7 +1499,9 @@ fn drawn_line(
         _ => segments.push((text.to_string(), style)),
     };
     let mut col = 0;
+    let mut whitespace = whitespace;
     for (index, c) in line.chars().enumerate() {
+        whitespace &= matches!(c, ' ' | '\t');
         let char_width = char_width(c, col);
         if col >= left + width {
             break;
@@ -2114,16 +2119,20 @@ cd",
     }
 
     #[test]
-    fn line_numbers_count_from_the_cursor_line_until_toggled() {
+    fn line_numbers_count_from_the_cursor_line_once_toggled() {
         let text = "a\nb\nc\nd";
-        let rows = screen(&editor_after(Buffer::from_text(text), "jj"), 20, 7);
-        let numbers: Vec<&str> = rows[1..5].iter().map(|row| row[..3].trim()).collect();
-        assert_eq!(numbers, ["2", "1", "3", "1"]);
-        let editor = editor_after(Buffer::from_text(text), "jj uL");
-        let rows = screen(&editor, 20, 7);
-        let numbers: Vec<&str> = rows[1..5].iter().map(|row| row[..3].trim()).collect();
+        let numbered = |keys: &str| {
+            let editor = editor_after(Buffer::from_text(text), keys);
+            let rows = screen(&editor, 20, 7);
+            let numbers = rows[1..5].iter().map(|row| row[..3].trim().to_string());
+            let status = editor.status().map(str::to_string);
+            (numbers.collect::<Vec<_>>(), status)
+        };
+        assert_eq!(numbered("jj").0, ["1", "2", "3", "4"]);
+        assert_eq!(numbered("jj uL").0, ["2", "1", "3", "1"]);
+        let (numbers, status) = numbered("jj uL uL");
         assert_eq!(numbers, ["1", "2", "3", "4"]);
-        assert_eq!(editor.status(), Some("Line numbers"));
+        assert_eq!(status.as_deref(), Some("Line numbers"));
     }
 
     #[test]
@@ -2143,7 +2152,7 @@ cd",
     #[test]
     fn a_closed_fold_is_one_row_saying_how_many_lines_it_hides() {
         // without a grammar, the indented lines fold under the line before them
-        let editor = editor_after(Buffer::from_text("a\n  b\n  c\nd\ne"), "zcj");
+        let editor = editor_after(Buffer::from_text("a\n  b\n  c\nd\ne"), " uLzcj");
         let rows = screen(&editor, 30, 6);
         assert!(rows[1].starts_with("1  a ··· 3 lines"), "{rows:#?}");
         // relative numbers count the fold as one row
@@ -2184,19 +2193,26 @@ cd",
     }
 
     #[test]
-    fn whitespace_shows_as_faint_dots_and_arrows_once_toggled() {
-        let text = "a b\n\tc";
+    fn an_indent_shows_as_faint_dots_and_arrows_once_toggled() {
+        let text = "  a b \n\tc\td\n  ";
         let plain = screen(&editor_after(Buffer::from_text(text), ""), 20, 6);
         assert!(
-            plain[1].contains("a b") && !plain[1].contains('·'),
+            plain[1].contains(" a b") && !plain[1].contains('·'),
             "{plain:#?}"
         );
         let editor = editor_after(Buffer::from_text(text), " uW");
         assert!(editor.shows_whitespace());
         let rows = screen(&editor, 20, 6);
-        assert!(rows[1].contains("a·b"), "{rows:#?}");
-        let tab = format!("→{}c", " ".repeat(TAB_STOP - 1));
-        assert!(rows[2].contains(&tab), "{rows:#?}");
+        // only before the first char: not between words, nor after the last one
+        assert!(rows[1].contains("··a b "), "{rows:#?}");
+        assert_eq!(rows[1].matches('·').count(), 2, "{rows:#?}");
+        let gap = " ".repeat(TAB_STOP - 1);
+        assert!(rows[2].contains(&format!("→{gap}c{gap}d")), "{rows:#?}");
+        assert!(rows[3].contains("··"), "{rows:#?}");
+        // scrolled to the right, past the first char
+        let line = Rope::from("  a b");
+        let drawn = drawn_line(line.slice(..), 3, 9, &[Style::new(); 6], true);
+        assert_eq!(drawn.to_string(), " b");
         // the text itself is untouched, and the same keys hide them again
         assert_eq!(editor.buffer().text(), text);
         let editor = editor_after(Buffer::from_text(text), " uW uW");
@@ -2693,7 +2709,7 @@ cd",
             row(&drawn(60).0, 1)
         );
         assert!(
-            row(&drawn(40).0, 1).starts_with("▎ 3"),
+            row(&drawn(40).0, 1).starts_with("▎ 1"),
             "{}",
             row(&drawn(40).0, 1)
         );
@@ -3054,6 +3070,47 @@ cd",
     }
 
     #[test]
+    fn the_palette_shows_groups_switches_keys_and_a_question() {
+        use crate::palette::{ENTRIES, Item, Palette, Run};
+        let items = ENTRIES.iter().map(|entry| Item {
+            entry,
+            keys: "<Space>xx".to_string(),
+            is_on: matches!(entry.run, Run::Flip(_)).then_some(true),
+        });
+        let mut palette = Palette::new(items.collect(), &[]);
+        palette.type_char('p');
+        "ush".chars().for_each(|c| palette.type_char(c));
+        let mut popup = Popup::Palette(palette);
+        let row = |rows: &[String], text: &str| {
+            let found = rows.iter().find(|row| row.contains(text));
+            found.unwrap_or_else(|| panic!("{text}: {rows:#?}")).clone()
+        };
+        let rows = popup_screen(&popup, 100, 30);
+        row(&rows, "Command Palette");
+        assert!(row(&rows, "▌ Git     Push ").contains("<Space>xx"));
+        row(&rows, "Enter run");
+        popup.clear();
+        "relative".chars().for_each(|c| popup.type_char(c));
+        let rows = popup_screen(&popup, 100, 30);
+        assert!(row(&rows, "Relative line numbers").contains(" on   <Space>xx"));
+        row(&rows, "Enter toggle");
+        popup.clear();
+        "force".chars().for_each(|c| popup.type_char(c));
+        if let Popup::Palette(palette) = &mut popup {
+            palette.is_asking = true;
+        }
+        for width in [66, 100] {
+            row(
+                &popup_screen(&popup, width, 30),
+                "commits?   Enter yes  Esc no",
+            );
+        }
+        // a small screen keeps the names
+        popup.clear();
+        row(&popup_screen(&popup, 40, 12), "Relative line numbers");
+    }
+
+    #[test]
     fn the_text_tab_names_its_folder_only_while_it_keeps_to_it() {
         let root = crate::testing::TempDir::new("ui-scope");
         let folder = root.join("a/rather/long/way/down/to/the/last/folder");
@@ -3330,10 +3387,10 @@ cd",
         let text = "a\n    b\n\n        c\nd";
         let rows = screen(&editor_after(Buffer::from_text(text), ""), 16, 8);
         assert_eq!(rows[1].trim_end(), "1  a");
-        assert_eq!(rows[2].trim_end(), "1  ▏   b");
-        assert_eq!(rows[3].trim_end(), "2  ▏");
-        assert_eq!(rows[4].trim_end(), "3  ▏   ▏   c");
-        assert_eq!(rows[5].trim_end(), "4  d");
+        assert_eq!(rows[2].trim_end(), "2  ▏   b");
+        assert_eq!(rows[3].trim_end(), "3  ▏");
+        assert_eq!(rows[4].trim_end(), "4  ▏   ▏   c");
+        assert_eq!(rows[5].trim_end(), "5  d");
     }
 
     #[test]
@@ -3390,7 +3447,7 @@ cd",
 
     #[test]
     fn split_windows_are_drawn_side_by_side_with_a_divider() {
-        let editor = editor_after(Buffer::from_text("ab\ncd"), "<C-w>vjx");
+        let editor = editor_after(Buffer::from_text("ab\ncd"), " uL<C-w>vjx");
         let rows = screen(&editor, 21, 6);
         // numbers count from each window's own cursor: line 1 on the left, line 2 on the right
         assert_eq!(rows[1], "1  ab     │1  ab     ");

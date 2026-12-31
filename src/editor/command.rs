@@ -228,7 +228,11 @@ impl Editor {
         if address.base == Address::Number(0) && address.offset == 0 {
             return Ok(-1);
         }
-        self.line_of(address)
+        let line = self.line_of(address)?;
+        if line > self.doc.buffer.last_line() as isize {
+            return Err("E16: Invalid range".to_string());
+        }
+        Ok(line)
     }
 
     /// `:g/pat/cmd` and `:v/pat/cmd` (`:g!`): `command` on every line of the range that
@@ -591,5 +595,14 @@ mod tests {
             said("a b", ":s/q/x/c<CR>"),
             Some("E486: Pattern not found: q".to_string())
         );
+    }
+
+    #[test]
+    fn moving_or_copying_lines_past_the_end_is_refused() {
+        for keys in ["G:m+1<CR>", ":m 9<CR>", ":t 9<CR>", "G:t+1<CR>"] {
+            let editor = editor_after(Buffer::from_text("a\nb"), keys);
+            assert_eq!(editor.buffer().text(), "a\nb", "{keys}");
+            assert_eq!(editor.status(), Some("E16: Invalid range"), "{keys}");
+        }
     }
 }

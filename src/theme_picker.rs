@@ -13,6 +13,8 @@ pub struct ThemePicker {
     /// Indexes into `themes` of those whose name contains the query.
     shown: Vec<usize>,
     selected: usize,
+    /// Whether closing it goes back to the settings panel, where it was opened from.
+    pub is_from_settings: bool,
 }
 
 impl ThemePicker {
@@ -24,6 +26,7 @@ impl ThemePicker {
             cursor: 0,
             shown: Vec::new(),
             selected: 0,
+            is_from_settings: true,
         };
         picker.narrow();
         picker.select_named(current);

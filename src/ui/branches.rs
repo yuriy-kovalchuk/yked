@@ -92,6 +92,8 @@ pub fn render(frame: &mut Frame, branches: &Branches, screen: Rect) -> (Rect, us
         }
         Stage::List | Stage::Commands { .. } => {
             let hint = match branches.tab() {
+                _ if branches.picking() == Some("merge") => "Pick the branch to merge into yours",
+                _ if branches.picking().is_some() => "Pick the branch to rebase yours onto",
                 Tab::Branches => "Type a name, or a new one to create it",
                 Tab::Tags => "Type a name, or a new one to tag the last commit",
                 Tab::Remotes => "Type a name, or a new one to add it",
@@ -244,6 +246,9 @@ fn hints(branches: &Branches) -> Vec<KeyHint> {
         ("Esc", "back")
     };
     match branches.stage() {
+        Stage::List if let Some(what) = branches.picking() => {
+            vec![("Enter", what), CLOSE, SELECT]
+        }
         Stage::List => {
             let next = match branches.tab().next() {
                 Tab::Branches => "branches",

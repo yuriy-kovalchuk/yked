@@ -240,7 +240,10 @@ impl Request {
                 }
                 fs::rename(from, to)
             }
-            Request::Copy { from, to } => copy_path(from, to),
+            Request::Copy { from, to } => {
+                refuse_copy_into_itself(from, to)?;
+                copy_path(from, to)
+            }
             Request::Delete(path) => {
                 // a link goes, not what it points to
                 if fs::symlink_metadata(path)?.is_dir() {
@@ -254,6 +257,19 @@ impl Request {
             }
         }
     }
+}
+
+/// An error when `to` is inside the folder `from`: the copy would find itself in there and
+/// copy that too, without end.
+fn refuse_copy_into_itself(from: &Path, to: &Path) -> io::Result<()> {
+    let Some(into) = to.parent().filter(|_| is_folder(from)) else {
+        return Ok(());
+    };
+    if into.canonicalize()?.starts_with(from.canonicalize()?) {
+        let name = from.file_name().unwrap_or_default().to_string_lossy();
+        return Err(io::Error::other(format!("can't copy '{name}' into itself")));
+    }
+    Ok(())
 }
 
 /// Copies `from` to `to`, a folder with everything inside it; `to` must not exist, so a
@@ -520,5 +536,26 @@ mod tests {
         assert_eq!(dialog.text(), Some("a/"));
         dialog.delete_word();
         assert_eq!(dialog.text(), Some(""));
+    }
+
+    #[test]
+    fn a_folder_is_not_copied_into_itself() {
+        let dir = temp("copy-into-itself");
+        fs::create_dir_all(dir.join("docs/deep")).unwrap();
+        for to in ["docs/docs", "docs/deep/docs"] {
+            let copy = Request::Copy {
+                from: dir.join("docs"),
+                to: dir.join(to),
+            };
+            assert!(copy.run().is_err(), "{to}");
+            assert!(!dir.join(to).exists(), "{to}");
+        }
+        // a name that only starts the same is another folder
+        let copy = Request::Copy {
+            from: dir.join("docs"),
+            to: dir.join("docs-new"),
+        };
+        copy.run().unwrap();
+        assert!(dir.join("docs-new/deep").is_dir());
     }
 }

@@ -7,9 +7,10 @@ use std::io;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use similar::{DiffOp, TextDiff};
+use similar::DiffOp;
 use unicode_width::UnicodeWidthStr;
 
+use super::diff::line_diff;
 use super::run;
 use crate::text::counted;
 
@@ -206,9 +207,7 @@ fn parse(output: &str) -> Blame {
 
 /// For each line of `current`, the line of `base` it still is, if unchanged.
 fn origins(base: &str, current: &str) -> Vec<Option<usize>> {
-    let diff = TextDiff::configure()
-        .timeout(std::time::Duration::from_millis(100))
-        .diff_lines(base, current);
+    let diff = line_diff(base, current, std::time::Duration::from_millis(100));
     let mut origins = Vec::new();
     for op in diff.ops() {
         match *op {
@@ -381,6 +380,14 @@ mod tests {
         assert!(
             Blame::read(&dir, &dir.join("new.txt")).is_err(),
             "not committed"
+        );
+    }
+
+    #[test]
+    fn a_lone_carriage_return_does_not_shift_the_lines() {
+        assert_eq!(
+            origins("a\rb\nc\n", "a\rb\nx\nc\n"),
+            [Some(0), None, Some(1)]
         );
     }
 }

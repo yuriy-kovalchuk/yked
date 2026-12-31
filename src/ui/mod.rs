@@ -17,6 +17,7 @@ mod markdown;
 
 pub(crate) use markdown::PageImage;
 mod merge;
+mod palette;
 pub mod palettes;
 mod project;
 mod search;
@@ -574,6 +575,7 @@ pub fn render(frame: &mut Frame, screen: &Screen) -> ScreenLayout {
         Some(Popup::Conflicts(list)) => with_keys(conflicts::render(frame, list, frame.area())),
         Some(Popup::File(dialog)) => with_keys(file_dialog::render(frame, dialog, frame.area())),
         Some(Popup::Commands(picker)) => Some(command_picker::render(frame, picker, frame.area())),
+        Some(Popup::Palette(palette)) => with_keys(palette::render(frame, palette, frame.area())),
         Some(Popup::Settings(panel)) => with_keys(settings::render(frame, panel, frame.area())),
         Some(Popup::Theme(picker)) => with_keys(theme_picker::render(frame, picker, frame.area())),
         Some(Popup::Blame(card)) => with_keys(blame::render(frame, card, cursor_at, main_area)),
@@ -3065,6 +3067,47 @@ cd",
         assert!(at(&popup_screen(&popup, 100, 30), "Nothing found").is_some());
         let none = Popup::Commands(CommandPicker::new(&[]));
         assert!(at(&popup_screen(&none, 100, 30), "No commands yet").is_some());
+    }
+
+    #[test]
+    fn the_palette_shows_groups_switches_keys_and_a_question() {
+        use crate::palette::{ENTRIES, Item, Palette, Run};
+        let items = ENTRIES.iter().map(|entry| Item {
+            entry,
+            keys: "<Space>xx".to_string(),
+            is_on: matches!(entry.run, Run::Flip(_)).then_some(true),
+        });
+        let mut palette = Palette::new(items.collect(), &[]);
+        palette.type_char('p');
+        "ush".chars().for_each(|c| palette.type_char(c));
+        let mut popup = Popup::Palette(palette);
+        let row = |rows: &[String], text: &str| {
+            let found = rows.iter().find(|row| row.contains(text));
+            found.unwrap_or_else(|| panic!("{text}: {rows:#?}")).clone()
+        };
+        let rows = popup_screen(&popup, 100, 30);
+        row(&rows, "Command Palette");
+        assert!(row(&rows, "▌ Git     Push ").contains("<Space>xx"));
+        row(&rows, "Enter run");
+        popup.clear();
+        "relative".chars().for_each(|c| popup.type_char(c));
+        let rows = popup_screen(&popup, 100, 30);
+        assert!(row(&rows, "Relative line numbers").contains(" on   <Space>xx"));
+        row(&rows, "Enter toggle");
+        popup.clear();
+        "force".chars().for_each(|c| popup.type_char(c));
+        if let Popup::Palette(palette) = &mut popup {
+            palette.is_asking = true;
+        }
+        for width in [66, 100] {
+            row(
+                &popup_screen(&popup, width, 30),
+                "commits?   Enter yes  Esc no",
+            );
+        }
+        // a small screen keeps the names
+        popup.clear();
+        row(&popup_screen(&popup, 40, 12), "Relative line numbers");
     }
 
     #[test]

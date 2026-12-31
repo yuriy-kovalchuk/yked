@@ -542,6 +542,8 @@ pub enum Action {
     ResumeSearch,
     /// `<Space>sc`: the `:` commands run before, to run one again.
     OpenCommandHistory,
+    /// `Ctrl+P`, `Ctrl+Shift+P` / `<Space>sC`: the command palette.
+    OpenPalette,
     /// `q{reg}`: the keys typed from now until `q` go into the register (the session
     /// records them).
     RecordMacro(char),

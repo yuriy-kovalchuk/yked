@@ -22,6 +22,7 @@ mod help;
 mod input;
 mod merge_view;
 mod message_box;
+mod palette;
 mod popup;
 mod project;
 mod prompt_history;

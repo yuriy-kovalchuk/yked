@@ -669,6 +669,7 @@ impl Editor {
             | Action::SearchFileLines
             | Action::ResumeSearch
             | Action::OpenCommandHistory
+            | Action::OpenPalette
             | Action::RecordMacro(_)
             | Action::PlayMacro { .. }
             | Action::OpenHelp

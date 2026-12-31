@@ -67,6 +67,9 @@ impl Key {
         let name = match self.code {
             KeyCode::Char(' ') => "<Space>".to_string(),
             KeyCode::Char('<') => "<lt>".to_string(),
+            KeyCode::Char(c) if modifier == "Ctrl+" && c.is_ascii_uppercase() => {
+                format!("Shift+{c}")
+            }
             KeyCode::Char(c) if !modifier.is_empty() => c.to_ascii_uppercase().to_string(),
             KeyCode::Char(c) => c.to_string(),
             KeyCode::Enter => "<CR>".to_string(),
@@ -176,6 +179,12 @@ impl Key {
 impl From<KeyEvent> for Key {
     fn from(event: KeyEvent) -> Self {
         let mut modifiers = event.modifiers;
+        // the one key bound with Ctrl and Shift; for the others Ctrl+Shift is as Ctrl
+        if modifiers == KeyModifiers::CONTROL | KeyModifiers::SHIFT
+            && matches!(event.code, KeyCode::Char('p' | 'P'))
+        {
+            return Key::ctrl('P');
+        }
         // Shift is already in the char itself ('G', '$'), so bindings never mention it
         if let KeyCode::Char(_) = event.code {
             modifiers.remove(KeyModifiers::SHIFT);
@@ -195,6 +204,22 @@ mod tests {
     fn shifted_chars_match_their_plain_binding() {
         let event = KeyEvent::new(KeyCode::Char('G'), KeyModifiers::SHIFT);
         assert_eq!(Key::from(event), Key::char('G'));
+    }
+
+    #[test]
+    fn ctrl_shift_p_is_a_key_of_its_own() {
+        for c in ['p', 'P'] {
+            let both = KeyModifiers::CONTROL | KeyModifiers::SHIFT;
+            let key = Key::from(KeyEvent::new(KeyCode::Char(c), both));
+            assert_eq!(key, Key::ctrl('P'));
+            assert_eq!(key.notation(), "Ctrl+Shift+P");
+            assert_eq!(Key::parse_notation(&key.vim_notation().unwrap()), [key]);
+        }
+        let plain = KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL);
+        assert_eq!(Key::from(plain).notation(), "Ctrl+P");
+        let other = KeyModifiers::CONTROL | KeyModifiers::SHIFT;
+        let other = Key::from(KeyEvent::new(KeyCode::Char('w'), other));
+        assert_eq!(other, Key::ctrl('w'));
     }
 
     #[test]

@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 
 use super::Key;
 use crate::action::{Action, PutStyle};
-use crate::vim::{FindKind, Mode, Motion, Operator, TextObject};
+use crate::vim::{FindKind, LEADER, Mode, Motion, Operator, TextObject};
 
 /// What a complete key sequence does. The dispatcher combines these with counts and registers.
 #[derive(Debug, Clone, PartialEq)]
@@ -132,6 +132,24 @@ impl Keymap {
             .iter()
             .flat_map(|(&mode, layer)| layer.bindings.keys().map(move |keys| (mode, keys.clone())))
             .collect()
+    }
+
+    /// The keys that do `action` in `mode`, the leader's first, then the shortest.
+    pub fn keys_for(&self, mode: Mode, action: &Action) -> Option<&[Key]> {
+        let bindings = &self.layers.get(&mode)?.bindings;
+        let does = |binding: &Binding| match binding {
+            Binding::Actions(actions) => actions.as_slice() == std::slice::from_ref(action),
+            Binding::Repeat(repeated) => repeated == action,
+            _ => false,
+        };
+        bindings
+            .iter()
+            .filter(|(_, binding)| does(binding))
+            .map(|(keys, _)| keys.as_slice())
+            .min_by_key(|keys| {
+                let is_leader = keys[0] == Key::char(LEADER);
+                (!is_leader, keys.len(), Key::sequence_notation(keys))
+            })
     }
 
     /// The keys that can follow `prefix` in `mode`, each with whether it starts a longer

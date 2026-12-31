@@ -243,6 +243,8 @@ pub struct Branches {
     commit: Option<Commit>,
     /// The tab shown; none: all in one list, as the Git panel's pane has them.
     tab: Option<Tab>,
+    /// What `<CR>` does with a branch instead of switching to it (merge, rebase).
+    picking: Option<Command>,
     /// How far each branch is from the base, once git has told, and where it tells it.
     comparison: Option<Comparison>,
     comparing: Option<Receiver<Option<Comparison>>>,
@@ -288,6 +290,7 @@ impl Branches {
             over_a_list: false,
             commit: None,
             tab: None,
+            picking: None,
             comparison: None,
             comparing: None,
             drawn: RefCell::default(),
@@ -300,13 +303,32 @@ impl Branches {
         self
     }
 
+    /// The list only to pick the branch to merge into the current one, or to rebase it onto.
+    pub fn for_merge(mut self) -> Self {
+        self.picking = Some(Command::Merge);
+        self
+    }
+
+    pub fn for_rebase(mut self) -> Self {
+        self.picking = Some(Command::Rebase);
+        self
+    }
+
+    /// What a branch is being picked for.
+    pub fn picking(&self) -> Option<&'static str> {
+        self.picking.map(|command| match command {
+            Command::Merge => "merge",
+            _ => "rebase",
+        })
+    }
+
     pub fn tab(&self) -> Tab {
         self.tab.unwrap_or(Tab::Branches)
     }
 
     /// `<Tab>`: what is typed stays.
     pub fn next_tab(&mut self) {
-        if let (Some(tab), Stage::List) = (self.tab, &self.stage) {
+        if let (Some(tab), Stage::List, None) = (self.tab, &self.stage, self.picking) {
             self.tab = Some(tab.next());
             self.selected = 0;
         }
@@ -539,7 +561,15 @@ impl Branches {
     /// branches, tags and remotes matching what is typed.
     pub fn rows(&self) -> Vec<Row> {
         if let Some(tab) = self.tab {
-            return self.tab_rows(tab, &self.query);
+            let mut rows = self.tab_rows(tab, &self.query);
+            if self.picking.is_some() {
+                rows.retain(|row| match row {
+                    Row::NewBranch => false,
+                    Row::Branch(index) => !self.branches[*index].is_current,
+                    _ => true,
+                });
+            }
+            return rows;
         }
         let mut groups: Vec<(&str, Vec<Row>)> = Vec::new();
         for row in self.tab_rows(Tab::Branches, &self.query) {
@@ -777,6 +807,9 @@ impl Branches {
         let row = self.selected_row()?;
         let name = self.query.trim().to_string();
         match row {
+            Row::Branch(index) if let Some(command) = self.picking => {
+                self.command(Target::Branch(index), command)
+            }
             Row::Branch(index) if self.tab.is_some() && !self.branches[index].is_current => {
                 Some(Request::Checkout(self.branches[index].clone()))
             }

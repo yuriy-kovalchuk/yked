@@ -335,6 +335,10 @@ const HELP = [
     {"keys": ["\u003cEsc>", "Ctrl+C"], "what": "close (Git Branches: back to the list first)", "why": "close the popup", "steps": "\u003cEsc> closes it; nothing is opened"},
     {"keys": ["\u003cTab>"], "what": "switch tab or field, where the popup has them (in this help: next section)", "why": "switch what the popup searches", "steps": "\u003cTab> in Search Everywhere goes from Files to Text"},
   ]},
+  {"title": "Command palette", "modes": [], "intro": ["The toggles, git, files, searches, windows and themes in one list, each found by its", "name or what others call it, with its own keys beside it. What you ran last comes", "first; what can't run now is left out. Many terminals send Ctrl+Shift+P as Ctrl+P, and", "some keep it for themselves; Ctrl+P and \u003cSpace>sC work in all of them."], "entries": [
+    {"keys": ["Ctrl+P", "Ctrl+Shift+P", "\u003cSpace>sC"], "what": "open the command palette", "why": "do something whose key you don't remember", "steps": "Ctrl+P, type pull, \u003cCR>: Update Project runs"},
+    {"keys": ["\u003cCR>"], "what": "run the selected command; a toggle flips and the list stays open", "why": "set a few toggles in one go", "steps": "Ctrl+P, type show, \u003cCR> flips the selected one; \u003cDown> \u003cCR> the next; \u003cEsc> closes"},
+  ]},
   {"title": "Search Everywhere", "modes": [], "intro": ["Find a file by typing parts of its name; Tab switches to searching the text. The files", "shown lately come first until you type. Names have their git colour and letter, and", "when there is room the selected file, or the code around a match, shows too.", "How the Text tab searches is under \"Find and Replace in Files\"."], "entries": [
     {"keys": ["\u003cSpace>\u003cSpace>", "\u003cSpace>ff"], "what": "open Search Everywhere", "why": "open a file by part of its name", "steps": "\u003cSpace>\u003cSpace>, type mainrs, \u003cCR>: src/main.rs opens"},
     {"keys": ["\u003cTab>"], "what": "switch between the Files and Text tabs", "why": "search the files' text instead of their names", "steps": "\u003cTab> to Text, type a word: every line with it shows"},

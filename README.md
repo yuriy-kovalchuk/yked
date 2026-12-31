@@ -22,7 +22,8 @@ plugins to install, no runtime files and no configuration needed. Copy it anywhe
   and a Markdown preview with images.
 - **Themes.** Graphite (the default), Darcula, Dracula, Nord, Solarized, Gruvbox, Catppuccin, Tokyo Night, One Dark and
   Monokai, switchable from the settings panel (`<Space>us`).
-- **Discoverable.** Press `F1` for every key and command, each with an example.
+- **Discoverable.** `Ctrl+P` opens a command palette with the toggles, git and everything else;
+  `F1` lists every key and command, each with an example.
 
 ## Supported platforms
 

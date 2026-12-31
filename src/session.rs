@@ -35,6 +35,7 @@ use crate::graphics::folder_of;
 use crate::help::Help;
 use crate::input::{Dispatcher, Key, Lookup};
 use crate::merge_view::MergeView;
+use crate::palette::{self, Needs, Palette, Run, Toggle};
 use crate::popup::{Everywhere, EverywhereTab, Popup, QueryInput};
 use crate::project::{FileFilter, ProjectTree, Watch};
 use crate::prompt_history::PromptHistory;
@@ -166,6 +167,8 @@ pub struct Session {
     focus_before_popup: Focus,
     focus: Focus,
     dispatcher: Dispatcher,
+    /// The command palette's entries run before, by name.
+    palette_history: PromptHistory,
     /// Where a drag in the text began, while the button is held.
     drag_anchor: Option<crate::text::Position>,
     /// Whether the Project tool window's edge is being dragged.
@@ -282,6 +285,7 @@ impl Session {
             focus_before_popup: Focus::Editor,
             focus: Focus::Editor,
             dispatcher: Dispatcher::new(default_keymap()),
+            palette_history: PromptHistory::default(),
             sequence_started: Instant::now(),
             drag_anchor: None,
             is_resizing_tree: false,
@@ -320,11 +324,12 @@ impl Session {
     }
 
     /// The same session keeping its recent files in `store` between runs.
-    /// Keeps the `:` commands and the searched patterns in `folder` between runs.
+    /// Keeps the `:` commands, the searched patterns and the palette's last entries in `folder` between runs.
     pub fn with_prompt_history(mut self, folder: PathBuf) -> Self {
         let history = |name| PromptHistory::load(folder.join(name));
         self.editor.set_command_history(history("commands"));
         self.dispatcher.set_search_history(history("searches"));
+        self.palette_history = history("palette");
         self
     }
 
@@ -1096,6 +1101,14 @@ impl Session {
                     self.abort_operation();
                 }
             }
+            Some(Popup::Palette(palette)) if palette.is_asking => {
+                palette.is_asking = false;
+                if key == Key::plain(KeyCode::Enter)
+                    && let Some(entry) = palette.chosen()
+                {
+                    self.run_entry(entry);
+                }
+            }
             _ => return false,
         }
         true
@@ -1174,162 +1187,162 @@ impl Session {
         let is_count = self.dispatcher.is_count_key(mode, key);
         self.recording.push((key, is_count));
         for action in self.dispatcher.feed(mode, key) {
-            // on a Markdown page these mean the line it shows, not where the text was left
-            if matches!(
-                action,
-                Action::Blame { .. }
-                    | Action::OpenDiff
-                    | Action::PreviewHunk
-                    | Action::RollBack { .. }
-            ) {
-                self.editor.follow_page();
-            }
-            match action {
-                Action::Project(action) => self.project_action(action),
-                Action::OpenSearch => {
-                    let everywhere = self.everywhere(self.active_folder());
-                    self.open_popup(Popup::Everywhere(Box::new(everywhere)));
-                }
-                Action::OpenHelp => self.open_help(),
-                Action::OpenRecentFiles => self.open_recent_files(),
-                Action::OpenSettings => self.open_settings(),
-                Action::RecordMacro(register) => self.record_macro(register),
-                Action::PlayMacro { register, count } => self.play_macro(register, count),
-                Action::OpenTabSwitcher => self.open_tab_switcher(),
-                Action::SearchWordInFiles => self.search_word_in_files(),
-                Action::SearchFileLines => self.search_file_lines(),
-                Action::ResumeSearch => self.resume_search(),
-                Action::OpenCommandHistory => {
-                    let picker = CommandPicker::new(self.editor.command_history());
-                    self.open_popup(Popup::Commands(picker));
-                }
-                Action::ExecuteCommandLine
-                    if ex::parse(self.editor.command_line()) == Ok(ExCommand::Help) =>
-                {
-                    self.editor.remember_command_line();
-                    self.editor.apply(&Action::SetMode(Mode::Normal));
-                    self.open_help();
-                }
-                Action::ExecuteCommandLine
-                    if ex::parse(self.editor.command_line()) == Ok(ExCommand::Settings) =>
-                {
-                    self.editor.remember_command_line();
-                    self.editor.apply(&Action::SetMode(Mode::Normal));
-                    self.open_settings();
-                }
-                Action::OpenFindInFiles => self.open_text_search(""),
-                Action::OpenReplaceInFiles => self.open_replace_in_files(),
-                Action::Popup(action) => self.popup_action(action),
-                Action::InsertChar(c)
-                    if matches!(self.popup, Some(Popup::Conflicts(_)))
-                        && self.focus == Focus::Popup =>
-                {
-                    self.conflicts_key(c)
-                }
-                Action::InsertChar('y')
-                    if matches!(self.popup, Some(Popup::Blame(_)))
-                        && self.focus == Focus::Popup =>
-                {
-                    if let Some(Popup::Blame(card)) = &self.popup
-                        && let blame_card::Content::Commit { commit, .. } = &card.content
-                    {
-                        let what = format!("the hash of {}", commit.short_hash());
-                        self.editor.copy(commit.hash.clone(), &what);
-                    }
-                }
-                // the settings panel has no typed text: j and k move in it
-                Action::InsertChar(c @ ('j' | 'k'))
-                    if matches!(self.popup, Some(Popup::Settings(_)))
-                        && self.focus == Focus::Popup =>
-                {
-                    if let Some(popup) = &mut self.popup {
-                        popup.move_by(if c == 'j' { 1 } else { -1 });
-                    }
-                }
-                Action::InsertChar(c)
-                    if matches!(self.popup, Some(Popup::Branches(_)))
-                        && self.focus == Focus::Popup =>
-                {
-                    if let Some(Popup::Branches(branches)) = &mut self.popup
-                        && let Some(request) = branches.key(c)
-                    {
-                        self.run_branch_request(request);
-                    }
-                }
-                Action::InsertChar(c) if self.focus == Focus::Popup => {
-                    if let Some(popup) = &mut self.popup {
-                        popup.type_char(c);
-                    }
-                }
-                Action::InsertChar(c) if self.focus == Focus::Git => {
-                    if let Some(panel) = &mut self.git_panel {
-                        panel.type_char(c);
-                    }
-                }
-                Action::OpenGit { is_file_history } => self.open_git(is_file_history),
-                Action::Git(action) => self.git_action(action),
-                Action::Blame { is_whole_file } => self.blame(is_whole_file),
-                Action::ToggleCommit => self.toggle_commit(),
-                Action::Commit(action) => self.commit_action(action),
-                Action::OpenDiff => self.open_file_diff(),
-                Action::OpenBranches => self.open_branches(),
-                Action::Remote(operation) => self.start_remote(operation),
-                Action::OpenConflicts => self.open_conflicts(),
-                Action::Merge(action) => self.merge_action(action),
-                Action::RollBack { whole_file } => self.roll_back(whole_file),
-                Action::FollowLink => self.follow_link(true),
-                Action::OpenUrlUnderCursor => self.open_url_under_cursor(),
-                Action::OpenFileUnderCursor => self.open_file_under_cursor(),
-                Action::Diff(action) => self.diff_action(action),
-                Action::ToggleProject => self.toggle_project(),
-                Action::NextHunk { forward } => self.next_hunk(forward),
-                Action::EdgeHunk { last } => self.edge_hunk(last),
-                Action::PreviewHunk => self.preview_hunk(),
-                Action::FocusWindow(direction) => {
-                    let is_moved = self.editor.focus_window(direction);
-                    if !is_moved && direction == Direction::Left && self.is_project_shown {
-                        self.focus = Focus::Project;
-                    }
-                }
-                Action::FocusEditor => self.focus = Focus::Editor,
-                Action::RepeatChange { count } => {
-                    self.is_repeatable = false;
-                    self.repeat_change(count);
-                }
-                Action::Undo | Action::Redo => {
-                    self.is_repeatable = false;
-                    self.editor.apply(&action);
-                }
-                Action::ToggleWhitespace => {
-                    self.toggle_view(action, Setting::Whitespace, Editor::shows_whitespace);
-                }
-                Action::ToggleRelativeNumbers => {
-                    self.toggle_view(action, Setting::RelativeNumbers, Editor::relative_numbers);
-                }
-                Action::ToggleAutoPairs => {
-                    self.toggle_view(action, Setting::AutoPairs, Editor::auto_pairs);
-                }
-                action => {
-                    if matches!(
-                        action,
-                        Action::OperateTextObject {
-                            object: TextObject::Hunk,
-                            ..
-                        } | Action::SelectTextObject {
-                            object: TextObject::Hunk,
-                            ..
-                        }
-                    ) {
-                        self.hand_changed_lines();
-                    }
-                    self.editor.apply(&action);
-                }
-            }
+            self.perform(action);
         }
         self.drop_git_panel_behind_editor();
         let changed_text = self.editor.buffer().revision() != self.recording_revision;
         if self.is_idle() && changed_text && self.is_repeatable {
             self.last_change = split_counts(&self.recording);
+        }
+    }
+
+    /// Carries out what a key, or an entry of the command palette, means.
+    fn perform(&mut self, action: Action) {
+        // on a Markdown page these mean the line it shows, not where the text was left
+        if matches!(
+            action,
+            Action::Blame { .. } | Action::OpenDiff | Action::PreviewHunk | Action::RollBack { .. }
+        ) {
+            self.editor.follow_page();
+        }
+        match action {
+            Action::Project(action) => self.project_action(action),
+            Action::OpenSearch => {
+                let everywhere = self.everywhere(self.active_folder());
+                self.open_popup(Popup::Everywhere(Box::new(everywhere)));
+            }
+            Action::OpenHelp => self.open_help(),
+            Action::OpenRecentFiles => self.open_recent_files(),
+            Action::OpenSettings => self.open_settings(),
+            Action::RecordMacro(register) => self.record_macro(register),
+            Action::PlayMacro { register, count } => self.play_macro(register, count),
+            Action::OpenTabSwitcher => self.open_tab_switcher(),
+            Action::SearchWordInFiles => self.search_word_in_files(),
+            Action::SearchFileLines => self.search_file_lines(),
+            Action::ResumeSearch => self.resume_search(),
+            Action::OpenCommandHistory => {
+                let picker = CommandPicker::new(self.editor.command_history());
+                self.open_popup(Popup::Commands(picker));
+            }
+            Action::ExecuteCommandLine
+                if ex::parse(self.editor.command_line()) == Ok(ExCommand::Help) =>
+            {
+                self.editor.remember_command_line();
+                self.editor.apply(&Action::SetMode(Mode::Normal));
+                self.open_help();
+            }
+            Action::ExecuteCommandLine
+                if ex::parse(self.editor.command_line()) == Ok(ExCommand::Settings) =>
+            {
+                self.editor.remember_command_line();
+                self.editor.apply(&Action::SetMode(Mode::Normal));
+                self.open_settings();
+            }
+            Action::OpenPalette => self.open_palette(),
+            Action::OpenFindInFiles => self.open_text_search(""),
+            Action::OpenReplaceInFiles => self.open_replace_in_files(),
+            Action::Popup(action) => self.popup_action(action),
+            Action::InsertChar(c)
+                if matches!(self.popup, Some(Popup::Conflicts(_)))
+                    && self.focus == Focus::Popup =>
+            {
+                self.conflicts_key(c)
+            }
+            Action::InsertChar('y')
+                if matches!(self.popup, Some(Popup::Blame(_))) && self.focus == Focus::Popup =>
+            {
+                if let Some(Popup::Blame(card)) = &self.popup
+                    && let blame_card::Content::Commit { commit, .. } = &card.content
+                {
+                    let what = format!("the hash of {}", commit.short_hash());
+                    self.editor.copy(commit.hash.clone(), &what);
+                }
+            }
+            // the settings panel has no typed text: j and k move in it
+            Action::InsertChar(c @ ('j' | 'k'))
+                if matches!(self.popup, Some(Popup::Settings(_))) && self.focus == Focus::Popup =>
+            {
+                if let Some(popup) = &mut self.popup {
+                    popup.move_by(if c == 'j' { 1 } else { -1 });
+                }
+            }
+            Action::InsertChar(c)
+                if matches!(self.popup, Some(Popup::Branches(_))) && self.focus == Focus::Popup =>
+            {
+                if let Some(Popup::Branches(branches)) = &mut self.popup
+                    && let Some(request) = branches.key(c)
+                {
+                    self.run_branch_request(request);
+                }
+            }
+            Action::InsertChar(c) if self.focus == Focus::Popup => {
+                if let Some(popup) = &mut self.popup {
+                    popup.type_char(c);
+                }
+            }
+            Action::InsertChar(c) if self.focus == Focus::Git => {
+                if let Some(panel) = &mut self.git_panel {
+                    panel.type_char(c);
+                }
+            }
+            Action::OpenGit { is_file_history } => self.open_git(is_file_history),
+            Action::Git(action) => self.git_action(action),
+            Action::Blame { is_whole_file } => self.blame(is_whole_file),
+            Action::ToggleCommit => self.toggle_commit(),
+            Action::Commit(action) => self.commit_action(action),
+            Action::OpenDiff => self.open_file_diff(),
+            Action::OpenBranches => self.open_branches(),
+            Action::Remote(operation) => self.start_remote(operation),
+            Action::OpenConflicts => self.open_conflicts(),
+            Action::Merge(action) => self.merge_action(action),
+            Action::RollBack { whole_file } => self.roll_back(whole_file),
+            Action::FollowLink => self.follow_link(true),
+            Action::OpenUrlUnderCursor => self.open_url_under_cursor(),
+            Action::OpenFileUnderCursor => self.open_file_under_cursor(),
+            Action::Diff(action) => self.diff_action(action),
+            Action::ToggleProject => self.toggle_project(),
+            Action::NextHunk { forward } => self.next_hunk(forward),
+            Action::EdgeHunk { last } => self.edge_hunk(last),
+            Action::PreviewHunk => self.preview_hunk(),
+            Action::FocusWindow(direction) => {
+                let is_moved = self.editor.focus_window(direction);
+                if !is_moved && direction == Direction::Left && self.is_project_shown {
+                    self.focus = Focus::Project;
+                }
+            }
+            Action::FocusEditor => self.focus = Focus::Editor,
+            Action::RepeatChange { count } => {
+                self.is_repeatable = false;
+                self.repeat_change(count);
+            }
+            Action::Undo | Action::Redo => {
+                self.is_repeatable = false;
+                self.editor.apply(&action);
+            }
+            Action::ToggleWhitespace => {
+                self.toggle_view(action, Setting::Whitespace, Editor::shows_whitespace);
+            }
+            Action::ToggleRelativeNumbers => {
+                self.toggle_view(action, Setting::RelativeNumbers, Editor::relative_numbers);
+            }
+            Action::ToggleAutoPairs => {
+                self.toggle_view(action, Setting::AutoPairs, Editor::auto_pairs);
+            }
+            action => {
+                if matches!(
+                    action,
+                    Action::OperateTextObject {
+                        object: TextObject::Hunk,
+                        ..
+                    } | Action::SelectTextObject {
+                        object: TextObject::Hunk,
+                        ..
+                    }
+                ) {
+                    self.hand_changed_lines();
+                }
+                self.editor.apply(&action);
+            }
         }
     }
 
@@ -1706,6 +1719,148 @@ impl Session {
         self.open_popup(Popup::Theme(ThemePicker::new(self.settings.theme())));
     }
 
+    /// Back to where the picker was opened from: the settings panel, or what is behind it.
+    fn leave_theme_picker(&mut self, is_from_settings: bool) {
+        if is_from_settings {
+            self.open_settings();
+        } else {
+            self.close_popup();
+        }
+    }
+
+    /// `Ctrl+P` / `<Space>sC`: the command palette, with what can run now.
+    fn open_palette(&mut self) {
+        let keymap = self.dispatcher.keymap();
+        let items = palette::ENTRIES
+            .iter()
+            .filter(|entry| self.has(entry.needs))
+            .map(|entry| {
+                let action = entry.action();
+                let keys = action.and_then(|action| keymap.keys_for(Mode::Normal, &action));
+                palette::Item {
+                    entry,
+                    keys: keys.map_or(entry.elsewhere.to_string(), Key::sequence_notation),
+                    is_on: self.entry_state(entry),
+                }
+            })
+            .collect();
+        let palette = Palette::new(items, self.palette_history.entries());
+        self.open_popup(Popup::Palette(palette));
+    }
+
+    fn has(&self, needs: Needs) -> bool {
+        let has_file = self.editor.buffer().path().is_some();
+        match needs {
+            Needs::Nothing => true,
+            Needs::Project => self.project.is_some(),
+            Needs::File => has_file,
+            Needs::Preview => self.editor.preview_state().is_some(),
+            Needs::Repository => self.git_root().is_some(),
+            Needs::FileInRepository => has_file && self.git_root().is_some(),
+            Needs::Search => self.last_search.is_some(),
+        }
+    }
+
+    /// Whether a toggle of the palette is on; none for the other entries.
+    fn entry_state(&self, entry: &palette::Entry) -> Option<bool> {
+        let Run::Flip(toggle) = entry.run else {
+            return None;
+        };
+        Some(match toggle {
+            Toggle::Setting(setting) => self.settings.get(setting),
+            Toggle::Tree => self.is_project_shown,
+            Toggle::Preview => self.editor.preview_state() == Some(true),
+            Toggle::Blame => self.editor.buffer().path().is_some_and(|path| {
+                let mut reads = self.blame_reads.iter();
+                self.annotations.contains_key(path)
+                    || reads
+                        .any(|read| read.path == path && matches!(read.purpose, BlameFor::Column))
+            }),
+        })
+    }
+
+    /// Runs an entry of the palette. A toggle leaves it open, to flip another.
+    fn run_entry(&mut self, entry: &'static palette::Entry) {
+        // `.` never repeats what was picked in a list
+        self.is_repeatable = false;
+        self.palette_history.add(entry.name);
+        if let Run::Flip(toggle) = entry.run {
+            self.flip(toggle);
+            if let Some(Popup::Palette(mut palette)) = self.popup.take() {
+                palette.set_states(|entry| self.entry_state(entry));
+                self.popup = Some(Popup::Palette(palette));
+            }
+            return;
+        }
+        self.close_popup();
+        // the selection is what this one searches for
+        let takes_selection = matches!(entry.run, Run::Do(Action::SearchWordInFiles));
+        if self.editor.mode() != Mode::Normal && !takes_selection {
+            self.editor.apply(&Action::SetMode(Mode::Normal));
+        }
+        match &entry.run {
+            Run::Do(action) => {
+                // what changes the tabs or windows goes on there, also from the tree
+                if matches!(
+                    action,
+                    Action::Command(_)
+                        | Action::CloseOtherTabs
+                        | Action::SplitWindow { .. }
+                        | Action::OnlyWindow
+                        | Action::EqualizeWindows
+                        | Action::Fold(_)
+                ) {
+                    self.focus = Focus::Editor;
+                }
+                self.perform(action.clone());
+            }
+            Run::NewBranch => self.open_branches_as(|mut branches| {
+                branches.opened_over_a_list();
+                let current = branches.current().to_string();
+                branches.name_branch(&current);
+                branches
+            }),
+            Run::Merge => self.open_branches_as(Branches::for_merge),
+            Run::Rebase => self.open_branches_as(Branches::for_rebase),
+            Run::UndoCommit => {
+                let Some(root) = self.git_root() else {
+                    return;
+                };
+                match git::head(root) {
+                    Ok(hash) => self.run_branch_request(Request::UndoCommit { hash }),
+                    Err(error) => self.editor.show_message(format!("Undo: {error}")),
+                }
+            }
+            Run::ChooseTheme => {
+                let mut picker = ThemePicker::new(self.settings.theme());
+                picker.is_from_settings = false;
+                self.open_popup(Popup::Theme(picker));
+            }
+            Run::Flip(_) => unreachable!("flipped above"),
+        }
+    }
+
+    /// Flips a toggle of the palette, which stays open and keeps the keys.
+    fn flip(&mut self, toggle: Toggle) {
+        match toggle {
+            Toggle::Setting(setting) => self.toggle_setting(setting),
+            Toggle::Tree if self.is_project_shown => {
+                self.is_project_shown = false;
+                if self.focus_before_popup == Focus::Project {
+                    self.focus_before_popup = Focus::Editor;
+                }
+            }
+            Toggle::Tree => {
+                self.show_project();
+                self.focus = Focus::Popup;
+            }
+            Toggle::Preview => self.perform(Action::TogglePreview),
+            Toggle::Blame => self.perform(Action::Blame {
+                is_whole_file: true,
+            }),
+        }
+    }
+
     /// Flips one setting from the panel: the editor or the tree takes it, the project keeps it.
     fn toggle_setting(&mut self, setting: Setting) {
         match setting {
@@ -1800,6 +1955,16 @@ impl Session {
             }
             return;
         }
+        if let (Some(Popup::Palette(palette)), PopupAction::Open) = (&mut self.popup, action) {
+            if let Some(entry) = palette.chosen() {
+                if entry.asks.is_some() {
+                    palette.is_asking = true;
+                } else {
+                    self.run_entry(entry);
+                }
+            }
+            return;
+        }
         if let (Some(Popup::Settings(panel)), PopupAction::Open) = (&self.popup, action) {
             match panel.selected() {
                 Some(setting) => self.toggle_setting(setting),
@@ -1809,22 +1974,22 @@ impl Session {
             return;
         }
         if let (Some(Popup::Theme(picker)), PopupAction::Open) = (&self.popup, action) {
+            let is_from_settings = picker.is_from_settings;
             if let Some(chosen) = picker.chosen() {
                 self.settings.set_theme(chosen.name);
                 theme::set(chosen);
             }
-            // back to the settings panel, which draws the theme now in force
-            self.open_popup(Popup::Settings(SettingsPanel::new(&self.settings)));
+            self.leave_theme_picker(is_from_settings);
             return;
         }
         if let (Some(Popup::Blame(_)), PopupAction::Open) = (&self.popup, action) {
             self.open_blamed();
             return;
         }
-        if let (Some(Popup::Theme(_)), PopupAction::Close) = (&self.popup, action) {
+        if let (Some(Popup::Theme(picker)), PopupAction::Close) = (&self.popup, action) {
+            let is_from_settings = picker.is_from_settings;
             theme::set(self.kept_theme());
-            // back to where the picker was opened from
-            self.open_popup(Popup::Settings(SettingsPanel::new(&self.settings)));
+            self.leave_theme_picker(is_from_settings);
             return;
         }
         if let Some(Popup::Branches(branches)) = &mut self.popup {
@@ -2813,13 +2978,19 @@ impl Session {
 
     /// `<Space>gb`: the Git Branches popup.
     fn open_branches(&mut self) {
+        self.open_branches_as(|branches| branches);
+    }
+
+    /// The Branches popup, as `shape` makes it: to pick a branch for something, say.
+    fn open_branches_as(&mut self, shape: impl FnOnce(Branches) -> Branches) {
         let Some(root) = self.git_root().map(Path::to_path_buf) else {
             self.editor
                 .show_message("Branches: not in a git repository".to_string());
             return;
         };
         match branch_popup(&root) {
-            Ok(mut popup) => {
+            Ok(popup) => {
+                let mut popup = shape(popup);
                 popup.compare_in_background(&root);
                 self.open_popup(Popup::Branches(Box::new(popup)));
             }
@@ -7106,6 +7277,171 @@ mod tests {
         let (session, _root) = on_folder("resume-none", "<Esc> sR");
         assert!(session.popup().is_none());
         assert_eq!(session.editor().status(), Some("No search to resume"));
+    }
+
+    fn palette(session: &Session) -> &Palette {
+        let Some(Popup::Palette(palette)) = session.popup() else {
+            panic!("the command palette is not open");
+        };
+        palette
+    }
+
+    /// The palette's entry called `name`: its keys and its state.
+    fn palette_item(session: &Session, name: &str) -> Option<(String, Option<bool>)> {
+        let mut shown = palette(session).shown();
+        let (item, _) = shown.find(|(item, _)| item.entry.name == name)?;
+        Some((item.keys.clone(), item.is_on))
+    }
+
+    #[test]
+    fn every_way_into_the_palette_opens_it_and_esc_goes_back() {
+        for keys in ["<C-p>", "<C-P>", " sC"] {
+            for (before, mode) in [
+                ("<Esc>", Mode::Normal),
+                ("<Esc>v", Mode::Visual),
+                ("", Mode::ProjectTree),
+                ("<Esc>  guide<CR><Tab>", Mode::MarkdownPreview),
+            ] {
+                let (mut session, _root) = on_folder("palette-open", before);
+                assert_eq!(session.input_mode(), mode);
+                session.press(keys);
+                assert!(palette(&session).count() > 20, "{keys} in {mode:?}");
+                session.press("<Esc>");
+                assert!(session.popup().is_none());
+                assert_eq!(session.input_mode(), mode);
+            }
+        }
+    }
+
+    #[test]
+    fn a_palette_toggle_flips_shows_its_state_and_leaves_the_list_open() {
+        let (mut session, _root) = on_folder("palette-toggle", "<Esc><C-p>relative line");
+        let name = "Relative line numbers";
+        let keys = "<Space>uL".to_string();
+        assert_eq!(
+            palette_item(&session, name),
+            Some((keys.clone(), Some(false)))
+        );
+        session.press("<CR>");
+        assert!(session.editor().relative_numbers());
+        assert_eq!(palette_item(&session, name), Some((keys, Some(true))));
+        session.press("<CR>");
+        assert!(!session.editor().relative_numbers());
+
+        // hiding the tree the palette was opened from leaves the keys to the text
+        let (mut session, _root) = on_folder("palette-tree", "<C-p>project tree");
+        assert_eq!(
+            palette_item(&session, "Project tree").unwrap().1,
+            Some(true)
+        );
+        session.press("<CR>");
+        assert_eq!(
+            palette_item(&session, "Project tree").unwrap().1,
+            Some(false)
+        );
+        session.press("<CR><CR><Esc>");
+        assert_eq!(session.input_mode(), Mode::Normal);
+        session.press("<C-p>hidden files<CR>");
+        let state = palette_item(&session, "Show hidden files").unwrap().1;
+        assert_eq!(state, Some(true));
+        assert!(session.file_filter().shows_hidden);
+    }
+
+    #[test]
+    fn a_palette_command_runs_as_its_keys_do() {
+        let (mut session, _root) = on_folder("palette-run", "<Esc>  notes<CR>");
+        session.press("<C-p>split right<CR>");
+        assert!(session.popup().is_none());
+        assert_eq!(session.editor().layout().windows().len(), 2);
+        session.press("<C-p>all keys<CR>");
+        assert!(matches!(session.popup(), Some(Popup::Help(_))));
+        session.press("<Esc><Esc>");
+        // the selection is what is searched for
+        session.press("0vl<C-p>word under<CR>");
+        assert_eq!(text_popup(&session).query(), "no");
+        // run last, listed first
+        session.press("<Esc><C-p>");
+        let chosen = palette(&session).chosen().unwrap();
+        assert_eq!(chosen.name, "Find the word under the cursor");
+        // the picker goes back to the text, not to the settings panel
+        session.press("theme<CR>");
+        assert!(matches!(session.popup(), Some(Popup::Theme(_))));
+        session.press("<Esc>");
+        assert!(session.popup().is_none());
+        // from the tree, the text takes the keys
+        session.press(" e<C-p>split below<CR>");
+        assert_eq!(session.input_mode(), Mode::Normal);
+        // nothing found: nothing runs
+        session.press("<C-p>zzzz<CR>");
+        assert_eq!(palette(&session).chosen().map(|entry| entry.name), None);
+    }
+
+    #[test]
+    fn the_palette_leaves_out_what_cannot_run() {
+        let (mut session, _root) = on_folder("palette-needs", "<Esc><C-p>");
+        for name in ["Push", "Preview", "Reload from disk", "Resume search"] {
+            assert_eq!(palette_item(&session, name), None, "{name}");
+        }
+        session.press("<Esc>  guide<CR><C-p>");
+        for name in ["Preview", "Reload from disk", "Resume search"] {
+            assert!(palette_item(&session, name).is_some(), "{name}");
+        }
+        session.press("preview<CR>");
+        assert!(session.editor().is_previewing());
+        assert_eq!(palette_item(&session, "Preview").unwrap().1, Some(true));
+    }
+
+    #[test]
+    fn the_palette_asks_before_it_drops_changes_and_dot_does_not_repeat_it() {
+        let dir = crate::testing::git_repository("palette-git", &[("a.txt", "one\n")]);
+        let mut session = on_repository(&dir, Buffer::open(&dir.join("a.txt")).unwrap());
+        let text = |session: &Session| session.editor().buffer().line(0).to_string();
+        session.press("<Esc>x<C-p>roll back<CR>");
+        assert!(palette(&session).is_asking);
+        session.press("<Esc>");
+        assert!(!palette(&session).is_asking);
+        assert_eq!(text(&session), "ne");
+        session.press("<CR><CR>");
+        assert!(session.popup().is_none());
+        assert_eq!(text(&session), "one");
+        // still the x
+        session.press("0.");
+        assert_eq!(text(&session), "ne");
+    }
+
+    #[test]
+    fn the_palette_makes_merges_and_undoes() {
+        let dir = crate::testing::git_repository("palette-merge", &[("a.txt", "one\n")]);
+        let run = |args: &[&str]| {
+            let output = git::run(&dir, args).unwrap();
+            String::from_utf8(output).unwrap().trim().to_string()
+        };
+        let main = run(&["branch", "--show-current"]);
+        let mut session = on_repository(&dir, Buffer::open(&dir.join("a.txt")).unwrap());
+        session.press("<C-p>new branch<CR>topic<CR>");
+        assert_eq!(run(&["branch", "--show-current"]), "topic");
+        std::fs::write(dir.join("b.txt"), "b\n").unwrap();
+        run(&["add", "b.txt"]);
+        run(&["commit", "-qm", "b"]);
+        run(&["checkout", "-q", &main]);
+        // only another branch can be picked, and a new name makes none
+        session.press("<C-p>merge a<CR>");
+        let Some(Popup::Branches(branches)) = session.popup() else {
+            panic!("no branch to pick");
+        };
+        assert!(matches!(branches.selected_row(), Some(Row::Branch(_))));
+        session.press("nothere<CR>");
+        assert_eq!(run(&["branch", "--list", "nothere"]), "");
+        session.press("<C-u>topic<CR>");
+        assert!(session.popup().is_none());
+        assert_eq!(run(&["branch", "--show-current"]), main);
+        assert!(dir.join("b.txt").exists());
+        let merged = run(&["rev-parse", "HEAD"]);
+        session.press("<C-p>undo last<CR>");
+        assert_eq!(run(&["rev-parse", "HEAD"]), merged, "asked first");
+        session.press("<CR>");
+        assert_ne!(run(&["rev-parse", "HEAD"]), merged);
+        assert!(dir.join("b.txt").exists());
     }
 
     #[test]

@@ -1091,6 +1091,20 @@ fn bind_popups(keymap: &mut Keymap) {
             actions([Action::OpenHelp]),
         );
     }
+    // most terminals send Ctrl+Shift+P as Ctrl+P
+    let leader = [LEADER, 's', 'C'].map(Key::char);
+    for mode in [
+        Mode::Normal,
+        Mode::Visual,
+        Mode::VisualLine,
+        Mode::VisualBlock,
+        Mode::ProjectTree,
+        Mode::MarkdownPreview,
+    ] {
+        for keys in [&[Key::ctrl('p')][..], &[Key::ctrl('P')], &leader] {
+            keymap.bind(mode, keys, actions([Action::OpenPalette]));
+        }
+    }
     let search = [
         (Key::plain(KeyCode::Down), Down),
         (Key::ctrl('n'), Down),

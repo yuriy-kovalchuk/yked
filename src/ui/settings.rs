@@ -153,7 +153,7 @@ fn draw_line(panel: &SettingsPanel, line: settings_panel::Line, width: usize) ->
 }
 
 /// A toggle's state as drawn: its switch and word, lit when on.
-fn switch(state: &str) -> (String, Style) {
+pub(super) fn switch(state: &str) -> (String, Style) {
     let p = theme::active();
     if state == "on" {
         (format!("{SWITCH_ON} on "), Style::new().fg(p.link))

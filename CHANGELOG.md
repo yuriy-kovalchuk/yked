@@ -15,6 +15,8 @@ refuses a tag with no section or an empty one rather than publishing notes nobod
 
 ### Changed
 
+- **A smaller binary**: 1.7 MB less (10%), built for size except for the libraries that do the
+  work of each key, search and highlight.
 - **`:w` refuses to write over a file another program changed** since yked read it, and says so:
   `:w!` writes it anyway, `:e!` reads it again. `:wa`, `:wq`, `:x` and `Ctrl+S` do the same.
 

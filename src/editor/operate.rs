@@ -559,6 +559,19 @@ impl Editor {
             return;
         };
         let replaced = self.content_of(range);
+        // undo brings the cursor back to where the selection began, as in vim
+        if !self.doc.buffer.has_uncommitted_edits() {
+            let cursor = self.view.cursor.pos;
+            self.view.change_start = match range {
+                Range::Chars { start, .. } => start,
+                Range::Lines { .. } if cursor.line < self.view.anchor.line => cursor,
+                Range::Lines { first, .. } => Position::new(first, 0),
+                Range::Block { first, .. } => match range.on_line(&self.doc.buffer, first) {
+                    Range::Chars { start, .. } => start,
+                    _ => Position::new(first, 0),
+                },
+            };
+        }
         self.mode = Mode::Normal;
         match range {
             Range::Chars { start, end } => {
@@ -621,6 +634,29 @@ mod tests {
     use crate::testing::{assert_normal, editor_after, type_keys};
     use crate::text::Buffer;
     use crate::vim::Mode;
+
+    #[test]
+    fn undoing_a_put_over_a_selection_goes_back_to_its_start() {
+        // where Neovim leaves the cursor
+        let start = "|abc def\nghi jkl\nmno pqr";
+        let (abc, ghi) = ("abc def\n", "ghi jkl\nmno pqr");
+        for (keys, expected) in [
+            ("yyVGpu", start.to_string()),
+            ("yyjllVpu", format!("{abc}|{ghi}")),
+            ("yyjllVhpu", format!("{abc}|{ghi}")),
+            ("yyjllVjpu", format!("{abc}|{ghi}")),
+            ("yyjllVjopu", format!("{abc}gh|i jkl\nmno pqr")),
+            ("yyjllVkpu", format!("ab|c def\n{ghi}")),
+            ("yyjllVkPu", format!("ab|c def\n{ghi}")),
+            ("yiwwvjpu", format!("abc |def\n{ghi}")),
+            ("yiwjwvbpu", format!("{abc}|{ghi}")),
+            ("yyjllvkpu", format!("ab|c def\n{ghi}")),
+            ("yiwjll<C-v>jhpu", format!("{abc}g|hi jkl\nmno pqr")),
+            ("yyjll<C-v>khpu", format!("a|bc def\n{ghi}")),
+        ] {
+            assert_normal(&[(start, keys, &expected)]);
+        }
+    }
 
     #[test]
     fn putting_over_every_line_leaves_no_empty_one() {

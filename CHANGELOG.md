@@ -42,6 +42,7 @@ refuses a tag with no section or an empty one rather than publishing notes nobod
   - An image on screen that changes its size on disk; it could also stay or vanish.
 - **Putting text**
   - `p` over a selection of every line (`ggVGp`) no longer leaves an empty line at the end.
+  - Undoing a `p` over a selection brings the cursor back to where the selection began.
 - **Out of date on screen**
   - Open files outside a git repository are read again when another program changes them.
   - The project tree keeps following an open folder that was deleted and made again.

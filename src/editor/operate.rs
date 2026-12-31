@@ -1,12 +1,12 @@
 //! Operators, `p`/`P` and Visual-mode selection handling.
 
 use super::edit::swap_case;
-use super::{Editor, Flash};
+use super::{Editor, Flash, position_after};
 use crate::action::PutStyle;
 use crate::text::{Cursor, Position};
 use crate::vim::register::Register;
 use crate::vim::{
-    Mode, Motion, MotionContext, Operator, Range, TextObject, first_non_blank, indent,
+    Mode, Motion, MotionContext, Operator, Range, TextObject, first_non_blank, indent, last_col,
 };
 
 impl Editor {
@@ -107,7 +107,11 @@ impl Editor {
         if let Operator::Indent | Operator::Outdent = operator {
             // LazyVim maps Visual `>`/`<` to `>gv`/`<gv`, so the selection stays for another shift
             self.mode = mode;
-            self.view.anchor = anchor;
+            // kept on its line, which `<` made shorter
+            let col = anchor
+                .col
+                .min(last_col(&self.doc.buffer, anchor.line, mode));
+            self.view.anchor = Position::new(anchor.line, col);
             self.place_cursor(cursor);
         }
     }
@@ -281,10 +285,8 @@ impl Editor {
         } else {
             let at = self.put_chars(&text, before);
             if style == PutStyle::CursorAfter {
-                let end = self.doc.buffer.char_index(at) + text.chars().count();
-                let end = self.doc.buffer.position_of(end);
                 // the cursor may stand just past the line's end, as in vim
-                self.view.cursor = Cursor::at(end);
+                self.view.cursor = Cursor::at(position_after(at, &text));
             }
         }
     }
@@ -608,7 +610,8 @@ fn range_start(range: Range, chars_start: Position) -> Position {
 
 #[cfg(test)]
 mod tests {
-    use crate::testing::{assert_normal, type_keys};
+    use crate::testing::{assert_normal, editor_after, type_keys};
+    use crate::text::Buffer;
     use crate::vim::Mode;
 
     #[test]
@@ -852,5 +855,12 @@ mod tests {
             ("|ab\ncd", "Vvd", "|b\ncd"),
             ("|a\nb", "yyjVp", "a\n|a"),
         ]);
+    }
+
+    #[test]
+    fn shifting_a_selection_left_keeps_its_start_on_the_text() {
+        let buffer = Buffer::from_text("        a\nb");
+        let editor = editor_after(buffer, "$vj<lt><lt><lt><lt>d");
+        assert_eq!(editor.buffer().text(), "");
     }
 }

@@ -318,6 +318,14 @@ pub fn accept(root: &Path, path: &Path, yours: bool) -> Result<(), String> {
     result.map(drop).map_err(|error| error.to_string())
 }
 
+/// Whether the file still has the lines git marks a conflict with.
+pub fn has_markers(path: &Path) -> bool {
+    let text = std::fs::read(path).unwrap_or_default();
+    let mut lines = text.split(|&byte| byte == b'\n');
+    lines.any(|line| line.starts_with(b"<<<<<<< "))
+        && lines.any(|line| line.starts_with(b">>>>>>> "))
+}
+
 /// Saves a merged text as the file's resolution.
 pub fn resolve(root: &Path, path: &Path, text: &str) -> Result<(), String> {
     let relative = relative(root, path)?;

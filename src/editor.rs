@@ -112,12 +112,13 @@ pub struct Editor {
     confirm_substitute: Option<confirm::ConfirmSubstitute>,
     /// Keeps the text of changed buffers between runs (crash recovery); None keeps none.
     recovery: Option<Recovery>,
-    /// A file whose kept unsaved text waits for the answer to loading it.
-    recovery_offer: Option<PathBuf>,
-    /// The file whose text this editor last kept, so its kept text is dropped when the
-    /// buffer turns clean again (saved or undone back); a file kept by an earlier session
-    /// is left alone until this one changes it.
-    last_kept: Option<PathBuf>,
+    /// The open files whose kept unsaved text waits for the answer to loading it, asked for
+    /// while the file is the active one.
+    recovery_offers: Vec<PathBuf>,
+    /// The files whose text this editor kept, so their kept text is dropped once they have no
+    /// unsaved changes (saved, undone back or closed); a file kept by an earlier session is
+    /// left alone until this one changes it.
+    kept: Vec<PathBuf>,
 }
 
 /// How long copied text stays lit up, as LazyVim's yank highlight.
@@ -192,8 +193,8 @@ impl Editor {
             jump_labels: None,
             confirm_substitute: None,
             recovery: None,
-            recovery_offer: None,
-            last_kept: None,
+            recovery_offers: Vec::new(),
+            kept: Vec::new(),
         }
     }
 
@@ -272,6 +273,9 @@ impl Editor {
 
     /// The message from the last command, if any.
     pub fn status(&self) -> Option<&str> {
+        if self.is_offering_recovery() {
+            return Some(recovery::OFFER);
+        }
         self.status.as_deref()
     }
 
@@ -682,7 +686,7 @@ impl Editor {
                 None => self.status = Some("Already at newest change".to_string()),
             },
             Action::Save => {
-                self.save();
+                self.save(false);
             }
             Action::ExecuteCommandLine => self.execute_command_line(),
             Action::Notify(message) => self.status = Some(message.to_string()),
@@ -773,19 +777,19 @@ impl Editor {
 
     fn run(&mut self, command: ExCommand) {
         match command {
-            ExCommand::Write => {
-                self.save();
+            ExCommand::Write { force } => {
+                self.save(force);
             }
             ExCommand::WriteAll => self.save_all(),
             ExCommand::Quit { force } => self.quit(force),
             ExCommand::QuitAll { force } => self.quit_all(force),
             ExCommand::WriteQuit => {
-                if self.save() {
+                if self.save(false) {
                     self.quit(false);
                 }
             }
             ExCommand::Exit => {
-                if !self.doc.buffer.is_dirty() || self.save() {
+                if !self.doc.buffer.is_dirty() || self.save(false) {
                     self.quit(false);
                 }
             }
@@ -868,6 +872,7 @@ impl Editor {
                 let (doc, error) = Document::new(buffer);
                 self.doc = doc;
                 self.mode = Mode::Normal;
+                self.keep_view_on_text();
                 self.status = error.or(Some(format!("\"{}\" {lines}", path.display())));
             }
             Err(error) => self.status = Some(format!("\"{}\": {error}", path.display())),
@@ -1085,16 +1090,9 @@ impl Editor {
     }
 
     fn insert(&mut self, text: &str) {
-        let Position { line, col } = self.view.cursor.pos;
-        self.doc.buffer.insert(self.view.cursor.pos, text);
-        let end = match text.rsplit_once('\n') {
-            Some((before, after)) => Position::new(
-                line + before.matches('\n').count() + 1,
-                after.chars().count(),
-            ),
-            None => Position::new(line, col + text.chars().count()),
-        };
-        self.place_cursor(end);
+        let at = self.view.cursor.pos;
+        self.doc.buffer.insert(at, text);
+        self.place_cursor(position_after(at, text));
     }
 
     fn delete_backward(&mut self) {
@@ -1152,11 +1150,13 @@ impl Editor {
             return;
         }
         self.doc.rename(path.to_path_buf());
-        self.save();
+        // whether to write over a file at `path` is settled above
+        self.save(true);
     }
 
-    /// Reports the outcome in the status bar; returns whether the file was written.
-    fn save(&mut self) -> bool {
+    /// Reports the outcome in the status bar; returns whether the file was written. One that
+    /// another program changed is only written with `force`.
+    fn save(&mut self, force: bool) -> bool {
         // text typed so far becomes its own undo step, so "modified" is right after the save
         self.doc.buffer.commit_change(self.view.change_start);
         let name = self
@@ -1164,7 +1164,7 @@ impl Editor {
             .buffer
             .path()
             .map_or_else(String::new, |path| path.display().to_string());
-        let result = self.doc.buffer.save();
+        let result = self.doc.save(force);
         self.status = Some(match &result {
             Ok(()) => format!(
                 "\"{name}\" written, {}",
@@ -1175,6 +1175,17 @@ impl Editor {
         result.is_ok()
     }
 
+    /// After the active file's text was read again: the cursor and the selection's other end
+    /// stay on it, and folds, whose lines may be others now, open.
+    fn keep_view_on_text(&mut self) {
+        self.view.folds = Folds::default();
+        self.place_cursor(self.view.cursor.pos);
+        let line = self.view.anchor.line.min(self.doc.buffer.last_line());
+        let col = self.view.anchor.col;
+        let col = col.min(last_col(&self.doc.buffer, line, self.mode));
+        self.view.anchor = Position::new(line, col);
+    }
+
     /// Moves the cursor to `pos`, kept within what the mode allows, and remembers its column.
     /// The cursor to `pos`, kept on the text: on the last line when `pos` is below it, and on
     /// the line's last char when past its end.
@@ -1182,6 +1193,17 @@ impl Editor {
         let line = pos.line.min(self.doc.buffer.last_line());
         let col = pos.col.min(last_col(&self.doc.buffer, line, self.mode));
         self.view.cursor = Cursor::at(Position::new(line, col));
+    }
+}
+
+/// Where `text` ends once it is put in at `at`.
+fn position_after(at: Position, text: &str) -> Position {
+    match text.rsplit_once('\n') {
+        Some((before, after)) => Position::new(
+            at.line + before.matches('\n').count() + 1,
+            after.chars().count(),
+        ),
+        None => Position::new(at.line, at.col + text.chars().count()),
     }
 }
 
@@ -1243,7 +1265,7 @@ impl Editor {
 mod tests {
     use super::*;
     use crate::session::Session;
-    use crate::testing::{assert_normal, editor_after, keys, marked, type_keys};
+    use crate::testing::{assert_normal, editor_after, keys, marked, type_keys, typed_into};
 
     #[test]
     fn n_always_searches_down_and_capital_n_up_as_lazyvim() {
@@ -1837,5 +1859,67 @@ mod tests {
     fn unknown_commands_are_reported() {
         let editor = editor_after(Buffer::from_text("a"), ":nope<CR>");
         assert_eq!(editor.status(), Some("E492: Not an editor command: nope"));
+    }
+
+    #[test]
+    fn reading_a_shorter_file_again_keeps_the_cursor_on_the_text() {
+        let dir = crate::testing::TempDir::new("reload-shorter");
+        let path = dir.join("a.txt");
+        std::fs::write(&path, "a\nb\n").unwrap();
+        let editor = editor_after(Buffer::open(&path).unwrap(), "Gonew<Esc>:e!<CR>l");
+        assert_eq!(editor.buffer().text(), "a\nb");
+        assert_eq!(editor.cursor().pos.line, 1);
+    }
+
+    #[test]
+    fn a_file_changed_by_another_program_is_only_overwritten_when_forced() {
+        let dir = crate::testing::TempDir::new("changed-outside");
+        let path = dir.join("a.txt");
+        let on_disk = || std::fs::read_to_string(&path).unwrap();
+        for save in [":w<CR>", ":wa<CR>", ":wq<CR>"] {
+            std::fs::write(&path, "a\n").unwrap();
+            let mut editor = editor_after(Buffer::open(&path).unwrap(), "x");
+            std::fs::write(&path, "theirs\n").unwrap();
+            editor = typed_into(editor, save);
+            assert_eq!(on_disk(), "theirs\n", "{save}");
+            assert!(editor.buffer().is_dirty(), "{save}");
+            let status = editor.status().unwrap_or_default();
+            assert!(status.contains("changed on disk"), "{save}: {status}");
+
+            editor = typed_into(editor, ":w!<CR>");
+            assert_eq!(on_disk(), "\n", "{save}");
+            // what yked wrote itself is no change by another program
+            editor = typed_into(editor, "ib<Esc>:w<CR>");
+            assert_eq!(on_disk(), "b\n", "{save}");
+        }
+        // written again with the same text, or deleted: nothing is lost by saving
+        let mut editor = editor_after(Buffer::open(&path).unwrap(), "ix<Esc>");
+        std::fs::write(&path, "b\n").unwrap();
+        editor = typed_into(editor, ":w<CR>");
+        assert_eq!(on_disk(), "xb\n");
+        std::fs::remove_file(&path).unwrap();
+        typed_into(editor, ":w<CR>");
+        assert_eq!(on_disk(), "xb\n");
+    }
+
+    #[test]
+    fn lines_added_to_a_crlf_file_end_as_its_others() {
+        let dir = crate::testing::TempDir::new("crlf-edits");
+        let path = dir.join("a.txt");
+        let cases = [
+            ("ox<Esc>", "a\r\nx\r\nb\r\n"),
+            ("Ox<Esc>", "x\r\na\r\nb\r\n"),
+            ("Ax<CR>y<Esc>", "ax\r\ny\r\nb\r\n"),
+            ("yyp", "a\r\na\r\nb\r\n"),
+            ("yyGp", "a\r\nb\r\na\r\n"),
+            ("Vjrx", "x\r\nx\r\n"),
+            ("ox<Esc>u", "a\r\nb\r\n"),
+            (":s/a/1\\r2/<CR>", "1\r\n2\r\nb\r\n"),
+        ];
+        for (keys, expected) in cases {
+            std::fs::write(&path, "a\r\nb\r\n").unwrap();
+            editor_after(Buffer::open(&path).unwrap(), &format!("{keys}:w<CR>"));
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), expected, "{keys}");
+        }
     }
 }

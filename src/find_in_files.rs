@@ -290,7 +290,15 @@ impl FindInFiles {
             .as_ref()
             .is_none_or(|preview| preview.path != found.path);
         if is_stale {
-            let buffer = Buffer::open(&found.path).ok()?;
+            // the text that was searched
+            let unsaved = (!self.open_texts.is_empty())
+                .then(|| found.path.canonicalize().ok())
+                .flatten()
+                .and_then(|full| self.open_texts.get(&full));
+            let buffer = match unsaved {
+                Some(text) => Buffer::from_text(text),
+                None => Buffer::open(&found.path).ok()?,
+            };
             let syntax = Language::for_path(&found.path)
                 .and_then(|language| Syntax::new(language, &buffer).ok());
             *self.preview.borrow_mut() = Some(Preview {
@@ -564,7 +572,7 @@ fn search_file(root: &Path, path: &Path, regex: &Regex, open_texts: &OpenTexts) 
         .flatten()
         .and_then(|full| open_texts.get(&full));
     let lines: Box<dyn Iterator<Item = std::io::Result<Cow<'_, str>>>> = match unsaved {
-        Some(text) => Box::new(std::iter::once(Ok(Cow::Borrowed(text.as_str())))),
+        Some(text) => Box::new(text.lines().map(|line| Ok(Cow::Borrowed(line)))),
         None => Box::new(
             file_lines(path)
                 .into_iter()

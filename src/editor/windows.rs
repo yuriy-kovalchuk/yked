@@ -107,7 +107,7 @@ impl Editor {
         }
     }
 
-    fn documents(&self) -> impl Iterator<Item = (DocumentId, &Document)> {
+    pub(super) fn documents(&self) -> impl Iterator<Item = (DocumentId, &Document)> {
         std::iter::once((self.doc_id, &self.doc))
             .chain(self.docs.iter().map(|(id, doc)| (*id, doc)))
     }
@@ -214,12 +214,17 @@ impl Editor {
     /// those with unsaved edits are left alone. Returns how many came back.
     pub fn reload_changed_files(&mut self) -> usize {
         let mut reloaded = 0;
+        let active = self.doc.buffer.revision();
         let folder = self.undo_folder.clone();
         let documents = std::iter::once(&mut self.doc).chain(self.docs.values_mut());
         for doc in documents.filter(|doc| !doc.buffer.is_dirty()) {
             let Some(mut fresh) = doc.buffer.path().and_then(|path| Buffer::open(path).ok()) else {
                 continue;
             };
+            // the text of a file that went stays, to be saved again
+            if !fresh.is_on_disk() {
+                continue;
+            }
             if let Some(folder) = &folder {
                 fresh.keep_undo_in(folder);
             }
@@ -228,8 +233,8 @@ impl Editor {
                 reloaded += 1;
             }
         }
-        if reloaded > 0 {
-            self.place_cursor(self.view.cursor.pos);
+        if self.doc.buffer.revision() != active {
+            self.keep_view_on_text();
         }
         reloaded
     }
@@ -249,9 +254,10 @@ impl Editor {
             self.docs.insert(id, doc);
             self.add_tab(id);
         }
-        if let Some(path) = offer {
-            self.recovery_offer = Some(path);
-            self.status = Some(crate::editor::recovery::OFFER.to_string());
+        if let Some(path) = offer
+            && !self.recovery_offers.contains(&path)
+        {
+            self.recovery_offers.push(path);
         }
     }
 
@@ -518,7 +524,7 @@ impl Editor {
         let mut written = 0;
         let documents = std::iter::once(&mut self.doc).chain(self.docs.values_mut());
         for doc in documents.filter(|doc| doc.buffer.is_dirty()) {
-            match doc.buffer.save() {
+            match doc.save(false) {
                 Ok(()) => written += 1,
                 Err(error) => failures.push(format!("{}: {error}", doc.name())),
             }
@@ -531,15 +537,15 @@ impl Editor {
     }
 
     /// Saves the open file `path` if it has unsaved changes, before git works on it; other
-    /// files are left as they are.
-    pub fn save_file(&mut self, path: &Path) {
+    /// files are left as they are. `force` writes over what another program changed.
+    pub fn save_file(&mut self, path: &Path, force: bool) {
         if self.doc.is_file(path) {
             self.doc.buffer.commit_change(self.view.change_start);
         }
         let mut failures = Vec::new();
         let documents = std::iter::once(&mut self.doc).chain(self.docs.values_mut());
         for doc in documents.filter(|doc| doc.buffer.is_dirty() && doc.is_file(path)) {
-            if let Err(error) = doc.buffer.save() {
+            if let Err(error) = doc.save(force) {
                 failures.push(format!("{}: {error}", doc.name()));
             }
         }

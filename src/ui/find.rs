@@ -326,7 +326,11 @@ pub(super) fn render_code(
 ) {
     let buffer = &preview.buffer;
     let height: usize = area.height.into();
-    let top = found.map_or(0, |found| found.line.saturating_sub(height / 2));
+    // the file may have become shorter since it was searched
+    let top = found.map_or(0, |found| {
+        let line = found.line.min(buffer.last_line());
+        line.saturating_sub(height / 2)
+    });
     let visible = top..buffer.line_count().min(top + height);
     let highlights = preview.syntax.as_ref().map_or_else(Vec::new, |syntax| {
         syntax.highlights(buffer, visible.clone())

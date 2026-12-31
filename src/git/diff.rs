@@ -12,6 +12,19 @@ use super::{Change, FileStatus, Status, run};
 /// How long a diff may take before it settles for a rougher answer; huge rewrites stay fast.
 const DIFF_TIMEOUT: Duration = Duration::from_millis(50);
 
+/// `base` against `current` line by line. Only `\n` breaks a line, as for `str::lines`, the
+/// editor and git; `diff_lines` breaks at a lone `\r` too, and its line numbers would be off.
+pub(super) fn line_diff<'a>(
+    base: &'a str,
+    current: &'a str,
+    timeout: Duration,
+) -> TextDiff<'a, 'a, str> {
+    let lines = |text: &'a str| text.split_inclusive('\n').collect::<Vec<_>>();
+    TextDiff::configure()
+        .timeout(timeout)
+        .diff_slices(&lines(base), &lines(current))
+}
+
 /// Lines that changed together.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Hunk {
@@ -73,9 +86,7 @@ pub enum DiffLineKind {
 /// `base` turned into `current` as a unified diff: the changed lines with a few unchanged
 /// ones around them, and a gap where more were left out.
 pub fn unified(base: &str, current: &str) -> Vec<DiffLine> {
-    let diff = TextDiff::configure()
-        .timeout(DIFF_TIMEOUT)
-        .diff_lines(base, current);
+    let diff = line_diff(base, current, DIFF_TIMEOUT);
     let mut lines: Vec<DiffLine> = Vec::new();
     // changed lines in a row form one block, numbered as `change_blocks` numbers them
     let mut blocks = 0;
@@ -132,9 +143,7 @@ pub enum RowKind {
 
 /// `base` and `current` lined up row by row, as a side-by-side diff shows them.
 pub fn side_by_side(base: &str, current: &str) -> Vec<DiffRow> {
-    let diff = TextDiff::configure()
-        .timeout(DIFF_TIMEOUT)
-        .diff_lines(base, current);
+    let diff = line_diff(base, current, DIFF_TIMEOUT);
     let mut rows = Vec::new();
     for op in diff.ops() {
         let (tag, old, new) = op.as_tag_tuple();
@@ -196,9 +205,7 @@ pub fn change_blocks(rows: &[DiffRow]) -> Vec<ChangeBlock> {
 /// line taken goes, an added one taken comes in): what a partial commit records. The lines
 /// are those `unified` shows, so their ids match.
 pub fn apply_lines(base: &str, current: &str, is_taken: impl Fn(LineId) -> bool) -> String {
-    let diff = TextDiff::configure()
-        .timeout(DIFF_TIMEOUT)
-        .diff_lines(base, current);
+    let diff = line_diff(base, current, DIFF_TIMEOUT);
     let mut text = String::new();
     for change in diff.iter_all_changes() {
         let is_kept = match change.tag() {
@@ -340,9 +347,7 @@ pub fn line_counts(root: &Path, changes: &[Change]) -> HashMap<PathBuf, (usize, 
 
 /// The hunks that turn `base` into `current`, lines numbered as in `current`.
 pub fn hunks(base: &str, current: &str) -> Vec<Hunk> {
-    let diff = TextDiff::configure()
-        .timeout(DIFF_TIMEOUT)
-        .diff_lines(base, current);
+    let diff = line_diff(base, current, DIFF_TIMEOUT);
     diff.ops()
         .iter()
         .filter_map(|op| match *op {
@@ -685,5 +690,20 @@ mod tests {
             line_counts(&dir, status.changes())[&dir.join("b.txt")],
             (0, 0)
         );
+    }
+
+    #[test]
+    fn a_lone_carriage_return_does_not_break_a_line() {
+        let (base, current) = ("a\r\r\nb\nc\n", "a\r\r\nb\nd\n");
+        assert_eq!(hunks(base, current), [hunk(2..3, HunkKind::Modified)]);
+        let rows = side_by_side(base, current);
+        assert_eq!(rows.len(), 3);
+        assert_eq!((rows[2].old, rows[2].new), (Some(2), Some(2)));
+        let changed: Vec<_> = unified(base, current)
+            .iter()
+            .filter_map(DiffLine::id)
+            .collect();
+        assert_eq!(changed, [LineId::Old(3), LineId::New(3)]);
+        assert_eq!(apply_lines(base, current, |_| true), current);
     }
 }

@@ -55,6 +55,8 @@ impl Recovery {
     /// The file `path`'s text is kept in: its whole path made of file-name-safe characters,
     /// with a hash of the path so two paths never share one file.
     fn file_for(&self, path: &Path) -> PathBuf {
+        // `README.md` is another file in every folder yked is started in
+        let path = &std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
         let name: String = path
             .to_string_lossy()
             .chars()
@@ -128,5 +130,13 @@ mod tests {
         recovery.clear(&file);
         recovery.store(&file, "fourth");
         assert_eq!(recovery.load(&file).as_deref(), Some("fourth"));
+    }
+
+    #[test]
+    fn a_relative_path_is_kept_as_the_file_it_names() {
+        let dir = TempDir::new("recovery-relative");
+        let mut recovery = Recovery::new(dir.path().join("kept"));
+        recovery.store(Path::new("a.txt"), "kept");
+        assert!(recovery.has(&std::env::current_dir().unwrap().join("a.txt")));
     }
 }

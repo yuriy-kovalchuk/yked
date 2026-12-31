@@ -2488,6 +2488,14 @@ pub const SECTIONS: &[Section] = &[
                     ":w<CR> writes it and says how many lines",
                 ),
             entry(
+                &[":w!"],
+                "save over what another program changed in the file (:w refuses then)",
+            )
+            .steps(
+                "keep your version when a file also changed outside yked",
+                ":w<CR> says the file changed on disk; :w!<CR> writes yours, :e!<CR> takes the other",
+            ),
+            entry(
                 &[":w {path}"],
                 "write a copy to {path} (:w! over an existing file); a new file takes the name",
             )

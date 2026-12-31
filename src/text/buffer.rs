@@ -31,6 +31,11 @@ fn next_revision() -> usize {
 pub struct Buffer {
     text: Rope,
     final_newline: &'static str,
+    /// Lines end in `\r\n` in this file, so line breaks put in do too.
+    is_crlf: bool,
+    /// The file's text and final line ending when it was last read or written; None when there
+    /// was no file. The rope shares its text with `text`, so it costs little.
+    on_disk: Option<(Rope, &'static str)>,
     path: Option<PathBuf>,
     history: History,
     /// Changes with every change to the text, including undo and redo; never the same in two
@@ -80,16 +85,22 @@ impl TextChange {
 impl Buffer {
     /// Loads `path`; a missing file opens empty and is created on the first save.
     pub fn open(path: &Path) -> io::Result<Self> {
-        let (text, final_newline) = match File::open(path) {
-            // an image file is shown as an image, not as text: its bytes stay out of the rope
-            Ok(_) if payload::opens_as_an_image_tab(path) => (Rope::new(), NEW_FILE_ENDING),
-            Ok(file) => split_final_newline(Rope::from_reader(BufReader::new(file))?),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => (Rope::new(), NEW_FILE_ENDING),
-            Err(error) => return Err(error),
+        // an image file is shown as an image, not as text: its bytes stay out of the rope
+        let on_disk = if payload::opens_as_an_image_tab(path) {
+            None
+        } else {
+            read_text(path)?
         };
+        let (text, final_newline) = on_disk.clone().unwrap_or((Rope::new(), NEW_FILE_ENDING));
+        let first_line = text.line(0);
+        let len = first_line.len_chars();
+        let is_crlf = final_newline == "\r\n"
+            || len > 1 && first_line.char(len - 1) == '\n' && first_line.char(len - 2) == '\r';
         Ok(Self {
             text,
             final_newline,
+            is_crlf,
+            on_disk,
             path: Some(path.to_path_buf()),
             history: History::default(),
             revision: next_revision(),
@@ -156,7 +167,11 @@ impl Buffer {
         self.text.line(line).slice(..self.line_len(line))
     }
 
+    /// Puts `text` in at `at`; in a file whose lines end in `\r\n`, its line breaks do too.
     pub fn insert(&mut self, at: Position, text: &str) {
+        let crlf = (self.is_crlf && text.contains('\n'))
+            .then(|| text.replace("\r\n", "\n").replace('\n', "\r\n"));
+        let text = crlf.as_deref().unwrap_or(text);
         let at = self.char_index(at);
         self.splice(at, 0, text);
         self.history.record(Edit {
@@ -285,9 +300,32 @@ impl Buffer {
             .as_ref()
             .ok_or_else(|| io::Error::other("no file name"))?;
         self.write_copy(path)?;
+        self.on_disk = Some((self.text.clone(), self.final_newline));
         self.history.mark_saved();
         self.write_undo();
         Ok(())
+    }
+
+    /// Whether there was a file when it was last read or written.
+    pub fn is_on_disk(&self) -> bool {
+        self.on_disk.is_some()
+    }
+
+    /// Whether another program changed the file since it was read or written here, so saving
+    /// would lose its change. A file that went is no such change: saving makes it again.
+    pub fn is_changed_outside(&self) -> bool {
+        let Some(path) = &self.path else {
+            return false;
+        };
+        if payload::opens_as_an_image_tab(path) {
+            return false;
+        }
+        match read_text(path) {
+            Ok(None) => false,
+            Ok(now) => now != self.on_disk,
+            // no text any more, or it can't be read
+            Err(_) => true,
+        }
     }
 
     /// Writes the text to `path`, leaving the buffer as it is (`:w {path}`).
@@ -391,6 +429,17 @@ impl Buffer {
 
     pub fn char_index(&self, at: Position) -> usize {
         self.text.line_to_char(at.line) + at.col
+    }
+}
+
+/// The text of the file at `path` and its final line ending; None when there is no file.
+fn read_text(path: &Path) -> io::Result<Option<(Rope, &'static str)>> {
+    match File::open(path) {
+        Ok(file) => Rope::from_reader(BufReader::new(file))
+            .map(split_final_newline)
+            .map(Some),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
     }
 }
 

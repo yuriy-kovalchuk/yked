@@ -652,6 +652,13 @@ impl CommitPanel {
             .iter()
             .filter(|change| self.is_checked(&change.path))
         {
+            if change.status == FileStatus::Conflict && git::merge::has_markers(&change.path) {
+                let name = change.path.strip_prefix(root).unwrap_or(&change.path);
+                return Err(format!(
+                    "Commit: {} still has conflict markers; resolve its conflicts first",
+                    name.display()
+                ));
+            }
             files.push((change.clone(), self.partial_text(root, change)?));
         }
         if files.is_empty() && !self.is_amend {
@@ -1184,6 +1191,32 @@ mod tests {
         panel.message_box_mut().set_text("The last one, better");
         panel.toggle_amend(last);
         assert_eq!(panel.message_box().text(), "The last one, better");
+    }
+
+    #[test]
+    fn conflict_markers_are_not_committed() {
+        let dir = git_repository("commit-markers", &[("a.txt", "a\n")]);
+        let path = dir.join("a.txt");
+        git::branch::new_branch(&dir, "other", "main").unwrap();
+        std::fs::write(&path, "theirs\n").unwrap();
+        crate::testing::commit_all(&dir, "theirs");
+        git::run(&dir, &["checkout", "-q", "main"]).unwrap();
+        std::fs::write(&path, "ours\n").unwrap();
+        crate::testing::commit_all(&dir, "ours");
+        assert!(git::branch::merge(&dir, "other").is_err());
+
+        let mut panel = CommitPanel::default();
+        panel.update(&dir, &git::status(&dir).unwrap());
+        assert_eq!(names(&panel), [("a.txt".to_string(), true)]);
+        panel.message_box_mut().set_text("Merge other");
+        assert_eq!(
+            panel.prepare(&dir).err().as_deref(),
+            Some("Commit: a.txt still has conflict markers; resolve its conflicts first")
+        );
+        // resolved by hand in the editor: committing it says so to git
+        std::fs::write(&path, "both\n").unwrap();
+        panel.prepare(&dir).unwrap().run().unwrap();
+        assert!(git::status(&dir).unwrap().changes().is_empty());
     }
 
     #[test]

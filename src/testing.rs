@@ -52,7 +52,8 @@ pub fn editor_after(buffer: Buffer, notation: &str) -> Editor {
     typed_into(Editor::for_test(buffer), notation)
 }
 
-fn typed_into(editor: Editor, notation: &str) -> Editor {
+/// The editor after typing `notation` into it.
+pub fn typed_into(editor: Editor, notation: &str) -> Editor {
     let mut session = Session::new(editor);
     session.press(notation);
     session.into_editor()

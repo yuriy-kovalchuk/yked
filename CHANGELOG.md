@@ -7,6 +7,43 @@ refuses a tag with no section or an empty one rather than publishing notes nobod
 
 ## [Unreleased]
 
+### Changed
+
+- **`:w` refuses to write over a file another program changed** since yked read it, and says so:
+  `:w!` writes it anyway, `:e!` reads it again. `:wa`, `:wq`, `:x` and `Ctrl+S` do the same.
+
+### Fixed
+
+- **Lost work**
+  - Rolling back or committing a file named like `[id].tsx` no longer takes `i.tsx` along: git is
+    told that names are no patterns.
+  - Copying a folder and pasting it with that folder selected is refused, instead of copying it
+    into itself hundreds of times.
+  - Unsaved text kept from a crash is offered for the first file on the command line too, is only
+    loaded into its own file, and is dropped once the file is saved, closed or its changes are
+    dropped. Files of the same relative name in two projects no longer share it.
+  - Replace in Files reaches every line of a tab with unsaved changes, and counts what it
+    replaced.
+  - Lines added to a file with Windows line endings (`\r\n`) end like its others.
+  - Smart Checkout and Update Project no longer bring back an older stash when there was nothing
+    to put away. An untracked file in the way of a checkout is named.
+  - An Update Project that fails brings your local changes back, or says they are in the stash.
+  - A file with conflict markers left in it is not committed.
+  - A file deleted by another program keeps its text in its tab, instead of turning empty.
+- **Crashes**
+  - `:m` and `:t` to a line past the end say `E16: Invalid range`.
+  - `:e!`, or a reload from disk, that leaves the file shorter than where the cursor was.
+  - `<BS>` at the start of a line in a block insert (`Ctrl+V I`).
+  - `<` on a Visual selection that starts in the indent it takes away.
+  - Replace in Files in an open file that became shorter or longer on disk.
+  - A long code line with an emoji like ⚠️ in the Markdown preview.
+  - The diff of a file with a carriage return inside a line.
+  - An image on screen that changes its size on disk; it could also stay or vanish.
+- **Out of date on screen**
+  - Open files outside a git repository are read again when another program changes them.
+  - The project tree keeps following an open folder that was deleted and made again.
+  - Commits made in another terminal show in a git worktree and a submodule too.
+
 ## [0.1.0-alpha.5] - 2026-12-23
 
 ### Added

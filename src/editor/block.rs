@@ -104,12 +104,16 @@ impl Editor {
     pub(super) fn finish_block_insert(&mut self) -> Option<Position> {
         let insert = self.view.block_insert.take()?;
         let at = insert.at;
+        // `<BS>` may have joined the line to the one above: there may be no line `at` any more
+        if self.view.cursor.pos.line != at.line {
+            return None;
+        }
         let added = self
             .doc
             .buffer
             .line_len(at.line)
             .checked_sub(insert.first_len)?;
-        if self.view.cursor.pos.line != at.line || added == 0 {
+        if added == 0 {
             return None;
         }
         let typed = self
@@ -258,5 +262,16 @@ mod tests {
             type_keys("|ab", "v<C-v><C-v>"),
             ("|ab".to_string(), Mode::Normal)
         );
+    }
+
+    #[test]
+    fn a_block_insert_that_joins_its_line_to_the_one_above_ends_there() {
+        for keys in ["<C-v>I<BS><Esc>", "<C-v>c<BS><Esc>", "<C-v>I<C-u><Esc>"] {
+            let editor = crate::testing::editor_after(
+                crate::text::Buffer::from_text("a\nb"),
+                &format!("G0{keys}"),
+            );
+            assert_eq!(editor.buffer().line_count(), 1, "{keys}");
+        }
     }
 }

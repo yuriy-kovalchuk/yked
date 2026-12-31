@@ -186,11 +186,12 @@ struct Sent {
     next_id: u32,
 }
 
-/// One placement on screen: where, its number among the image's placements, and the frame
-/// it shows.
+/// One placement on screen: where, the image as the terminal got it (the file may have
+/// changed or gone since), its number among the image's placements, and the frame it shows.
 #[derive(Clone, PartialEq, Eq)]
 struct Shown {
     placement: Placement,
+    held: Held,
     number: u32,
     frame: usize,
 }
@@ -259,12 +260,6 @@ fn pixels(placement: &Placement, info: &payload::Info) -> payload::Target {
     )
 }
 
-/// Whether a shown placement is the image `held` names.
-fn is_held(placement: &Placement, held: &Held) -> bool {
-    placement.path == held.0
-        && payload::info(&placement.path).is_some_and(|info| pixels(placement, &info) == held.1)
-}
-
 /// Shows exactly `desired`: a placement that did not move is left alone, one that moved or
 /// resized keeps its bytes and only its placement moves, one that is gone is deleted, and a
 /// file that changed is sent again. An animation's frames are all sent once, and the one due
@@ -282,14 +277,7 @@ pub fn next_frame_in() -> Option<Duration> {
     SENT.with_borrow(|sent| {
         sent.shown
             .iter()
-            .filter_map(|shown| {
-                let info = payload::info(&shown.placement.path)?;
-                let held: Held = (
-                    shown.placement.path.clone(),
-                    pixels(&shown.placement, &info),
-                );
-                sent.held.get(&held)?.next_frame_in(now)
-            })
+            .filter_map(|shown| sent.held.get(&shown.held)?.next_frame_in(now))
             .min()
     })
 }
@@ -305,10 +293,7 @@ fn sync_to(desired: &[Placement], now: Instant, out: &mut impl Write) {
             };
             let held: Held = (placement.path.clone(), pixels(placement, &info));
             // the same image shown twice is one image with two placements
-            let number = 1 + shown
-                .iter()
-                .filter(|old| is_held(&old.placement, &held))
-                .count() as u32;
+            let number = 1 + shown.iter().filter(|old| old.held == held).count() as u32;
             if sent
                 .held
                 .get(&held)
@@ -319,7 +304,7 @@ fn sync_to(desired: &[Placement], now: Instant, out: &mut impl Write) {
                     for &id in &sent.ids[&held] {
                         commands += &protocol::delete(id);
                     }
-                    sent.shown.retain(|old| !is_held(&old.placement, &held));
+                    sent.shown.retain(|old| old.held != held);
                 }
                 let payload = match payload::load(&placement.path, held.1) {
                     payload::Load::Ready(payload) => payload,
@@ -346,6 +331,7 @@ fn sync_to(desired: &[Placement], now: Instant, out: &mut impl Write) {
             let frame = holding.frame_at(now);
             let here = Shown {
                 placement: placement.clone(),
+                held: held.clone(),
                 number,
                 frame,
             };
@@ -356,7 +342,7 @@ fn sync_to(desired: &[Placement], now: Instant, out: &mut impl Write) {
             let ids = &sent.ids[&held];
             // the same number showing another frame is another image's placement: it goes
             for old in &sent.shown {
-                if is_held(&old.placement, &held) && old.number == number && old.frame != frame {
+                if old.held == held && old.number == number && old.frame != frame {
                     commands += &protocol::delete_placement(ids[old.frame], number);
                 }
             }
@@ -367,20 +353,17 @@ fn sync_to(desired: &[Placement], now: Instant, out: &mut impl Write) {
             shown.push(here);
         }
         for gone in &sent.shown {
-            let Some(info) = payload::info(&gone.placement.path) else {
-                continue;
-            };
-            let held: Held = (gone.placement.path.clone(), pixels(&gone.placement, &info));
+            let held = &gone.held;
             if shown
                 .iter()
-                .any(|new| is_held(&new.placement, &held) && new.number == gone.number)
+                .any(|new| new.held == *held && new.number == gone.number)
             {
                 continue;
             }
-            let ids = &sent.ids[&held];
-            if shown.iter().any(|new| is_held(&new.placement, &held)) {
+            let ids = &sent.ids[held];
+            if shown.iter().any(|new| new.held == *held) {
                 commands += &protocol::delete_placement(ids[gone.frame], gone.number);
-            } else if sent.held.remove(&held).is_some() {
+            } else if sent.held.remove(held).is_some() {
                 for &id in ids {
                     commands += &protocol::delete(id);
                 }
@@ -407,11 +390,7 @@ pub fn hide() {
 fn hide_to(out: &mut impl Write) {
     SENT.with_borrow_mut(|sent| {
         for gone in std::mem::take(&mut sent.shown) {
-            let Some(info) = payload::info(&gone.placement.path) else {
-                continue;
-            };
-            let held: Held = (gone.placement.path.clone(), pixels(&gone.placement, &info));
-            let id = sent.ids[&held][gone.frame];
+            let id = sent.ids[&gone.held][gone.frame];
             let _ = out.write_all(protocol::delete_placement(id, gone.number).as_bytes());
         }
     });
@@ -851,6 +830,46 @@ mod tests {
         assert_eq!(animation.frame_at(ms(140)), 1, "round and round");
         // a still image never asks
         assert_eq!(holding(&[0]).next_frame_in(ms(10)), None);
+    }
+
+    #[test]
+    fn an_image_that_changed_its_size_or_went_leaves_the_screen() {
+        let dir = crate::testing::TempDir::new("image-resized");
+        let path = png(&dir, "a.png");
+        let at = Placement {
+            natural: true,
+            ..Placement::whole(path.clone(), 0, 1, 10, 3)
+        };
+        let resize = || std::fs::write(&path, payload::png_bytes(60, 20)).unwrap();
+        let reset = || std::fs::write(&path, payload::png_bytes(80, 40)).unwrap();
+
+        fresh();
+        synced(std::slice::from_ref(&at));
+        resize();
+        let sent = sent_for(&at);
+        let out = synced(std::slice::from_ref(&at));
+        assert!(out.contains(&protocol::delete(1)), "{out:?}");
+        assert!(out.contains(&sent), "{out:?}");
+
+        // the preview closes, or a popup opens, just after the change
+        for change in [&resize as &dyn Fn(), &|| {
+            std::fs::remove_file(&path).unwrap()
+        }] {
+            reset();
+            fresh();
+            synced(std::slice::from_ref(&at));
+            change();
+            assert!(synced(&[]).contains(&protocol::delete(1)));
+
+            reset();
+            fresh();
+            synced(std::slice::from_ref(&at));
+            change();
+            let mut out = Vec::new();
+            hide_to(&mut out);
+            let out = String::from_utf8(out).unwrap();
+            assert!(out.contains(&protocol::delete_placement(1, 1)), "{out:?}");
+        }
     }
 
     #[test]

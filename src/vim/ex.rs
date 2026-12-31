@@ -4,7 +4,10 @@ use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExCommand {
-    Write,
+    /// `:w`; `force` (`:w!`) writes over what another program changed in the file.
+    Write {
+        force: bool,
+    },
     /// `:wa`: every changed file.
     WriteAll,
     /// `:q` closes the window while there are others, else quits; `force` (`:q!`) quits
@@ -406,7 +409,9 @@ pub fn parse(input: &str) -> Result<ExCommand, String> {
                 let force = name.ends_with('!');
                 return Ok(ExCommand::WriteTo { path, force });
             }
-            None => ExCommand::Write,
+            None => ExCommand::Write {
+                force: name.ends_with('!'),
+            },
         },
         "sav" | "saveas" | "sav!" | "saveas!" => {
             let path = file_path(argument).ok_or("E471: Argument required")?;
@@ -694,8 +699,8 @@ mod tests {
 
     #[test]
     fn known_commands_parse() {
-        assert_eq!(parse("w"), Ok(ExCommand::Write));
-        assert_eq!(parse("w!"), Ok(ExCommand::Write));
+        assert_eq!(parse("w"), Ok(ExCommand::Write { force: false }));
+        assert_eq!(parse("w!"), Ok(ExCommand::Write { force: true }));
         let to = |path: &str, force| ExCommand::WriteTo {
             path: PathBuf::from(path),
             force,

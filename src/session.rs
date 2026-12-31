@@ -2,6 +2,7 @@
 //! `.` (repeat last change), which needs the keys of the last change and so can't live in
 //! either alone. Keys go to whichever side has focus.
 
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -30,11 +31,12 @@ use crate::git::{
     self, FileStatus, GitWatch, LineChanges, Status as GitStatus, history, log, remotes, tag,
 };
 use crate::git_panel::{GitPanel, Pane};
+use crate::graphics::folder_of;
 use crate::help::Help;
 use crate::input::{Dispatcher, Key, Lookup};
 use crate::merge_view::MergeView;
 use crate::popup::{Everywhere, EverywhereTab, Popup, QueryInput};
-use crate::project::{FileFilter, ProjectTree};
+use crate::project::{FileFilter, ProjectTree, Watch};
 use crate::prompt_history::PromptHistory;
 use crate::recent::RecentFiles;
 use crate::settings::{Setting, Settings};
@@ -203,6 +205,11 @@ pub struct Session {
     last_change: Change,
     /// The repository's status, while the project is in one.
     git: Option<GitWatch>,
+    /// Watches the folders of the open files, which may be outside the project; started once
+    /// there is one. None inside when files can't be watched.
+    file_watch: OnceCell<Option<Watch>>,
+    /// Open files changed on disk: read again at the next tick, once they are written.
+    has_changed_files: bool,
     /// Lines of the files on screen changed since the last commit.
     line_changes: LineChanges,
     /// Kept while closed, so ticks and the message stay.
@@ -295,6 +302,8 @@ impl Session {
             is_repeatable: true,
             last_change: Change::default(),
             git: None,
+            file_watch: OnceCell::new(),
+            has_changed_files: false,
             line_changes: LineChanges::default(),
             commit: CommitPanel::default(),
             is_commit_shown: false,
@@ -815,6 +824,7 @@ impl Session {
         }
         // files added or removed outside yked show up in the Project tree
         let is_tree_changed = self.project.as_mut().is_some_and(ProjectTree::take_changes);
+        let is_tree_changed = self.reload_files_changed_outside() || is_tree_changed;
         let Some(git) = self.git.as_mut() else {
             return is_tree_changed;
         };
@@ -842,9 +852,35 @@ impl Session {
         is_changed || reloaded || self.is_commit_shown || is_tree_changed
     }
 
+    /// Reads open files that another program changed again, in a repository or not; whether
+    /// there were any.
+    fn reload_files_changed_outside(&mut self) -> bool {
+        let files = self.editor.open_files();
+        if files.is_empty() && self.file_watch.get().is_none() {
+            return false;
+        }
+        self.file_watch.get_or_init(Watch::start);
+        let Some(Some(watch)) = self.file_watch.get_mut() else {
+            return false;
+        };
+        let changed = watch.take();
+        let folders = files.iter().map(|file| folder_of(file).to_path_buf());
+        // a folder made again came with files whose changes nobody saw
+        let is_new = watch.follow(&folders.collect());
+        // by name, as the watcher may write a path another way
+        let is_open = |path: &PathBuf| {
+            files
+                .iter()
+                .any(|file| file.file_name() == path.file_name())
+        };
+        let has_changed = is_new || changed.iter().any(is_open);
+        std::mem::replace(&mut self.has_changed_files, has_changed)
+            && self.editor.reload_changed_files() > 0
+    }
+
     /// Whether background work may bring news without a key being pressed.
     pub fn is_watching(&self) -> bool {
-        self.git.is_some() || self.project.is_some()
+        self.git.is_some() || self.project.is_some() || !self.editor.open_files().is_empty()
     }
 
     /// The keymap layer keys go to: the editor's mode, or the tree's while it has focus.
@@ -1867,12 +1903,23 @@ impl Session {
                 .or_default()
                 .insert(found.line, only_at);
         }
-        let (mut files, mut failures) = (0, Vec::new());
+        // the search read files without unsaved changes from the disk: their tabs must have
+        // the same text
+        self.editor.reload_changed_files();
+        let (mut count, mut files, mut failures) = (0, 0, Vec::new());
         for (path, lines) in by_file {
             let current: Vec<String> = match self.editor.open_document(&path) {
                 Some(doc) => lines
                     .keys()
-                    .map(|&line| doc.buffer().line(line).to_string())
+                    .map(|&line| {
+                        let buffer = doc.buffer();
+                        // a line that went since the search has no match any more
+                        if line < buffer.line_count() {
+                            buffer.line(line).to_string()
+                        } else {
+                            String::new()
+                        }
+                    })
                     .collect(),
                 None => match std::fs::read_to_string(&path) {
                     Ok(text) => {
@@ -1905,8 +1952,12 @@ impl Session {
                 continue;
             }
             files += 1;
+            let is_changed = |line| changes.iter().any(|(changed, _)| *changed == line);
+            count += targets
+                .iter()
+                .filter(|found| found.path == path && is_changed(found.line))
+                .count();
         }
-        let count = targets.len();
         self.editor.show_message(if failures.is_empty() {
             format!(
                 "Replaced {} in {}",
@@ -2029,7 +2080,7 @@ impl Session {
             FileRequest::RollBack { change, .. } => {
                 // git works on files: the file's unsaved edits are saved first, then rolled
                 // back too
-                self.editor.save_file(&change.path);
+                self.editor.save_file(&change.path, true);
                 Vec::new()
             }
         };
@@ -2414,7 +2465,7 @@ impl Session {
         let lines = view.old_lines(block.old.clone()).to_vec();
         let path = view.path.clone();
         // git works on files: the file's unsaved edits are saved first
-        self.editor.save_file(&path);
+        self.editor.save_file(&path, false);
         let current = match std::fs::read_to_string(&path) {
             Ok(text) => text,
             Err(error) => {
@@ -5703,6 +5754,33 @@ mod tests {
     }
 
     #[test]
+    fn a_file_outside_git_changed_by_another_program_is_read_again() {
+        let dir = crate::testing::TempDir::new("reload-outside-git");
+        let path = dir.join("a.txt");
+        std::fs::write(&path, "a\n").unwrap();
+        let mut session = Session::new(Editor::for_test(Buffer::open(&path).unwrap()));
+        assert!(session.is_watching());
+        let ticks = |session: &mut Session, text: &str, patience: u64| {
+            let deadline = Instant::now() + Duration::from_millis(patience);
+            while session.editor().buffer().text() != text && Instant::now() < deadline {
+                session.tick();
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            session.editor().buffer().text()
+        };
+        ticks(&mut session, "never", 100); // watched from the first tick on
+        std::fs::write(&path, "b\n").unwrap();
+        assert_eq!(ticks(&mut session, "b", 5000), "b");
+        // as editors save: a new file renamed over the old one
+        std::fs::write(dir.join("new"), "c\n").unwrap();
+        std::fs::rename(dir.join("new"), &path).unwrap();
+        assert_eq!(ticks(&mut session, "c", 5000), "c");
+        // the text of a file that went stays, to be saved again
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(ticks(&mut session, "", 500), "c");
+    }
+
+    #[test]
     fn a_merge_stops_at_conflicts_which_are_resolved_and_committed() {
         let dir = crate::testing::git_repository("resolve", &[("a.txt", "a\nb\nc\n")]);
         let identity = [
@@ -7124,6 +7202,56 @@ mod tests {
         // the open tab's change is one undo step
         find_then(&mut session, "<Esc>u", "");
         assert_eq!(session.editor().buffer().line(0).to_string(), "note");
+    }
+
+    #[test]
+    fn replace_all_reaches_every_line_of_an_unsaved_tab() {
+        let (mut session, root) = on_folder("replace-unsaved", "");
+        std::fs::write(root.join("notes.txt"), "one\nnote\nx\na note\n").unwrap();
+        session.press("Gl");
+        // unsaved edits, one of them a line the disk does not have
+        find_then(&mut session, "ggOnote<Esc> srnote<Tab>memo", "");
+        let lines: Vec<_> = text_popup(&session)
+            .matches()
+            .iter()
+            .map(|found| (found.line, found.start))
+            .collect();
+        assert_eq!(lines, [(0, 0), (2, 0), (4, 2)]);
+        assert_eq!(
+            text_popup(&session).preview().unwrap().buffer.line_count(),
+            5,
+            "the preview shows the unsaved text"
+        );
+        session.press("<C-a><CR>");
+        let editor = session.editor();
+        assert_eq!(editor.buffer().text(), "memo\none\nmemo\nx\na memo");
+        assert_eq!(editor.status(), Some("Replaced 3 occurrences in 1 file"));
+    }
+
+    #[test]
+    fn replace_reaches_lines_added_to_an_open_file_outside() {
+        let (mut session, root) = on_folder("replace-stale", "Gl");
+        let text = format!("{}note\n", "x\n".repeat(50));
+        std::fs::write(root.join("notes.txt"), text).unwrap();
+        find_then(&mut session, " srnote<Tab>memo", "<C-r>");
+        let editor = session.editor();
+        assert_eq!(editor.buffer().line(50).to_string(), "memo");
+        assert_eq!(editor.status(), Some("Replaced 1 occurrence in 1 file"));
+    }
+
+    #[test]
+    fn a_match_that_went_since_the_search_is_not_counted_as_replaced() {
+        let (mut session, root) = on_folder("replace-gone", "");
+        std::fs::write(root.join("notes.txt"), "x\nx\nnote\n").unwrap();
+        session.press("Gl");
+        find_then(&mut session, " srnote<Tab>memo", "");
+        std::fs::write(root.join("notes.txt"), "x\n").unwrap();
+        session.press("<C-r>");
+        assert_eq!(session.editor().buffer().text(), "x");
+        assert_eq!(
+            session.editor().status(),
+            Some("Replaced 0 occurrences in 0 files")
+        );
     }
 
     #[test]

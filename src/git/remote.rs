@@ -7,7 +7,7 @@ use std::path::Path;
 use std::process::Stdio;
 use std::sync::mpsc::{self, Receiver, Sender};
 
-use super::{git, run};
+use super::{git, merge, run};
 use crate::text::counted;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -125,10 +125,11 @@ fn update(root: &Path, progress: &Sender<Event>) -> Outcome {
     let before = super::head(root).unwrap_or_default();
     let has_local_changes = run(root, &["status", "--porcelain", "--untracked-files=no"])
         .is_ok_and(|changes| !changes.is_empty());
+    let mut is_stashed = false;
     if has_local_changes {
-        let message = "yked: local changes during Update Project";
-        if let Err(error) = run(root, &["stash", "push", "-m", message]) {
-            return Outcome::Failed(format!("Update Project: {error}"));
+        match super::stash(root, "yked: local changes during Update Project") {
+            Ok(stashed) => is_stashed = stashed,
+            Err(error) => return Outcome::Failed(format!("Update Project: {error}")),
         }
     }
     let integrate: &[&str] = if is_rebase(root) {
@@ -137,19 +138,26 @@ fn update(root: &Path, progress: &Sender<Event>) -> Outcome {
         &["merge", "--no-edit", &upstream]
     };
     if let Err(error) = run(root, integrate) {
-        if super::conflicted_files(root).is_empty() {
-            return Outcome::Failed(format!("Update Project: {}", explain(&error)));
-        }
-        let kept = if has_local_changes {
+        let is_conflict = !super::conflicted_files(root).is_empty();
+        // nothing was merged: the changes go back where they were, unless a rebase stopped
+        // half way, where they do not belong
+        let is_back = !is_conflict
+            && merge::operation(root) == merge::Operation::Other
+            && is_stashed
+            && run(root, &["stash", "pop"]).is_ok();
+        let kept = if is_stashed && !is_back {
             " (your local changes are kept in the stash)"
         } else {
             ""
         };
+        if !is_conflict {
+            return Outcome::Failed(format!("Update Project: {}{kept}", explain(&error)));
+        }
         return Outcome::Conflicts(format!(
             "Update Project stopped at conflicts with {upstream}: resolve them{kept}"
         ));
     }
-    if has_local_changes && run(root, &["stash", "pop"]).is_err() {
+    if is_stashed && run(root, &["stash", "pop"]).is_err() {
         return Outcome::Conflicts(
             "Updated, but your local changes clash with it: resolve the conflicts".to_string(),
         );
@@ -549,6 +557,26 @@ mod tests {
             task(&mine, Operation::Update),
             Outcome::Conflicts(_)
         ));
+    }
+
+    #[test]
+    fn an_update_that_fails_brings_the_local_changes_back() {
+        let (mine, theirs) = with_remote("update-fails");
+        std::fs::write(theirs.join("new.txt"), "theirs\n").unwrap();
+        git_in(&theirs, &["add", "new.txt"]);
+        git_in(&theirs, &["commit", "-qm", "theirs"]);
+        git_in(&theirs, &["push", "-q"]);
+        std::fs::write(mine.join("a.txt"), "mine\n2\n3\n").unwrap();
+        // untracked, so it is not put away and stops the merge
+        std::fs::write(mine.join("new.txt"), "mine\n").unwrap();
+        for rebase in ["false", "true"] {
+            git_in(&mine, &["config", "pull.rebase", rebase]);
+            let outcome = task(&mine, Operation::Update);
+            assert!(matches!(outcome, Outcome::Failed(_)), "{outcome:?}");
+            let text = std::fs::read_to_string(mine.join("a.txt")).unwrap();
+            assert_eq!(text, "mine\n2\n3\n", "pull.rebase={rebase}");
+            assert_eq!(git_in(&mine, &["stash", "list"]), "");
+        }
     }
 
     #[test]

@@ -82,6 +82,11 @@ fn git(dir: &Path, args: &[&str]) -> Command {
     let mut command = Command::new("git");
     // git must never ask for a password in the terminal yked draws on
     command.env("GIT_TERMINAL_PROMPT", "0");
+    if args.contains(&"--") {
+        // a path is that file only: `[id].tsx` must not match `i.tsx` as a pattern would. Only
+        // where paths are given: a commit's hooks would inherit it, and may use patterns
+        command.env("GIT_LITERAL_PATHSPECS", "1");
+    }
     command
         .arg("--no-optional-locks")
         // an opened repository's own config must not run a program on every status read
@@ -240,6 +245,15 @@ pub fn roll_back(root: &Path, changes: &[Change]) -> io::Result<()> {
     run(root, &args).map(drop)
 }
 
+/// Puts the local changes away in a new stash; false when git found none to put away (only
+/// untracked files, say), as `stash pop` would then bring back an older stash.
+fn stash(root: &Path, message: &str) -> io::Result<bool> {
+    let newest = || run(root, &["rev-parse", "--verify", "-q", "refs/stash"]).ok();
+    let before = newest();
+    run(root, &["stash", "push", "-m", message])?;
+    Ok(newest() != before)
+}
+
 /// The files with unresolved conflicts, by full path.
 pub fn conflicted_files(root: &Path) -> Vec<PathBuf> {
     let output = run(root, &["diff", "--name-only", "--diff-filter=U", "-z"]).unwrap_or_default();
@@ -356,7 +370,27 @@ fn watch(root: &Path, refresh: Sender<()>) -> notify::Result<RecommendedWatcher>
         let _ = refresh.send(());
     })?;
     watcher.watch(root, RecursiveMode::Recursive)?;
+    for folder in git_folders_outside(root) {
+        watcher.watch(&folder, RecursiveMode::Recursive)?;
+    }
     Ok(watcher)
+}
+
+/// Where git keeps the index, HEAD and branches when that is not under `root`: in a worktree
+/// or a submodule, whose `.git` is a file naming a folder elsewhere.
+fn git_folders_outside(root: &Path) -> Vec<PathBuf> {
+    let output = run(root, &["rev-parse", "--git-common-dir", "--git-dir"]).unwrap_or_default();
+    let mut folders: Vec<PathBuf> = Vec::new();
+    for line in String::from_utf8_lossy(&output).lines() {
+        // a worktree's own folder is usually inside the common one, watched with it
+        if let Ok(folder) = root.join(line).canonicalize()
+            && !folder.starts_with(root)
+            && !folders.iter().any(|watched| folder.starts_with(watched))
+        {
+            folders.push(folder);
+        }
+    }
+    folders
 }
 
 /// The ignore rules of `root` as path matchers; hidden files are no rule of git's, so they
@@ -665,5 +699,78 @@ mod tests {
     #[test]
     fn folders_outside_a_repository_have_no_watch() {
         assert!(GitWatch::open(Path::new("/")).is_none());
+    }
+
+    #[test]
+    fn a_commit_in_another_terminal_is_noticed_in_a_worktree() {
+        let dir = repository("worktree-watch", &[("a.txt", "a\n")]);
+        // git keeps a worktree's index and HEAD in the main repository
+        let place = crate::testing::TempDir::new("worktree-watch-tree");
+        let tree = place.join("tree");
+        let args = [
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "side",
+            tree.to_str().unwrap(),
+        ];
+        run(&dir, &args).unwrap();
+        std::fs::write(tree.join("a.txt"), "b\n").unwrap();
+        let (mut watch, error) = GitWatch::open(&tree).unwrap();
+        assert_eq!(error, None);
+        watch.wait();
+        assert_eq!(watch.status().unwrap().changes().len(), 1);
+
+        crate::testing::commit_all(&tree, "from a terminal");
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !watch.status().unwrap().changes().is_empty() {
+            assert!(std::time::Instant::now() < deadline, "the status is stale");
+            std::thread::sleep(Duration::from_millis(20));
+            watch.poll();
+        }
+    }
+
+    #[test]
+    fn a_commit_hook_can_still_use_patterns() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = repository("hook-patterns", &[("a.txt", "a\n")]);
+        let hook = dir.join(".git/hooks/pre-commit");
+        std::fs::create_dir_all(dir.join(".git/hooks")).unwrap();
+        // fails unless the pattern finds the file
+        let script = "#!/bin/sh\ntest -n \"$(git ls-files -- '*.txt')\"\n";
+        std::fs::write(&hook, script).unwrap();
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(dir.join("a.txt"), "b\n").unwrap();
+        let status = status(&dir).unwrap();
+        let file = CommitFile {
+            change: &status.changes()[0],
+            partial: None,
+        };
+        commit(&dir, "with a hook", &[file], false).unwrap();
+    }
+
+    #[test]
+    fn a_file_name_with_brackets_is_no_pattern() {
+        let dir = repository("literal", &[("[id].tsx", "a\n"), ("i.tsx", "a\n")]);
+        for name in ["[id].tsx", "i.tsx"] {
+            std::fs::write(dir.join(name), "edited\n").unwrap();
+        }
+        let status = status(&dir).unwrap();
+        let named = |change: &&Change| change.path.ends_with("[id].tsx");
+        let change = status.changes().iter().find(named).unwrap();
+        let file = CommitFile {
+            change,
+            partial: None,
+        };
+        commit(&dir, "one file", &[file], false).unwrap();
+        let committed = run(&dir, &["show", "--name-only", "--format=", "HEAD"]).unwrap();
+        assert_eq!(String::from_utf8_lossy(&committed).trim(), "[id].tsx");
+
+        std::fs::write(dir.join("[id].tsx"), "again\n").unwrap();
+        roll_back(&dir, std::slice::from_ref(change)).unwrap();
+        let text = |name: &str| std::fs::read_to_string(dir.join(name)).unwrap();
+        assert_eq!(text("[id].tsx"), "edited\n");
+        assert_eq!(text("i.tsx"), "edited\n", "the other file keeps its edits");
     }
 }

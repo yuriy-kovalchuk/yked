@@ -7,6 +7,12 @@ refuses a tag with no section or an empty one rather than publishing notes nobod
 
 ## [Unreleased]
 
+### Added
+
+- **Helm templates in colour**: files in a chart's `templates` folder (beside its `Chart.yaml`)
+  and helmfiles are YAML around Go templates, each part in its own colours. `gc` comments with
+  `{{/* */}}` there.
+
 ### Changed
 
 - **`:w` refuses to write over a file another program changed** since yked read it, and says so:

@@ -4,7 +4,7 @@
 //! Also embeds every theme file in `themes/` (`src/ui/palettes.rs` reads them).
 
 /// The parsers in `grammars/`: their `lang-*` feature and the folder holding their `parser.c`.
-const GRAMMARS: [(&str, &str); 62] = [
+const GRAMMARS: [(&str, &str); 63] = [
     ("rust", "rust/src"),
     ("go", "go/src"),
     ("python", "python/src"),
@@ -49,6 +49,7 @@ const GRAMMARS: [(&str, &str); 62] = [
     ("diff", "diff/src"),
     ("protobuf", "proto/src"),
     ("gotmpl", "gotmpl/src"),
+    ("gotmpl", "gotmpl/dialects/helm/src"),
     ("jinja", "jinja/tree-sitter-jinja/src"),
     ("jinja", "jinja/tree-sitter-jinja_inline/src"),
     ("ini", "ini/src"),

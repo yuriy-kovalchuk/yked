@@ -3949,18 +3949,31 @@ mod tests {
     }
 
     #[test]
+    fn lines_are_numbered_from_the_top_until_a_setting_says_otherwise() {
+        assert!(!Editor::for_test(Buffer::default()).relative_numbers());
+        let dir = crate::testing::TempDir::new("settings-numbers");
+        let open = || {
+            Session::new(Editor::for_test(Buffer::default()))
+                .with_project(ProjectTree::open(dir.path()).unwrap())
+        };
+        assert!(!open().editor().relative_numbers());
+        open().press("<Esc> uL");
+        assert!(open().editor().relative_numbers(), "kept by the project");
+    }
+
+    #[test]
     fn a_project_opens_with_the_settings_it_keeps() {
         let dir = crate::testing::TempDir::new("settings-open");
         std::fs::create_dir_all(dir.path().join(".yked")).unwrap();
         std::fs::write(
             dir.path().join(".yked/settings"),
-            "whitespace = true\nrelative_numbers = false\n",
+            "whitespace = true\nrelative_numbers = true\n",
         )
         .unwrap();
         let session = Session::new(Editor::for_test(Buffer::from_text("a")))
             .with_project(ProjectTree::open(dir.path()).unwrap());
         assert!(session.editor().shows_whitespace());
-        assert!(!session.editor().relative_numbers());
+        assert!(session.editor().relative_numbers());
     }
 
     #[test]
@@ -4012,11 +4025,11 @@ mod tests {
             .with_project(ProjectTree::open(dir.path()).unwrap());
         session.press("<Esc> us");
         assert!(matches!(session.popup(), Some(Popup::Settings(_))));
-        // the first row is relative line numbers, on: Enter turns it off and keeps it
+        // the first row is relative line numbers, off: Enter turns it on and keeps it
         session.press("<CR>");
-        assert!(!session.editor().relative_numbers());
+        assert!(session.editor().relative_numbers());
         let kept = std::fs::read_to_string(dir.path().join(".yked/settings")).unwrap();
-        assert!(kept.contains("relative_numbers = false"), "{kept}");
+        assert!(kept.contains("relative_numbers = true"), "{kept}");
         // down to whitespace, off: Enter turns it on
         session.press("<Down>");
         session.press("<CR>");
@@ -4024,7 +4037,7 @@ mod tests {
         // and the panel draws the new state
         session.press("<Up>");
         session.press("<CR>");
-        assert!(session.editor().relative_numbers());
+        assert!(!session.editor().relative_numbers());
         session.press("<Esc>");
         assert!(session.popup().is_none());
     }

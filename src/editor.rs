@@ -185,7 +185,7 @@ impl Editor {
             flash: None,
             global_marks: HashMap::new(),
             show_whitespace: false,
-            relative_numbers: true,
+            relative_numbers: false,
             auto_pairs: true,
             failed: false,
             undo_folder: None,

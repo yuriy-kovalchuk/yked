@@ -2117,16 +2117,20 @@ cd",
     }
 
     #[test]
-    fn line_numbers_count_from_the_cursor_line_until_toggled() {
+    fn line_numbers_count_from_the_cursor_line_once_toggled() {
         let text = "a\nb\nc\nd";
-        let rows = screen(&editor_after(Buffer::from_text(text), "jj"), 20, 7);
-        let numbers: Vec<&str> = rows[1..5].iter().map(|row| row[..3].trim()).collect();
-        assert_eq!(numbers, ["2", "1", "3", "1"]);
-        let editor = editor_after(Buffer::from_text(text), "jj uL");
-        let rows = screen(&editor, 20, 7);
-        let numbers: Vec<&str> = rows[1..5].iter().map(|row| row[..3].trim()).collect();
+        let numbered = |keys: &str| {
+            let editor = editor_after(Buffer::from_text(text), keys);
+            let rows = screen(&editor, 20, 7);
+            let numbers = rows[1..5].iter().map(|row| row[..3].trim().to_string());
+            let status = editor.status().map(str::to_string);
+            (numbers.collect::<Vec<_>>(), status)
+        };
+        assert_eq!(numbered("jj").0, ["1", "2", "3", "4"]);
+        assert_eq!(numbered("jj uL").0, ["2", "1", "3", "1"]);
+        let (numbers, status) = numbered("jj uL uL");
         assert_eq!(numbers, ["1", "2", "3", "4"]);
-        assert_eq!(editor.status(), Some("Line numbers"));
+        assert_eq!(status.as_deref(), Some("Line numbers"));
     }
 
     #[test]
@@ -2146,7 +2150,7 @@ cd",
     #[test]
     fn a_closed_fold_is_one_row_saying_how_many_lines_it_hides() {
         // without a grammar, the indented lines fold under the line before them
-        let editor = editor_after(Buffer::from_text("a\n  b\n  c\nd\ne"), "zcj");
+        let editor = editor_after(Buffer::from_text("a\n  b\n  c\nd\ne"), " uLzcj");
         let rows = screen(&editor, 30, 6);
         assert!(rows[1].starts_with("1  a ··· 3 lines"), "{rows:#?}");
         // relative numbers count the fold as one row
@@ -2703,7 +2707,7 @@ cd",
             row(&drawn(60).0, 1)
         );
         assert!(
-            row(&drawn(40).0, 1).starts_with("▎ 3"),
+            row(&drawn(40).0, 1).starts_with("▎ 1"),
             "{}",
             row(&drawn(40).0, 1)
         );
@@ -3340,10 +3344,10 @@ cd",
         let text = "a\n    b\n\n        c\nd";
         let rows = screen(&editor_after(Buffer::from_text(text), ""), 16, 8);
         assert_eq!(rows[1].trim_end(), "1  a");
-        assert_eq!(rows[2].trim_end(), "1  ▏   b");
-        assert_eq!(rows[3].trim_end(), "2  ▏");
-        assert_eq!(rows[4].trim_end(), "3  ▏   ▏   c");
-        assert_eq!(rows[5].trim_end(), "4  d");
+        assert_eq!(rows[2].trim_end(), "2  ▏   b");
+        assert_eq!(rows[3].trim_end(), "3  ▏");
+        assert_eq!(rows[4].trim_end(), "4  ▏   ▏   c");
+        assert_eq!(rows[5].trim_end(), "5  d");
     }
 
     #[test]
@@ -3400,7 +3404,7 @@ cd",
 
     #[test]
     fn split_windows_are_drawn_side_by_side_with_a_divider() {
-        let editor = editor_after(Buffer::from_text("ab\ncd"), "<C-w>vjx");
+        let editor = editor_after(Buffer::from_text("ab\ncd"), " uL<C-w>vjx");
         let rows = screen(&editor, 21, 6);
         // numbers count from each window's own cursor: line 1 on the left, line 2 on the right
         assert_eq!(rows[1], "1  ab     │1  ab     ");

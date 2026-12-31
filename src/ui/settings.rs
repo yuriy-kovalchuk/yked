@@ -210,7 +210,8 @@ mod tests {
             assert!(text.contains(heading), "{text}");
         }
         let row = |name: &str| rows.iter().find(|row| row.contains(name)).unwrap().clone();
-        assert!(row("Relative line numbers").contains(&format!("{SWITCH_ON} on")));
+        assert!(row("Relative line numbers").contains(&format!("{SWITCH_OFF} off")));
+        assert!(row("Auto-pairs").contains(&format!("{SWITCH_ON} on")));
         assert!(row("Show whitespace").contains(&format!("{SWITCH_OFF} off")));
         assert!(row("Show ignored files").contains("off"));
         assert!(row("Theme").contains("graphite ›"));
@@ -242,7 +243,10 @@ mod tests {
         let rows = drawn(&panel, 30);
         let relative = rows.iter().find(|row| row.contains("Relative")).unwrap();
         assert!(relative.contains('…'), "{relative}");
-        assert!(relative.contains(&format!("{SWITCH_ON} on")), "{relative}");
+        assert!(
+            relative.contains(&format!("{SWITCH_OFF} off")),
+            "{relative}"
+        );
     }
 
     #[test]

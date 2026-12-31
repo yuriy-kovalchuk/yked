@@ -15,6 +15,8 @@ refuses a tag with no section or an empty one rather than publishing notes nobod
 
 ### Changed
 
+- **Lines are numbered from the top** unless you turn on relative numbers (`<Space>uL`, or the
+  settings panel); a project that already keeps that setting is left as it is.
 - **Show whitespace** marks only a line's indent, not the spaces between words or after them.
 - **A smaller binary**: 1.7 MB less (10%), built for size except for the libraries that do the
   work of each key, search and highlight.

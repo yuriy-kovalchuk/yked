@@ -1903,6 +1903,38 @@ mod tests {
     }
 
     #[test]
+    fn a_file_with_no_bytes_gets_a_final_newline_once_it_is_changed() {
+        let dir = crate::testing::TempDir::new("no-bytes");
+        let path = dir.join("a.txt");
+        // as Neovim writes them
+        for (keys, expected) in [
+            ("ia<Esc>", "a\n"),
+            ("ia<Esc>x", "\n"),
+            ("", ""),
+            ("ia<Esc>u", ""),
+        ] {
+            std::fs::write(&path, "").unwrap();
+            let editor = editor_after(Buffer::open(&path).unwrap(), &format!("{keys}:w<CR>"));
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), expected, "{keys}");
+            // and what it wrote is no change by another program
+            typed_into(editor, "ib<Esc>:w<CR>");
+            assert!(std::fs::read_to_string(&path).unwrap().contains('b'));
+        }
+    }
+
+    #[test]
+    fn a_final_newline_added_by_another_program_is_taken_in() {
+        let dir = crate::testing::TempDir::new("newline-outside");
+        let path = dir.join("a.txt");
+        std::fs::write(&path, "a").unwrap();
+        let mut editor = editor_after(Buffer::open(&path).unwrap(), "");
+        std::fs::write(&path, "a\n").unwrap();
+        editor.reload_changed_files();
+        typed_into(editor, "ib<Esc>:w<CR>");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "ba\n");
+    }
+
+    #[test]
     fn lines_added_to_a_crlf_file_end_as_its_others() {
         let dir = crate::testing::TempDir::new("crlf-edits");
         let path = dir.join("a.txt");

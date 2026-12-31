@@ -231,6 +231,8 @@ impl Editor {
             if fresh.text() != doc.buffer.text() {
                 *doc = Document::new(fresh).0;
                 reloaded += 1;
+            } else {
+                doc.buffer.take_ending_of(fresh);
             }
         }
         if self.doc.buffer.revision() != active {

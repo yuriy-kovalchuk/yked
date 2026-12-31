@@ -24,6 +24,7 @@ refuses a tag with no section or an empty one rather than publishing notes nobod
     dropped. Files of the same relative name in two projects no longer share it.
   - Replace in Files reaches every line of a tab with unsaved changes, and counts what it
     replaced.
+  - Text typed into a file with no bytes is saved with a final newline, as in a new file.
   - Lines added to a file with Windows line endings (`\r\n`) end like its others.
   - Smart Checkout and Update Project no longer bring back an older stash when there was nothing
     to put away. An untracked file in the way of a checkout is named.
@@ -39,6 +40,8 @@ refuses a tag with no section or an empty one rather than publishing notes nobod
   - A long code line with an emoji like ⚠️ in the Markdown preview.
   - The diff of a file with a carriage return inside a line.
   - An image on screen that changes its size on disk; it could also stay or vanish.
+- **Putting text**
+  - `p` over a selection of every line (`ggVGp`) no longer leaves an empty line at the end.
 - **Out of date on screen**
   - Open files outside a git repository are read again when another program changes them.
   - The project tree keeps following an open folder that was deleted and made again.

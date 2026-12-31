@@ -91,7 +91,12 @@ impl Buffer {
         } else {
             read_text(path)?
         };
-        let (text, final_newline) = on_disk.clone().unwrap_or((Rope::new(), NEW_FILE_ENDING));
+        // a file with no bytes has no last line to keep without a line ending: once it has
+        // text, it gets one as a new file does
+        let (text, final_newline) = on_disk
+            .clone()
+            .filter(|(text, ending)| text.len_chars() + ending.len() > 0)
+            .unwrap_or((Rope::new(), NEW_FILE_ENDING));
         let first_line = text.line(0);
         let len = first_line.len_chars();
         let is_crlf = final_newline == "\r\n"
@@ -300,7 +305,7 @@ impl Buffer {
             .as_ref()
             .ok_or_else(|| io::Error::other("no file name"))?;
         self.write_copy(path)?;
-        self.on_disk = Some((self.text.clone(), self.final_newline));
+        self.on_disk = Some((self.text.clone(), self.ending_to_write()));
         self.history.mark_saved();
         self.write_undo();
         Ok(())
@@ -328,6 +333,21 @@ impl Buffer {
         }
     }
 
+    /// The final line ending to save: none for a file with no bytes that was not changed.
+    fn ending_to_write(&self) -> &'static str {
+        match &self.on_disk {
+            Some((text, "")) if text.len_chars() == 0 && !self.is_dirty() => "",
+            _ => self.final_newline,
+        }
+    }
+
+    /// Takes in what `fresh` read from the same file, where the text is the same: the final
+    /// line ending may not be.
+    pub fn take_ending_of(&mut self, fresh: Buffer) {
+        self.final_newline = fresh.final_newline;
+        self.on_disk = fresh.on_disk;
+    }
+
     /// Writes the text to `path`, leaving the buffer as it is (`:w {path}`).
     pub fn write_copy(&self, path: &Path) -> io::Result<()> {
         // the rope holds no text for an image file: writing it would empty the file
@@ -340,7 +360,7 @@ impl Buffer {
         }
         let mut writer = BufWriter::new(File::create(path)?);
         self.text.write_to(&mut writer)?;
-        writer.write_all(self.final_newline.as_bytes())?;
+        writer.write_all(self.ending_to_write().as_bytes())?;
         writer.flush()
     }
 

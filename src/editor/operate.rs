@@ -578,8 +578,16 @@ impl Editor {
                 } else {
                     format!("{text}\n")
                 };
+                let is_every_line = first == 0 && last == self.doc.buffer.last_line();
                 self.remove_lines(first, last);
-                self.insert_lines(first, &lines);
+                if is_every_line {
+                    // the empty line left is no line of the text: the new ones take its place
+                    let body = lines.strip_suffix('\n').unwrap_or(&lines);
+                    self.doc.buffer.insert(Position::new(0, 0), body);
+                    self.place_cursor(Position::new(0, first_non_blank(&self.doc.buffer, 0)));
+                } else {
+                    self.insert_lines(first, &lines);
+                }
             }
             Range::Block { first, last, .. } => {
                 self.delete_block(range, first, last);
@@ -613,6 +621,22 @@ mod tests {
     use crate::testing::{assert_normal, editor_after, type_keys};
     use crate::text::Buffer;
     use crate::vim::Mode;
+
+    #[test]
+    fn putting_over_every_line_leaves_no_empty_one() {
+        assert_normal(&[
+            ("|a\nb", "yyVGp", "|a"),
+            ("|a\nb", "yyVGP", "|a"),
+            ("|  a\nb", "yyVG2p", "  |a\n  a"),
+            ("|a\nb\nc", "yjVGp", "|a\nb"),
+            ("|ab\nc", "ylVGp", "|a"),
+            ("a\n|", "yykVGp", "|"),
+            // not every line
+            ("|a\nb", "yyjVp", "a\n|a"),
+        ]);
+        let undone = editor_after(Buffer::from_text("a\nb"), "yyVGpu");
+        assert_eq!(undone.buffer().text(), "a\nb");
+    }
 
     #[test]
     fn case_operators_take_a_motion_a_text_object_or_lines() {

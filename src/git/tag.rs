@@ -88,7 +88,17 @@ mod tests {
             .trim()
             .to_string();
         run(&dir, &["tag", "v1", "HEAD"]).unwrap();
-        run(&dir, &["tag", "-a", "-m", "a note", "v2"]).unwrap();
+        // as old as the commit, which is v1's age: by name then, however long this takes
+        let date = run(&dir, &["log", "-1", "--format=%cI"]).unwrap();
+        let made = std::process::Command::new("git")
+            .current_dir(&*dir)
+            .env(
+                "GIT_COMMITTER_DATE",
+                String::from_utf8(date).unwrap().trim(),
+            )
+            .args(["tag", "-a", "-m", "a note", "v2"])
+            .status();
+        assert!(made.unwrap().success());
         assert_eq!(names(&dir), ["v1", "v2"]);
         let listed = tags(&dir).unwrap();
         assert!(

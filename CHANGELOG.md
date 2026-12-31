@@ -12,6 +12,7 @@ refuses a tag with no section or an empty one rather than publishing notes nobod
 - **Command palette** (`Ctrl+P`, `Ctrl+Shift+P` where the terminal passes it on, or `<Space>sC`):
   toggles, git, files, searches, windows and themes in one list to search, each with its keys.
   The ones run last come first; Force Push, Undo last commit and Roll back file ask first.
+- **HIP and CUDA files** (`.hip`, `.cu`) in colour, as C++ with `__global__`, `__device__` and the like.
 - **Helm templates in colour**: files in a chart's `templates` folder (beside its `Chart.yaml`)
   and helmfiles are YAML around Go templates, each part in its own colours. `gc` comments with
   `{{/* */}}` there.

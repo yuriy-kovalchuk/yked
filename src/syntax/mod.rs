@@ -1064,6 +1064,38 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "lang-cpp")]
+    fn hip_and_cuda_files_are_cpp_with_words_of_their_own() {
+        let text = "__global__ void add(float* a) {\n  a[threadIdx.x] = 1.0f; // one\n}\n\
+                    __host__ __device__ float half(float x) { return x / 2; }\n\
+                    __device__ int count;\n";
+        for path in ["x.hip", "x.cu"] {
+            let (buffer, syntax) = highlighted(path, text);
+            let spans = syntax.highlights(&buffer, 0..5);
+            for (line, col, name) in [
+                (0, 0, "keyword.modifier"),
+                (0, 11, "type.builtin"),
+                (0, 16, "function"),
+                (0, 20, "type.builtin"),
+                (1, 19, "number"),
+                (1, 25, "comment"),
+                (3, 0, "keyword.modifier"),
+                (3, 9, "keyword.modifier"),
+                (3, 20, "type.builtin"),
+                (3, 26, "function"),
+                (4, 0, "keyword.modifier"),
+                (4, 11, "type.builtin"),
+            ] {
+                assert_eq!(
+                    name_at(&spans, line, col),
+                    Some(name),
+                    "{path} {line}:{col}"
+                );
+            }
+        }
+    }
+
+    #[test]
     #[cfg(feature = "lang-nim")]
     fn nim_keywords_strings_and_comments() {
         let text = "proc greet(name: string) =\n  if name.len > 0: echo \"hi\" # say it";

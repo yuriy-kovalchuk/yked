@@ -83,7 +83,7 @@ const BY_NAME: [(&str, Icon); 26] = [
     (".env", Icon("\u{e691}", Color::Rgb(0x87, 0x93, 0x9a))),
 ];
 
-const BY_EXTENSION: [(&str, Icon); 82] = [
+const BY_EXTENSION: [(&str, Icon); 84] = [
     ("rs", Icon("\u{e7a8}", Color::Rgb(0xde, 0xa5, 0x84))),
     ("go", Icon("\u{e627}", Color::Rgb(0x00, 0xad, 0xd8))),
     ("nim", Icon("\u{e677}", Color::Rgb(0xf3, 0xd4, 0x00))),
@@ -118,6 +118,8 @@ const BY_EXTENSION: [(&str, Icon); 82] = [
     ("cxx", Icon("\u{f0672}", Color::Rgb(0x51, 0xa0, 0xcf))),
     ("hpp", Icon("\u{f0672}", Color::Rgb(0x51, 0xa0, 0xcf))),
     ("hh", Icon("\u{f0672}", Color::Rgb(0x51, 0xa0, 0xcf))),
+    ("hip", Icon("\u{f0672}", Color::Rgb(0x51, 0xa0, 0xcf))),
+    ("cu", Icon("\u{f0672}", Color::Rgb(0x51, 0xa0, 0xcf))),
     ("hxx", Icon("\u{f0672}", Color::Rgb(0x51, 0xa0, 0xcf))),
     ("cs", Icon("\u{f031b}", Color::Rgb(0x6a, 0x87, 0x59))),
     ("java", Icon("\u{f0b37}", Color::Rgb(0xcc, 0x78, 0x32))),

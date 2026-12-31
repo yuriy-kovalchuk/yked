@@ -1482,7 +1482,8 @@ fn visible_line(line: RopeSlice, left: usize, width: usize, styles: &[Style]) ->
     drawn_line(line, left, width, styles, false)
 }
 
-/// `visible_line`, with spaces and tabs drawn as faint `·` and `→` when `whitespace` is set.
+/// `visible_line`, with the indent's spaces and tabs drawn as faint `·` and `→` when
+/// `whitespace` is set.
 fn drawn_line(
     line: RopeSlice,
     left: usize,
@@ -1496,7 +1497,9 @@ fn drawn_line(
         _ => segments.push((text.to_string(), style)),
     };
     let mut col = 0;
+    let mut whitespace = whitespace;
     for (index, c) in line.chars().enumerate() {
+        whitespace &= matches!(c, ' ' | '\t');
         let char_width = char_width(c, col);
         if col >= left + width {
             break;
@@ -2184,19 +2187,26 @@ cd",
     }
 
     #[test]
-    fn whitespace_shows_as_faint_dots_and_arrows_once_toggled() {
-        let text = "a b\n\tc";
+    fn an_indent_shows_as_faint_dots_and_arrows_once_toggled() {
+        let text = "  a b \n\tc\td\n  ";
         let plain = screen(&editor_after(Buffer::from_text(text), ""), 20, 6);
         assert!(
-            plain[1].contains("a b") && !plain[1].contains('·'),
+            plain[1].contains(" a b") && !plain[1].contains('·'),
             "{plain:#?}"
         );
         let editor = editor_after(Buffer::from_text(text), " uW");
         assert!(editor.shows_whitespace());
         let rows = screen(&editor, 20, 6);
-        assert!(rows[1].contains("a·b"), "{rows:#?}");
-        let tab = format!("→{}c", " ".repeat(TAB_STOP - 1));
-        assert!(rows[2].contains(&tab), "{rows:#?}");
+        // only before the first char: not between words, nor after the last one
+        assert!(rows[1].contains("··a b "), "{rows:#?}");
+        assert_eq!(rows[1].matches('·').count(), 2, "{rows:#?}");
+        let gap = " ".repeat(TAB_STOP - 1);
+        assert!(rows[2].contains(&format!("→{gap}c{gap}d")), "{rows:#?}");
+        assert!(rows[3].contains("··"), "{rows:#?}");
+        // scrolled to the right, past the first char
+        let line = Rope::from("  a b");
+        let drawn = drawn_line(line.slice(..), 3, 9, &[Style::new(); 6], true);
+        assert_eq!(drawn.to_string(), " b");
         // the text itself is untouched, and the same keys hide them again
         assert_eq!(editor.buffer().text(), text);
         let editor = editor_after(Buffer::from_text(text), " uW uW");

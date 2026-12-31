@@ -475,11 +475,11 @@ pub const SECTIONS: &[Section] = &[
             ),
             entry(
                 &["<Space>uW"],
-                "show spaces as faint dots and tabs as arrows (again: hide them)",
+                "show the spaces of an indent as faint dots and its tabs as arrows (again: hide them)",
             )
             .steps(
-                "spot trailing spaces, or tabs mixed with spaces in an indent",
-                "<Space>uW: every space shows as · and every tab as →; <Space>uW again hides them",
+                "see how deep a line is, or tabs mixed with spaces in an indent",
+                "<Space>uW: before a line's first character, a space shows as · and a tab as →; <Space>uW again hides them",
             ),
             entry(
                 &["<Space>us"],

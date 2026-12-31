@@ -423,7 +423,7 @@ pub enum Action {
     },
     /// `<C-w>=`: every window the same size again.
     EqualizeWindows,
-    /// `<leader>uW`: spaces and tabs shown as `·` and `→`, or hidden again.
+    /// `<leader>uW`: an indent's spaces and tabs shown as `·` and `→`, or hidden again.
     ToggleWhitespace,
     /// `<leader>uL`: line numbers relative to the cursor's line, or counted from the top.
     ToggleRelativeNumbers,

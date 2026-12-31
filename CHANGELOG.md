@@ -15,6 +15,7 @@ refuses a tag with no section or an empty one rather than publishing notes nobod
 
 ### Changed
 
+- **Show whitespace** marks only a line's indent, not the spaces between words or after them.
 - **A smaller binary**: 1.7 MB less (10%), built for size except for the libraries that do the
   work of each key, search and highlight.
 - **`:w` refuses to write over a file another program changed** since yked read it, and says so:

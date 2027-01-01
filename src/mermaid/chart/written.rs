@@ -38,7 +38,12 @@ pub struct Arrow {
 
 /// The text in brackets after a node's name, and the shape they stand for.
 pub fn bracketed(cursor: &mut Cursor) -> Option<(String, &'static str)> {
+    // of the shapes that open alike, the one that closes first
+    let mut found: Option<(Cursor, &str, &str, &str)> = None;
     for (open, close, shape) in BRACKETS {
+        if found.as_ref().is_some_and(|&(.., opened)| opened != open) {
+            break;
+        }
         let mut ahead = cursor.clone();
         if !ahead.eat(open) {
             continue;
@@ -51,12 +56,16 @@ pub fn bracketed(cursor: &mut Cursor) -> Option<(String, &'static str)> {
         } else {
             ahead.until(close).filter(|text| !text.contains('\n'))
         };
-        if let Some(text) = text {
-            *cursor = ahead;
-            return Some((text.to_string(), shape));
+        let is_first = |found: &(Cursor, _, _, _)| ahead.rest().len() > found.0.rest().len();
+        if let Some(text) = text
+            && found.as_ref().is_none_or(is_first)
+        {
+            found = Some((ahead, text, shape, open));
         }
     }
-    None
+    let (ahead, text, shape, _) = found?;
+    *cursor = ahead;
+    Some((text.to_string(), shape))
 }
 
 /// The link that comes next; `None` when nothing that looks like one does.

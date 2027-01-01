@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 
 use super::Editor;
 use super::document::{Document, View};
+use super::folds::Folds;
 use super::jumps::JumpList;
 use super::layout::{Area, Direction, Layout, WindowId};
 use crate::text::counted;
@@ -213,11 +214,12 @@ impl Editor {
     /// Files changed on disk (a checkout, a pull) come back in;
     /// those with unsaved edits are left alone. Returns how many came back.
     pub fn reload_changed_files(&mut self) -> usize {
-        let mut reloaded = 0;
         let active = self.doc.buffer.revision();
         let folder = self.undo_folder.clone();
-        let documents = std::iter::once(&mut self.doc).chain(self.docs.values_mut());
-        for doc in documents.filter(|doc| !doc.buffer.is_dirty()) {
+        let mut read_again = Vec::new();
+        let documents = std::iter::once((self.doc_id, &mut self.doc))
+            .chain(self.docs.iter_mut().map(|(id, doc)| (*id, doc)));
+        for (id, doc) in documents.filter(|(_, doc)| !doc.buffer.is_dirty()) {
             let Some(mut fresh) = doc.buffer.path().and_then(|path| Buffer::open(path).ok()) else {
                 continue;
             };
@@ -230,15 +232,24 @@ impl Editor {
             }
             if fresh.text() != doc.buffer.text() {
                 *doc = Document::new(fresh).0;
-                reloaded += 1;
+                read_again.push(id);
             } else {
                 doc.buffer.take_ending_of(fresh);
             }
         }
+        // folds cover lines of the text that went, in every window
+        for window in self.windows.values_mut() {
+            for tab in &mut window.tabs {
+                if read_again.contains(&tab.doc) {
+                    tab.view.folds = Folds::default();
+                }
+            }
+        }
         if self.doc.buffer.revision() != active {
+            self.confirm_substitute = None;
             self.keep_view_on_text();
         }
-        reloaded
+        read_again.len()
     }
 
     /// Opens `buffer` in a new tab after the active one (or in place of a blank first buffer).
@@ -604,6 +615,11 @@ impl Editor {
 
     /// Puts the active document and view back with their window.
     fn check_in(&mut self) {
+        // what was being changed is one change of this document, whichever comes next
+        self.stop_asking();
+        self.doc.buffer.commit_change(self.view.change_start);
+        let edits = self.doc.sync_syntax();
+        self.follow_edits(&edits);
         let window = self.windows.get_mut(&self.active_window).expect("active");
         window.left = Some(self.doc_id);
         window.tabs[window.active].view = self.view.clone();
@@ -923,5 +939,71 @@ mod tests {
     fn the_cursor_stays_in_text_another_window_shortened() {
         let editor = editor_after(Buffer::from_text("a\nb\nc"), "G<C-w>vggdG<C-h>");
         assert_eq!(editor.cursor().pos, Position::new(0, 0));
+    }
+
+    #[test]
+    fn another_tab_ends_an_insert_session_as_one_change() {
+        let mut editor = editor_after(Buffer::from_text("one"), ":enew<CR>ib<Esc>H");
+        let mut editor = {
+            editor.set_mode(Mode::Insert);
+            editor.apply(&crate::action::Action::InsertChar('x'));
+            editor
+        };
+        editor.switch_tab(1);
+        assert!(
+            !editor
+                .docs
+                .values()
+                .any(|doc| doc.buffer.has_uncommitted_edits())
+        );
+        editor.switch_tab(0);
+        editor.apply(&crate::action::Action::Undo);
+        assert_eq!(editor.buffer().text(), "one");
+    }
+
+    #[test]
+    fn another_tab_ends_a_substitute_that_asks() {
+        let mut editor = editor_after(
+            Buffer::from_text("a\na\na a"),
+            ":enew<CR>ib<Esc>H:%s/a/x/gc<CR>y",
+        );
+        assert!(editor.is_confirming_substitute());
+        editor.switch_tab(1);
+        assert!(!editor.is_confirming_substitute());
+        assert_eq!(editor.buffer().text(), "b");
+        editor.switch_tab(0);
+        assert_eq!(editor.buffer().text(), "x\na\na a");
+        editor.apply(&crate::action::Action::Undo);
+        assert_eq!(editor.buffer().text(), "a\na\na a");
+    }
+
+    #[test]
+    fn a_file_read_again_opens_its_folds_in_every_window() {
+        let dir = crate::testing::TempDir::new("reload-folds");
+        let file = dir.join("a.txt");
+        std::fs::write(&file, "a\n  b\n  c\nd\n").unwrap();
+        let mut editor = editor_after(Buffer::open(&file).unwrap(), "<C-w>vzM<C-h>");
+        let folded = |editor: &Editor| {
+            editor
+                .windows
+                .values()
+                .flat_map(|window| &window.tabs)
+                .any(|tab| tab.view.folds != crate::editor::Folds::default())
+        };
+        assert!(folded(&editor));
+        std::fs::write(&file, "x\n").unwrap();
+        assert_eq!(editor.reload_changed_files(), 1);
+        assert!(!folded(&editor));
+    }
+
+    #[test]
+    fn a_file_read_again_ends_a_substitute_that_asks() {
+        let dir = crate::testing::TempDir::new("reload-asking");
+        let file = dir.join("a.txt");
+        std::fs::write(&file, "b\nb\na\n").unwrap();
+        let mut editor = editor_after(Buffer::open(&file).unwrap(), ":%s/a/x/c<CR>");
+        std::fs::write(&file, "x\n").unwrap();
+        editor.reload_changed_files();
+        assert!(!editor.is_confirming_substitute());
     }
 }

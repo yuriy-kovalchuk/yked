@@ -172,7 +172,13 @@ pub(super) fn drawn_line(
         if col >= left + width {
             break;
         }
-        if col >= left && col + char_width <= left + width {
+        if col < left && col + char_width > left {
+            // cut at the left edge: what is after it stays in its column
+            push(
+                &" ".repeat((col + char_width - left).min(width)),
+                styles[index],
+            );
+        } else if col >= left && col + char_width <= left + width {
             let style = styles[index];
             match c {
                 ' ' if whitespace => push(WHITESPACE_SPACE, style.patch(whitespace_style())),

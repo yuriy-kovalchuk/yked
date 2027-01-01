@@ -83,6 +83,16 @@ impl History {
         self.done.last().map(|change| change.id)
     }
 
+    /// Whether the changes can be undone and redone from a text of `len` chars: an undo file
+    /// may be damaged.
+    pub fn fits(&self, len: usize) -> bool {
+        let undoing = self.done.iter().rev();
+        let undoing = undoing.flat_map(|change| change.edits.iter().rev().map(reversed));
+        let redoing = self.undone.iter().rev();
+        let redoing = redoing.flat_map(|change| change.edits.iter().cloned());
+        all_inside(undoing, len) && all_inside(redoing, len)
+    }
+
     /// Whether nothing was ever changed (or the history was never kept).
     pub fn is_empty(&self) -> bool {
         self.done.is_empty() && self.undone.is_empty() && self.pending.is_empty()
@@ -161,6 +171,19 @@ impl History {
         history.mark_saved();
         Some(history)
     }
+}
+
+/// Whether each of `edits`, one after the other, is inside a text that begins with `len` chars.
+fn all_inside(mut edits: impl Iterator<Item = Edit>, mut len: usize) -> bool {
+    edits.all(|edit| {
+        let removed = edit.removed.chars().count();
+        let end = edit.at.checked_add(removed);
+        if end.is_none_or(|end| end > len) {
+            return false;
+        }
+        len = len - removed + edit.inserted.chars().count();
+        true
+    })
 }
 
 /// More undoable changes than this aren't written to an undo file (LazyVim's 'undolevels').

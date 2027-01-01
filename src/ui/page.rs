@@ -36,16 +36,17 @@ pub(super) fn render_preview(
 ) -> (Rect, (u16, u16)) {
     let [_, body] = Layout::horizontal([Constraint::Length(1), Constraint::Fill(1)]).areas(area);
     let page = markdown::page(buffer, body.width.into(), root);
-    // the cursor moves over the page's text as it was last drawn
-    let drawn = (buffer.revision(), usize::from(body.width));
-    if preview.drawn.get() != Some(drawn) {
-        preview.drawn.set(Some(drawn));
+    // the cursor moves over the page as it was last drawn
+    if preview.drawn.get() != Some(page.id) {
+        preview.drawn.set(Some(page.id));
         *preview.lines.borrow_mut() = page.lines.iter().map(Line::to_string).collect();
         *preview.sources.borrow_mut() = page.sources.clone();
         *preview.links.borrow_mut() = page.links.clone();
         *preview.code_blocks.borrow_mut() = page.code_blocks.clone();
         *preview.anchors.borrow_mut() = page.anchors.clone();
         *preview.page_images.borrow_mut() = page.images.clone();
+        // a wider page has fewer lines
+        preview.cursor.set(preview.clamped(preview.cursor.get()));
     }
     let height = usize::from(body.height);
     // just opened: at the heading a link asked for, or the page's line for the text's

@@ -131,8 +131,11 @@ impl Diagram for Journey {
             let dashed = Style::line(colors.group_line, 1.0).dashed("3 4");
             svg.line(Point::new(x, bottom), Point::new(x, base), &dashed);
             svg.block(&task.name, rect, &self.style(task.section, colors), colors);
+            // many of them stand closer
+            let gaps = task.actors.len().saturating_sub(1).max(1) as f32;
+            let beside = ((WIDTH - 24.0) / gaps).min(12.0);
             for (place, &actor) in task.actors.iter().enumerate() {
-                let at = Point::new(rect.x + 12.0 + place as f32 * 12.0, bottom);
+                let at = Point::new(rect.x + 12.0 + place as f32 * beside, bottom);
                 let style = Style::in_color(&self.actor_color(actor, colors), colors);
                 svg.circle(at, 6.0, &style);
             }

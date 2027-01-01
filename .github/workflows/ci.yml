@@ -175,7 +175,10 @@ jobs:
         run: make test
 
       - name: Build
-        run: make release TARGETS="$TARGET" RELEASE_BUILD=build
+        # a commit can have another tag too: a release is the one that was pushed
+        run: |
+          if [ "$GITHUB_REF_TYPE" = tag ]; then export VERSION="$GITHUB_REF_NAME"; fi
+          make release TARGETS="$TARGET" RELEASE_BUILD=build
 
       - name: Smoke test
         run: |

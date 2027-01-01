@@ -380,10 +380,15 @@ fn sync_to(desired: &[Placement], now: Instant, out: &mut impl Write) {
             let ids = &sent.ids[held];
             if shown.iter().any(|new| new.held == *held) {
                 commands += &protocol::delete_placement(ids[gone.frame], gone.number);
-            } else if sent.held.remove(held).is_some() {
-                for &id in ids {
-                    commands += &protocol::delete(id);
-                }
+            }
+        }
+        // one that was hidden is not among those that were shown
+        let gone = sent
+            .held
+            .extract_if(|held, _| !shown.iter().any(|new| new.held == *held));
+        for (held, _) in gone {
+            for &id in &sent.ids[&held] {
+                commands += &protocol::delete(id);
             }
         }
         sent.shown = shown;
@@ -951,5 +956,17 @@ mod tests {
         shown(&[at(1)]);
         clear();
         assert!(SENT.with_borrow(|sent| sent.ids.is_empty()));
+    }
+
+    #[test]
+    fn an_image_hidden_and_then_not_wanted_is_deleted() {
+        fresh();
+        let dir = crate::testing::TempDir::new("image-hidden-gone");
+        let at = |name: &str| [Placement::whole(png(&dir, name), 0, 1, 4, 2)];
+        synced(&at("a.png"));
+        hide_to(&mut Vec::new());
+        let out = synced(&at("b.png"));
+        assert!(out.contains(&protocol::delete(1)), "{out:?}");
+        SENT.with_borrow(|sent| assert_eq!(sent.held.len(), 1));
     }
 }

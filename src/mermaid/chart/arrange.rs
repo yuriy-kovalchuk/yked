@@ -47,7 +47,7 @@ impl Scene {
 /// Arranges all of `chart`; `None` when it is too large.
 pub fn arrange(chart: &Plan) -> Option<Scene> {
     if let Some(grid) = chart.grid {
-        return Some(grid.arrange(chart));
+        return grid.arrange(chart);
     }
     let arranger = Arranger {
         chart,

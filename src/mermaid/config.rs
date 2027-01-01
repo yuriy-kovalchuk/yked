@@ -24,6 +24,8 @@ pub struct Config {
 struct Setting {
     value: String,
     line: usize,
+    /// How many lines `value` has under its first.
+    below: usize,
 }
 
 impl Config {
@@ -65,7 +67,9 @@ impl Config {
     fn set(&mut self, path: &[&str], value: &str, line: usize) {
         if self.has_room(path, value) {
             let value = unquoted(value.trim()).to_string();
-            self.values.insert(joined(path), Setting { value, line });
+            let below = value.matches('\n').count();
+            self.values
+                .insert(joined(path), Setting { value, line, below });
         }
     }
 
@@ -76,12 +80,12 @@ impl Config {
             return;
         }
         let list = self.values.entry(joined(path)).or_insert(Setting {
-            value: String::new(),
             line,
+            ..Setting::default()
         });
-        let lines = list.value.matches('\n').count();
-        let missing = (line - list.line).saturating_sub(lines);
+        let missing = line.saturating_sub(list.line + list.below);
         list.value.extend(std::iter::repeat_n('\n', missing));
+        list.below += missing;
         list.value += item.trim();
     }
 

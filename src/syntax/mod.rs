@@ -63,8 +63,9 @@ mod language;
 
 pub use language::Language;
 
-use std::cell::OnceCell;
+use std::cell::{OnceCell, RefCell};
 use std::cmp::Reverse;
+use std::collections::HashMap;
 use std::ops::Range;
 use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -112,7 +113,20 @@ fn highlight_in(language: Option<Language>, text: &str) -> Vec<LineHighlights> {
             } else {
                 usize::MAX
             };
-            lines[line].push((from..to, span.name.to_string()));
+            let (range, line) = (from..to, &mut lines[line]);
+            // strings in strings cover the same lines: the same colour over all of it counts
+            // once, as the last one
+            let is_same = |(other, name): &(Range<usize>, String)| {
+                range == (0..usize::MAX) && *other == range && name == span.name
+            };
+            match line.iter().rposition(is_same) {
+                Some(at) if at + 1 == line.len() => {}
+                Some(at) => {
+                    let again = line.remove(at);
+                    line.push(again);
+                }
+                None => line.push((range, span.name.to_string())),
+            }
         }
     }
     lines
@@ -120,6 +134,10 @@ fn highlight_in(language: Option<Language>, text: &str) -> Vec<LineHighlights> {
 
 /// How deep injected parts may nest (HTML in Markdown's inline text is two levels).
 const MAX_INJECTION_DEPTH: usize = 3;
+
+/// How many trees of injected parts are kept: many screens of Markdown, where each paragraph is
+/// one.
+const MAX_INJECTED_TREES: usize = 1000;
 
 /// A stretch of text and the highlight name its rule gave it (`keyword`, `string.special`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -391,6 +409,9 @@ impl SyntaxObject {
     /// Whether a node of `kind` is one, in any of yked's grammars (`function_item`,
     /// `method_definition`, `arrow_function`, `class_declaration`, `impl_item` ...).
     fn is(self, kind: &str) -> bool {
+        if kind == "constructor_declaration" {
+            return self == SyntaxObject::Function;
+        }
         let (names, not): (&[&str], &[&str]) = match self {
             SyntaxObject::Function => (
                 &["function", "method", "closure", "lambda", "func_literal"],
@@ -412,15 +433,15 @@ impl SyntaxObject {
             ),
             SyntaxObject::Class if kind == "type_declaration" => return true,
             SyntaxObject::Class => (
-                &[
-                    "class",
-                    "struct",
-                    "enum",
-                    "trait",
-                    "impl_item",
-                    "interface",
-                    "union",
-                ],
+                // whole words: `constructor` has "struct" in it
+                if ["class", "struct", "enum", "trait", "interface", "union"]
+                    .iter()
+                    .any(|name| kind.split('_').any(|word| word == *name))
+                {
+                    &[""]
+                } else {
+                    &["impl_item"]
+                },
                 &[
                     "body",
                     "heritage",
@@ -431,6 +452,21 @@ impl SyntaxObject {
                     "pattern",
                     "_type",
                     "identifier",
+                    // what is in a class, or only names one
+                    "constructor",
+                    "constant",
+                    "element",
+                    "assignment",
+                    "modifier",
+                    "parameter",
+                    "clause",
+                    "selector",
+                    "_value",
+                    "literal",
+                    "bound",
+                    "entry",
+                    "case",
+                    "member",
                 ],
             ),
         };
@@ -444,6 +480,8 @@ pub struct Syntax {
     tree: Option<Tree>,
     /// Every language a part could be written in, compiled the first time one is needed.
     injected: Vec<(Language, OnceCell<Option<Arc<Grammar>>>)>,
+    /// The trees of injected parts of this text, by their language and where they are.
+    trees: RefCell<HashMap<(&'static str, Vec<tree_sitter::Range>), Tree>>,
 }
 
 impl Syntax {
@@ -466,6 +504,7 @@ impl Syntax {
             parser,
             tree: None,
             injected,
+            trees: RefCell::default(),
         };
         syntax.tree = syntax.parse(buffer);
         Ok(syntax)
@@ -510,16 +549,10 @@ impl Syntax {
         let root = tree.root_node();
         // the char under the cursor: a zero-width range at a node's start can give its parent
         let end = (byte + 1).min(root.end_byte());
-        let mut node = root.descendant_for_byte_range(byte, end);
-        let mut covering = Vec::new();
-        while let Some(found) = node {
-            if found.is_named() && object.is(found.kind()) {
-                covering.push(found);
-            }
-            node = found.parent();
-        }
-        let found = match covering.get(count.max(1) - 1) {
-            Some(&found) => found,
+        let over = nodes_over(root, byte..end).into_iter();
+        let mut covering = over.filter(|node| node.is_named() && object.is(node.kind()));
+        let found = match covering.nth(count.max(1) - 1) {
+            Some(found) => found,
             None => next_node(root, byte, object)?,
         };
         let bytes = if around {
@@ -584,6 +617,7 @@ impl Syntax {
             }
         }
         self.tree = self.parse(buffer);
+        self.trees.borrow_mut().clear();
     }
 
     fn parse(&mut self, buffer: &Buffer) -> Option<Tree> {
@@ -674,7 +708,12 @@ impl Syntax {
                     push(node.clone());
                     continue;
                 };
-                for part in joined {
+                // the parts are in order, and only those asked for are drawn
+                let first =
+                    joined.partition_point(|part| part.end_byte <= node.start.max(bytes.start));
+                let last = node.end.min(bytes.end);
+                let parts = joined[first..].iter();
+                for part in parts.take_while(|part| part.start_byte < last) {
                     let start = part.start_byte.max(node.start);
                     let end = part.end_byte.min(node.end);
                     if start < end {
@@ -690,25 +729,44 @@ impl Syntax {
             let Some(injected) = self.injected_grammar(&name) else {
                 continue;
             };
-            let mut parser = Parser::new();
-            if parser.set_language(&injected.grammar).is_err()
-                || parser.set_included_ranges(&ranges).is_err()
-            {
+            let Some(tree) = self.injected_tree(injected, &ranges, buffer) else {
                 continue;
-            }
-            let mut read = |byte: usize, _: Point| buffer.bytes_at(byte);
-            if let Some(tree) = parser.parse_with_options(&mut read, None, None) {
-                self.collect(
-                    injected,
-                    tree.root_node(),
-                    bytes.clone(),
-                    buffer,
-                    depth + 1,
-                    (ranges.len() > 1).then_some(&ranges),
-                    found,
-                );
-            }
+            };
+            self.collect(
+                injected,
+                tree.root_node(),
+                bytes.clone(),
+                buffer,
+                depth + 1,
+                (ranges.len() > 1).then_some(&ranges),
+                found,
+            );
         }
+    }
+
+    /// The tree of the parts of the text that are in another language, read once for a text:
+    /// every frame asks for it.
+    fn injected_tree(
+        &self,
+        injected: &Grammar,
+        ranges: &[tree_sitter::Range],
+        buffer: &Buffer,
+    ) -> Option<Tree> {
+        let key = (injected.language.name, ranges.to_vec());
+        if let Some(tree) = self.trees.borrow().get(&key) {
+            return Some(tree.clone());
+        }
+        let mut parser = Parser::new();
+        parser.set_language(&injected.grammar).ok()?;
+        parser.set_included_ranges(ranges).ok()?;
+        let mut read = |byte: usize, _: Point| buffer.bytes_at(byte);
+        let tree = parser.parse_with_options(&mut read, None, None)?;
+        let mut trees = self.trees.borrow_mut();
+        if trees.len() >= MAX_INJECTED_TREES {
+            trees.clear();
+        }
+        trees.insert(key, tree.clone());
+        Some(tree)
     }
 
     fn injected_grammar(&self, name: &str) -> Option<&Grammar> {
@@ -809,16 +867,38 @@ fn input_edit(change: &TextChange) -> InputEdit {
 }
 
 /// The first node of `object`'s kind starting after `byte`, in the order of the text.
-fn next_node(node: Node, byte: usize, object: SyntaxObject) -> Option<Node> {
-    if node.start_byte() > byte && node.is_named() && object.is(node.kind()) {
-        return Some(node);
+fn next_node(root: Node, byte: usize, object: SyntaxObject) -> Option<Node> {
+    let mut cursor = root.walk();
+    loop {
+        let node = cursor.node();
+        if node.start_byte() > byte && node.is_named() && object.is(node.kind()) {
+            return Some(node);
+        }
+        if node.end_byte() > byte && cursor.goto_first_child() {
+            continue;
+        }
+        while !cursor.goto_next_sibling() {
+            if !cursor.goto_parent() {
+                return None;
+            }
+        }
     }
-    let mut cursor = node.walk();
-    let children: Vec<Node> = node.children(&mut cursor).collect();
-    children
-        .into_iter()
-        .filter(|child| child.end_byte() > byte)
-        .find_map(|child| next_node(child, byte, object))
+}
+
+/// The nodes around the byte range, the smallest first. Going down from the root once: a node
+/// finds its parent by doing the same.
+fn nodes_over(root: Node, bytes: Range<usize>) -> Vec<Node> {
+    let mut cursor = root.walk();
+    let mut over = vec![root];
+    while cursor.goto_first_child_for_byte(bytes.start).is_some() {
+        let node = cursor.node();
+        if node.start_byte() > bytes.start || node.end_byte() < bytes.end {
+            break;
+        }
+        over.push(node);
+    }
+    over.reverse();
+    over
 }
 
 /// A function's or class's body without its braces: from what follows `{` to what comes
@@ -1438,5 +1518,61 @@ spec: # why
         assert!(!draws("_function"));
         assert!(draws("comment"));
         assert!(draws("keyword.function"));
+    }
+
+    #[test]
+    #[cfg(feature = "lang-javascript")]
+    fn strings_in_strings_are_noted_once_a_line() {
+        let text = format!("x = {}`\n\n\n\n`{}", "`${".repeat(200), "}`".repeat(200));
+        let lines = highlight_text(Path::new("x.js"), &text);
+        assert!(lines[2].len() < 10, "{}", lines[2].len());
+    }
+
+    #[test]
+    #[cfg(feature = "lang-json")]
+    fn a_text_object_is_looked_for_in_a_deep_tree() {
+        let text = format!("{}0{}", "[".repeat(100_000), "]".repeat(100_000));
+        let (buffer, syntax) = highlighted("x.json", &text);
+        let found = syntax.object(
+            &buffer,
+            SyntaxObject::Function,
+            Position::new(0, 0),
+            true,
+            1,
+        );
+        assert_eq!(found, None);
+        let inner = Position::new(0, 100_000);
+        let found = syntax.object(&buffer, SyntaxObject::Function, inner, true, 1);
+        assert_eq!(found, None);
+    }
+
+    #[test]
+    #[cfg(feature = "lang-gotmpl")]
+    fn a_long_helm_file_is_coloured_in_time() {
+        let text: String = (0..6000)
+            .map(|n| format!("key{n}: \"{{{{ .Values.value }}}}\"\n"))
+            .collect();
+        let dir = crate::testing::TempDir::new("helm-long");
+        let start = std::time::Instant::now();
+        let lines = highlight_text(&dir.join("helmfile.yaml"), &text);
+        let took = start.elapsed();
+        assert!(lines[5999].iter().any(|(_, name)| name == "property"));
+        assert!(took.as_secs() < 5, "{took:?}");
+    }
+
+    #[test]
+    #[cfg(feature = "lang-html")]
+    fn a_language_in_another_is_read_once_until_the_text_changes() {
+        let (mut buffer, mut syntax) = highlighted("x.html", "<script>let a = 1;</script>");
+        for _ in 0..3 {
+            let spans = syntax.highlights(&buffer, 0..1);
+            assert_eq!(name_at(&spans, 0, 8), Some("keyword"));
+        }
+        assert_eq!(syntax.trees.borrow().len(), 1);
+        buffer.insert(Position::new(0, 8), "// ");
+        let changes = buffer.take_changes();
+        syntax.update(&buffer, &changes);
+        let spans = syntax.highlights(&buffer, 0..1);
+        assert_eq!(name_at(&spans, 0, 11), Some("comment"));
     }
 }

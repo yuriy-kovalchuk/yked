@@ -348,7 +348,9 @@ impl Editor {
             return;
         }
         let Position { line, col } = self.view.cursor.pos;
-        let end = (col + count.unwrap_or(1)).min(self.doc.buffer.line_len(line));
+        let end = col
+            .saturating_add(count.unwrap_or(1))
+            .min(self.doc.buffer.line_len(line));
         if col >= end {
             return;
         }
@@ -425,7 +427,7 @@ impl Editor {
             return;
         }
         let Position { line, col } = self.view.cursor.pos;
-        let end = col + count.unwrap_or(1);
+        let end = col.saturating_add(count.unwrap_or(1));
         if end > self.doc.buffer.line_len(line) {
             return;
         }
@@ -995,5 +997,45 @@ mod tests {
             ("|ab\ncd", "Vjrx", "|xx\nxx"),
             ("|abc", "r<Esc>", "|abc"),
         ]);
+    }
+
+    #[test]
+    fn a_constructor_is_a_function_and_no_class() {
+        let code = "class A {\n    A() {\n        |go();\n    }\n    void b() {}\n}\n";
+        assert_eq!(in_file("x.java", code, "dac"), "|\n");
+        assert_eq!(
+            in_file("x.java", code, "daf"),
+            "class A {\n   | \n    void b() {}\n}\n"
+        );
+    }
+
+    #[test]
+    fn only_whole_types_are_classes() {
+        let code = "enum E {\n    A,\n    |B\n};\nint x;\n";
+        assert_eq!(in_file("x.c", code, "dac"), "|;\nint x;\n");
+        let code = "enum E {\n    A,\n    |B\n}\n";
+        assert_eq!(in_file("X.java", code, "dac"), "|\n");
+        let code = "struct S<T: Cl|one> {\n    a: T,\n}\n";
+        assert_eq!(in_file("x.rs", code, "dac"), "|\n");
+        let code = "class A {\n    Object b = Str|ing.class;\n}\n";
+        assert_eq!(in_file("X.java", code, "dac"), "|\n");
+    }
+
+    #[test]
+    fn a_huge_count_of_r_and_tilde_is_no_overflow() {
+        let huge = "9".repeat(30);
+        assert_normal(&[
+            ("a|bc", &format!("{huge}rx"), "a|bc"),
+            ("a|bc", &format!("{huge}~"), "aB|C"),
+        ]);
+    }
+
+    #[test]
+    fn a_click_while_typing_over_starts_anew() {
+        let mut editor = editor_after(Buffer::from_text("abcdef"), "Rxy");
+        editor.click(Position::new(0, 4));
+        let editor = crate::testing::typed_into(editor, "<BS>");
+        assert_eq!(editor.buffer().text(), "xycdef");
+        assert_eq!(editor.cursor().pos, Position::new(0, 3));
     }
 }

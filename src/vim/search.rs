@@ -66,7 +66,10 @@ impl Search {
     ) -> Option<Found> {
         let mut at = from;
         let mut wrapped = false;
-        for _ in 0..count {
+        let mut first = None;
+        let mut left = count;
+        let mut gone = 0;
+        while left > 0 {
             let found = if forward {
                 self.next_after(buffer, at)
             } else {
@@ -74,6 +77,13 @@ impl Search {
             }?;
             wrapped |= found.wrapped;
             at = found.start;
+            left -= 1;
+            if first == Some(at) {
+                // once around all the matches: a huge count only goes the last part of a round
+                left %= gone;
+            }
+            first = first.or(Some(at));
+            gone += 1;
         }
         Some(Found { start: at, wrapped })
     }
@@ -88,10 +98,28 @@ impl Search {
     /// The matches on `line`, those of no text (`^`, `$`) too, as `:s` and `:g` take them.
     pub fn spans_on(&self, buffer: &Buffer, line: usize) -> Vec<(usize, usize)> {
         let text = buffer.line(line).to_string();
+        // columns are counted on from the match before, not from the line's start each time
+        let (mut byte, mut col) = (0, 0);
+        let mut col_of = |at: usize| {
+            col += text[byte..at].chars().count();
+            byte = at;
+            col
+        };
         self.regex
             .find_iter(&text)
-            .map(|found| (char_col(&text, found.start()), char_col(&text, found.end())))
+            .map(|found| (col_of(found.start()), col_of(found.end())))
             .collect()
+    }
+
+    /// The first match on `line` from char column `col` on, as a char column range. What is
+    /// before `col` is seen by `^` and word edges only.
+    pub fn span_from(&self, buffer: &Buffer, line: usize, col: usize) -> Option<(usize, usize)> {
+        let text = buffer.line(line).to_string();
+        let ends = text.char_indices().map(|(byte, _)| byte);
+        let from = ends.chain([text.len()]).nth(col)?;
+        let found = self.regex.find_at(&text, from)?;
+        let start = col + text[from..found.start()].chars().count();
+        Some((start, start + found.as_str().chars().count()))
     }
 
     /// `:s` on one line: the first match (every one when `all`) becomes `replacement`, where
@@ -248,10 +276,6 @@ pub fn with_previous(replacement: &str, previous: &str) -> String {
     expanded
 }
 
-fn char_col(text: &str, byte: usize) -> usize {
-    text[..byte].chars().count()
-}
-
 /// Vim's magic syntax in the `regex` crate's: `( ) { } + ? |` are literal unless escaped,
 /// `\<` and `\>` are word edges, `~` is literal, `\c` / `\C` set the case (returned).
 fn translate(pattern: &str) -> (String, Option<bool>) {
@@ -264,7 +288,8 @@ fn translate(pattern: &str) -> (String, Option<bool>) {
                 Some(special @ ('(' | ')' | '{' | '}' | '+' | '?' | '|')) => {
                     translated.push(special)
                 }
-                Some('<' | '>') => translated.push_str(r"\b"),
+                Some('<') => translated.push_str(r"\b{start}"),
+                Some('>') => translated.push_str(r"\b{end}"),
                 Some('c') => ignore_case = Some(true),
                 Some('C') => ignore_case = Some(false),
                 Some(other) => {
@@ -291,7 +316,10 @@ mod tests {
     fn magic_syntax_becomes_rust_regex() {
         assert_eq!(translate("foo(x)"), (r"foo\(x\)".to_string(), None));
         assert_eq!(translate(r"a\+b\|c"), ("a+b|c".to_string(), None));
-        assert_eq!(translate(r"\<word\>"), (r"\bword\b".to_string(), None));
+        assert_eq!(
+            translate(r"\<word\>"),
+            (r"\b{start}word\b{end}".to_string(), None)
+        );
         assert_eq!(translate(r"x\c"), ("x".to_string(), Some(true)));
         assert_eq!(translate(r"^\s*$"), (r"^\s*$".to_string(), None));
     }
@@ -442,7 +470,9 @@ mod tests {
 
 #[cfg(test)]
 mod key_tests {
+    use super::Search;
     use crate::testing::assert_normal;
+    use crate::text::{Buffer, Position};
 
     #[test]
     fn slash_and_question_mark_move_to_matches() {
@@ -501,5 +531,38 @@ mod key_tests {
             ("|one two", "/tw<BS>wo<CR>", "one |two"),
             ("|ab\nzz", "/q<CR>", "|ab\nzz"),
         ]);
+    }
+
+    #[test]
+    fn word_edges_are_a_start_or_an_end() {
+        let spans = |pattern: &str, text: &str| {
+            Search::new(pattern)
+                .unwrap()
+                .spans_on(&Buffer::from_text(text), 0)
+        };
+        assert_eq!(spans(r"\<", "ab cd"), [(0, 0), (3, 3)]);
+        assert_eq!(spans(r"\>", "ab cd"), [(2, 2), (5, 5)]);
+        assert_eq!(spans(r"\<cd\>", "cde cd"), [(4, 6)]);
+    }
+
+    #[test]
+    fn a_long_line_with_many_matches_is_searched_quickly() {
+        let buffer = Buffer::from_text(&"é ".repeat(200_000));
+        let started = std::time::Instant::now();
+        assert_eq!(
+            Search::new("é").unwrap().spans_on(&buffer, 0).len(),
+            200_000
+        );
+        assert!(started.elapsed().as_secs() < 5);
+    }
+
+    #[test]
+    fn a_huge_count_goes_round_the_matches() {
+        let buffer = Buffer::from_text("a a a");
+        let found =
+            Search::new("a")
+                .unwrap()
+                .find(&buffer, Position::new(0, 0), true, 3_000_000_001);
+        assert_eq!(found.unwrap().start, Position::new(0, 2));
     }
 }

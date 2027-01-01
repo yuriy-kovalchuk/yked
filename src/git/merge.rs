@@ -272,6 +272,8 @@ pub struct Versions {
     pub base: String,
     pub ours: String,
     pub theirs: String,
+    /// Which conflict they are of: git's entries for the file.
+    pub conflict: String,
 }
 
 /// Which git stage holds yours and which theirs: 2 and 3, swapped during a rebase.
@@ -286,6 +288,12 @@ fn stages(root: &Path) -> (u8, u8) {
 pub fn versions(root: &Path, path: &Path) -> Result<Versions, String> {
     let relative = relative(root, path)?;
     let (ours, theirs) = stages(root);
+    if unmerged(root, &relative)?
+        .iter()
+        .any(|entry| !entry.is_text)
+    {
+        return Err("A link: accept a side instead".to_string());
+    }
     let stage = |number: u8| -> Result<String, String> {
         let text = run(root, &["show", &format!(":{number}:{relative}")]).unwrap_or_default();
         String::from_utf8(text).map_err(|_| "Binary file: accept a side instead".to_string())
@@ -294,7 +302,50 @@ pub fn versions(root: &Path, path: &Path) -> Result<Versions, String> {
         base: stage(1)?,
         ours: stage(ours)?,
         theirs: stage(theirs)?,
+        conflict: conflict_of(root, &relative)?,
     })
+}
+
+/// Git's entries for the file at `relative`, with an object id for each side.
+fn conflict_of(root: &Path, relative: &str) -> Result<String, String> {
+    run(root, &["ls-files", "-u", "--", relative])
+        .map(|listed| String::from_utf8_lossy(&listed).into_owned())
+        .map_err(|error| error.to_string())
+}
+
+/// An error when the file at `path` is not in the `conflict` any more that its
+/// [versions](Versions) were read from.
+pub fn is_still(root: &Path, path: &Path, conflict: &str) -> Result<(), String> {
+    if conflict_of(root, &relative(root, path)?)? == conflict {
+        return Ok(());
+    }
+    Err("this conflict is another one now; leave with q and open it again".to_string())
+}
+
+/// One side of a conflicted file, as git's index has it.
+struct Unmerged {
+    /// 1 for the base, 2 and 3 for the sides.
+    stage: u8,
+    /// Whether it is a file, not a link or a submodule.
+    is_text: bool,
+}
+
+/// The sides of the conflict in the file at `relative`; an error when it has none any more.
+fn unmerged(root: &Path, relative: &str) -> Result<Vec<Unmerged>, String> {
+    let entries: Vec<Unmerged> = conflict_of(root, relative)?
+        .lines()
+        .filter_map(|line| {
+            // mode, object, stage, then the name after a tab
+            let mut fields = line.split_whitespace();
+            let is_text = fields.next()?.starts_with("100");
+            let stage = fields.nth(1)?.parse().ok()?;
+            Some(Unmerged { stage, is_text })
+        })
+        .collect();
+    if entries.is_empty() {
+        return Err(format!("{relative} has no conflict any more"));
+    }
+    Ok(entries)
 }
 
 /// Accept Yours / Accept Theirs: the whole file from that side (or its deletion), resolved.
@@ -302,16 +353,12 @@ pub fn accept(root: &Path, path: &Path, yours: bool) -> Result<(), String> {
     let relative = relative(root, path)?;
     let (ours, theirs) = stages(root);
     let stage = if yours { ours } else { theirs };
-    let listed =
-        run(root, &["ls-files", "-u", "--", &relative]).map_err(|error| error.to_string())?;
-    let has_side = String::from_utf8_lossy(&listed)
-        .lines()
-        .any(|line| line.split_whitespace().nth(2) == Some(&stage.to_string()));
-    let result = if has_side {
-        let text = run(root, &["show", &format!(":{stage}:{relative}")])
-            .map_err(|error| error.to_string())?;
-        std::fs::write(path, text).map_err(|error| error.to_string())?;
-        run(root, &["add", "--", &relative])
+    let entries = unmerged(root, &relative)?;
+    let result = if entries.iter().any(|entry| entry.stage == stage) {
+        // git writes it, as it does any file: a link comes back as one
+        let side = if stage == 2 { "--ours" } else { "--theirs" };
+        run(root, &["checkout", side, "--", &relative])
+            .and_then(|_| run(root, &["add", "--", &relative]))
     } else {
         run(root, &["rm", "-q", "--", &relative])
     };
@@ -329,6 +376,11 @@ pub fn has_markers(path: &Path) -> bool {
 /// Saves a merged text as the file's resolution.
 pub fn resolve(root: &Path, path: &Path, text: &str) -> Result<(), String> {
     let relative = relative(root, path)?;
+    let entries = unmerged(root, &relative)?;
+    let is_link = std::fs::symlink_metadata(path).is_ok_and(|it| it.is_symlink());
+    if is_link || entries.iter().any(|entry| !entry.is_text) {
+        return Err("a link: accept a side instead".to_string());
+    }
     std::fs::write(path, text).map_err(|error| error.to_string())?;
     run(root, &["add", "--", &relative])
         .map(drop)
@@ -374,9 +426,11 @@ pub fn merge_message(root: &Path) -> Option<String> {
 }
 
 fn relative(root: &Path, path: &Path) -> Result<String, String> {
-    path.strip_prefix(root)
-        .map(|relative| relative.to_string_lossy().into_owned())
-        .map_err(|_| "the file is outside the repository".to_string())
+    let relative = path
+        .strip_prefix(root)
+        .map_err(|_| "the file is outside the repository".to_string())?;
+    let relative = super::git_path(relative).map_err(|error| error.to_string())?;
+    Ok(relative.to_string())
 }
 
 #[cfg(test)]
@@ -596,5 +650,46 @@ mod tests {
         accept(&dir, &path, false).unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "a\nTHEIRS\nc\n");
         assert!(crate::git::conflicted_files(&dir).is_empty());
+    }
+
+    #[test]
+    fn a_link_in_conflict_is_restored_and_its_target_left_alone() {
+        let dir = git_repository("merge-link", &[("a.txt", "a\n")]);
+        let outside = TempDir::new("merge-link-outside");
+        for name in ["base", "ours", "theirs"] {
+            std::fs::write(outside.join(name), "precious\n").unwrap();
+        }
+        let link = dir.join("link");
+        let point_at = |name: &str| {
+            let _ = std::fs::remove_file(&link);
+            std::os::unix::fs::symlink(outside.join(name), &link).unwrap();
+            run(&dir, &["add", "link"]).unwrap();
+            commit_all(&dir, name);
+        };
+        point_at("base");
+        branch::new_branch(&dir, "other", "main").unwrap();
+        point_at("theirs");
+        run(&dir, &["checkout", "-q", "main"]).unwrap();
+        point_at("ours");
+        assert!(branch::merge(&dir, "other").is_err());
+        assert!(versions(&dir, &link).is_err(), "no text to merge");
+        assert!(resolve(&dir, &link, "text").is_err());
+        accept(&dir, &link, false).unwrap();
+        assert_eq!(std::fs::read_link(&link).unwrap(), outside.join("theirs"));
+        for name in ["base", "ours", "theirs"] {
+            let text = std::fs::read_to_string(outside.join(name)).unwrap();
+            assert_eq!(text, "precious\n", "{name}");
+        }
+    }
+
+    #[test]
+    fn a_conflict_resolved_elsewhere_is_left_as_it_is() {
+        let dir = conflicted("resolved-elsewhere");
+        let file = dir.join("a.txt");
+        std::fs::write(&file, "by hand\n").unwrap();
+        run(&dir, &["add", "a.txt"]).unwrap();
+        assert!(accept(&dir, &file, true).is_err());
+        assert!(resolve(&dir, &file, "old choice\n").is_err());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "by hand\n");
     }
 }

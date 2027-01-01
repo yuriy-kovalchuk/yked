@@ -45,7 +45,11 @@ pub struct MergeView {
     base: Vec<String>,
     ours: Vec<String>,
     theirs: Vec<String>,
-    ends_with_line_break: bool,
+    /// Which conflict it is of.
+    pub conflict: String,
+    /// Whether the base, yours and theirs end in a line break.
+    final_breaks: [bool; 3],
+    line_break: &'static str,
     regions: Vec<Region>,
     resolutions: Vec<Resolution>,
     ours_highlights: Vec<LineHighlights>,
@@ -85,7 +89,10 @@ impl MergeView {
             base: lines(&versions.base),
             ours: lines(&versions.ours),
             theirs: lines(&versions.theirs),
-            ends_with_line_break: versions.ours.ends_with('\n') || versions.theirs.ends_with('\n'),
+            conflict: versions.conflict.clone(),
+            final_breaks: [&versions.base, &versions.ours, &versions.theirs]
+                .map(|text| text.ends_with('\n')),
+            line_break: line_break(versions),
             ours_highlights: syntax::highlight_text(path, &versions.ours),
             theirs_highlights: syntax::highlight_text(path, &versions.theirs),
             result_highlights: Vec::new(),
@@ -140,9 +147,9 @@ impl MergeView {
         let lines: Vec<&str> = (0..self.regions.len())
             .flat_map(|index| self.result_of(index))
             .collect();
-        let mut text = lines.join("\n");
-        if self.ends_with_line_break && !text.is_empty() {
-            text.push('\n');
+        let mut text = lines.join(self.line_break);
+        if self.ends_with_line_break() && !lines.is_empty() {
+            text.push_str(self.line_break);
         }
         text
     }
@@ -259,6 +266,31 @@ impl MergeView {
         self.top.set(if is_bottom { usize::MAX } else { 0 });
     }
 
+    /// Whether the result's last line ends in a line break: as it does in the side it is from.
+    fn ends_with_line_break(&self) -> bool {
+        let Some(last) = (0..self.regions.len()).rfind(|&it| !self.result_of(it).is_empty()) else {
+            return false;
+        };
+        let region = &self.regions[last];
+        let [base, ours, theirs] = self.final_breaks;
+        // a line that is not its side's last one has a break
+        let base = region.base.end < self.base.len() || base;
+        let ours = region.ours.end < self.ours.len() || ours;
+        let theirs = region.theirs.end < self.theirs.len() || theirs;
+        match self.resolutions[last] {
+            // the side that changed it
+            _ if region.kind == RegionKind::Same && ours != base => ours,
+            _ if region.kind == RegionKind::Same => theirs,
+            Resolution::Unresolved | Resolution::Ignored => base,
+            Resolution::Ours => ours,
+            Resolution::Theirs => theirs,
+            Resolution::OursThenTheirs if region.theirs.is_empty() => ours,
+            Resolution::OursThenTheirs => theirs,
+            Resolution::TheirsThenOurs if region.ours.is_empty() => theirs,
+            Resolution::TheirsThenOurs => ours,
+        }
+    }
+
     /// The result's lines for region `index`.
     fn result_of(&self, index: usize) -> Vec<&str> {
         let region = &self.regions[index];
@@ -314,6 +346,18 @@ impl MergeView {
     }
 }
 
+/// The line break of a merged text: of the side that changed it, or else what all have.
+fn line_break(versions: &Versions) -> &'static str {
+    let of = |text: &str| {
+        let is_dos = text.contains("\r\n");
+        text.contains('\n')
+            .then_some(if is_dos { "\r\n" } else { "\n" })
+    };
+    let [base, ours, theirs] = [&versions.base, &versions.ours, &versions.theirs].map(|it| of(it));
+    let changed = ours.filter(|_| ours != base);
+    changed.or(theirs).or(ours).or(base).unwrap_or("\n")
+}
+
 fn highlights(all: &[LineHighlights], line: usize) -> &[(Range<usize>, String)] {
     all.get(line).map_or(&[], Vec::as_slice)
 }
@@ -327,6 +371,7 @@ mod tests {
             base: base.into(),
             ours: ours.into(),
             theirs: theirs.into(),
+            conflict: String::new(),
         };
         MergeView::new(
             Path::new("x.txt"),
@@ -402,5 +447,51 @@ mod tests {
         );
         assert_eq!(view.conflict_number(), Some((1, 2)));
         assert!(!view.has_choices());
+    }
+
+    #[test]
+    fn the_result_keeps_windows_line_endings_and_a_blank_line() {
+        let view = |base: &str, ours: &str, theirs: &str| {
+            let versions = Versions {
+                base: base.to_string(),
+                ours: ours.to_string(),
+                theirs: theirs.to_string(),
+                conflict: String::new(),
+            };
+            let sides = Sides {
+                yours: "a".to_string(),
+                theirs: "b".to_string(),
+                what: "merging".to_string(),
+            };
+            MergeView::new(Path::new("a.txt"), "a.txt".to_string(), sides, &versions)
+        };
+        let result = view("a\r\nb\r\n", "a\r\nB\r\n", "a\r\nb\r\n").result_text();
+        assert_eq!(result, "a\r\nB\r\n");
+        assert_eq!(view("x\n", "\n", "x\n").result_text(), "\n");
+    }
+
+    #[test]
+    fn a_side_taken_whole_is_that_side_to_the_last_byte() {
+        for (base, ours, theirs) in [
+            ("base\n", "ours", "theirs\r\n"),
+            ("base\r\n", "ours\r\n", "theirs"),
+            ("a\nb\n", "a\nB", "a\nX\nY\n"),
+            ("", "ours\n", "theirs"),
+        ] {
+            for (yours, side) in [(true, ours), (false, theirs)] {
+                let mut view = view(base, ours, theirs);
+                view.take(yours);
+                assert_eq!(view.result_text(), side);
+            }
+        }
+        // a last line break that only one side changed is as that side has it
+        assert_eq!(
+            view("a\n1\nb\n", "a\n1\nb", "A\n1\nb\n").result_text(),
+            "A\n1\nb"
+        );
+        assert_eq!(
+            view("a\n1\nb", "A\n1\nb", "a\n1\nb\n").result_text(),
+            "A\n1\nb\n"
+        );
     }
 }

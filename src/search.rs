@@ -61,7 +61,7 @@ impl FileSearch {
             .filter(|entry| entry.file_type().is_some_and(|kind| kind.is_file()))
             .filter_map(|entry| {
                 let relative = entry.path().strip_prefix(root).ok()?;
-                Some(relative.to_string_lossy().replace('\\', "/"))
+                Some(relative.to_string_lossy().into_owned())
             })
             .collect();
         files.sort();
@@ -93,7 +93,7 @@ impl FileSearch {
     pub fn set_recent<'a>(&mut self, recent: impl Iterator<Item = &'a Path>) {
         self.recent = recent
             .filter_map(|path| path.strip_prefix(&self.root).ok())
-            .map(|path| path.to_string_lossy().replace('\\', "/"))
+            .map(|path| path.to_string_lossy().into_owned())
             .filter(|path| self.files.contains(path))
             .take(MAX_RECENT)
             .collect();
@@ -103,6 +103,7 @@ impl FileSearch {
     /// The unsaved text of open files, previewed instead of what is on disk.
     pub fn set_open_texts(&mut self, texts: OpenTexts) {
         self.open_texts = texts;
+        self.preview.replace(None);
     }
 
     /// How many of the results are the recent files' section.
@@ -462,5 +463,13 @@ mod tests {
             search.type_char(c);
         }
         assert_eq!(search.selected_path(), None);
+    }
+
+    #[test]
+    fn a_backslash_in_a_name_stays_one() {
+        let dir = crate::testing::TempDir::new("search-backslash");
+        std::fs::write(dir.join("a\\b.txt"), "x").unwrap();
+        let search = FileSearch::open(&dir, FileFilter::default());
+        assert_eq!(search.selected_path(), Some(dir.join("a\\b.txt")));
     }
 }

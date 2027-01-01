@@ -40,13 +40,12 @@ impl Editor {
                 return;
             }
         };
-        let pattern = match (&self.search, command.pattern.as_str()) {
-            (Some(search), "") => search.pattern.clone(),
-            (None, "") => {
-                self.status = Some("E35: No previous regular expression".to_string());
+        let pattern = match self.pattern_or_last(&command.pattern) {
+            Ok(pattern) => pattern,
+            Err(message) => {
+                self.status = Some(message);
                 return;
             }
-            (_, pattern) => pattern.to_string(),
         };
         let case = match command.ignore_case {
             Some(true) => r"\c",
@@ -95,6 +94,15 @@ impl Editor {
                 "{replaced} substitutions on {}",
                 counted(lines, "line")
             ));
+        }
+    }
+
+    /// The pattern `:s` and `:g` use: the one typed, or the last search's for an empty one.
+    fn pattern_or_last(&self, typed: &str) -> Result<String, String> {
+        match (&self.search, typed) {
+            (Some(search), "") => Ok(search.pattern.clone()),
+            (None, "") => Err("E35: No previous regular expression".to_string()),
+            (_, pattern) => Ok(pattern.to_string()),
         }
     }
 
@@ -254,7 +262,10 @@ impl Editor {
                 return;
             }
         };
-        let search = match Search::new(pattern) {
+        let search = match self
+            .pattern_or_last(pattern)
+            .and_then(|pattern| Search::new(&pattern))
+        {
             Ok(search) => search,
             Err(message) => {
                 self.status = Some(message);
@@ -268,6 +279,7 @@ impl Editor {
         self.search = Some(search);
         self.is_search_highlighted = true;
         if lines.is_empty() {
+            let pattern = self.search.as_ref().map_or("", |search| &search.pattern);
             self.status = Some(format!("E486: Pattern not found: {pattern}"));
             return;
         }
@@ -604,5 +616,24 @@ mod tests {
             assert_eq!(editor.buffer().text(), "a\nb", "{keys}");
             assert_eq!(editor.status(), Some("E16: Invalid range"), "{keys}");
         }
+    }
+
+    #[test]
+    fn global_without_a_pattern_uses_the_last_search() {
+        assert_normal(&[("|a\nb\nc", "/b<CR>:g//d<CR>", "a\n|c")]);
+        let editor = editor_after(Buffer::from_text("a\nb"), ":g//d<CR>");
+        assert_eq!(editor.buffer().text(), "a\nb");
+        assert_eq!(editor.status(), Some("E35: No previous regular expression"));
+    }
+
+    #[test]
+    fn substitute_asked_about_looks_past_what_it_put_in() {
+        assert_normal(&[
+            ("|a", ":s/$/x/gc<CR>a", "|ax"),
+            ("|a", r":s/$/\rx/gc<CR>a", "a\n|x"),
+            ("|ab", r":s/a/\ra/gc<CR>a", "\n|ab"),
+            ("|a\nb", r":%s/a/X\ra/c<CR>a", "X\n|a\nb"),
+            ("|a a", r":s/a/\rb/gc<CR>yy", "\nb \n|b"),
+        ]);
     }
 }

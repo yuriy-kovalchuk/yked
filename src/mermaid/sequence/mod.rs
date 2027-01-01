@@ -62,7 +62,7 @@ enum Event {
     Deactivate(usize),
     /// The participant is gone after its next message.
     Destroy(usize),
-    /// Messages are numbered from `first` on, in steps; `None` stops it.
+    /// Messages are numbered from `first` on, in steps, both in hundredths; `None` stops it.
     Number(Option<(i64, i64)>),
     Block(Block),
     /// A coloured background behind what it holds.

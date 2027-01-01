@@ -40,6 +40,7 @@ fn a_press_on_a_git_panel_divider_or_row_is_understood() {
     terminal
         .draw(|frame| {
             let screen = Screen {
+                root: None,
                 git_panel: Some(&panel),
                 ..Screen::of(&editor)
             };
@@ -373,6 +374,7 @@ fn images_hide_while_something_covers_the_windows() {
     terminal
         .draw(|frame| {
             let screen = Screen {
+                root: None,
                 which_key: Some(&guide),
                 ..Screen::of(&editor)
             };
@@ -396,6 +398,7 @@ fn the_leaders_guide_sits_bottom_right_and_its_rows_are_clickable() {
     terminal
         .draw(|frame| {
             let screen = Screen {
+                root: None,
                 which_key: Some(&guide),
                 ..Screen::of(&editor)
             };
@@ -444,6 +447,7 @@ fn typed_keys_show_a_space_as_a_visible_mark() {
     terminal
         .draw(|frame| {
             let screen = Screen {
+                root: None,
                 pending: &pending,
                 ..Screen::of(&editor)
             };
@@ -688,6 +692,7 @@ fn git_colours_file_names_and_the_status_bar_shows_the_branch() {
     terminal
         .draw(|frame| {
             let screen = Screen {
+                root: None,
                 project: Some(ProjectPanel {
                     tree: &tree,
                     has_focus: false,
@@ -771,6 +776,7 @@ fn the_commit_message_shows_its_mode_and_selection() {
     terminal
         .draw(|frame| {
             let screen = Screen {
+                root: None,
                 commit: Some(CommitView {
                     panel: &panel,
                     has_focus: true,
@@ -809,6 +815,7 @@ fn commit_window(
     terminal
         .draw(|frame| {
             let screen = Screen {
+                root: None,
                 commit: Some(CommitView {
                     panel,
                     has_focus: true,
@@ -964,6 +971,7 @@ fn the_project_tree_is_drawn_left_of_the_editor() {
     terminal
         .draw(|frame| {
             let screen = Screen {
+                root: None,
                 project: Some(panel),
                 mode: Mode::ProjectTree,
                 ..Screen::of(&editor)
@@ -1009,6 +1017,7 @@ fn layout_of(
     terminal
         .draw(|frame| {
             let screen = Screen {
+                root: None,
                 project,
                 ..Screen::of(editor)
             };
@@ -1080,6 +1089,7 @@ fn annotations_are_coloured_by_age_and_clickable() {
         terminal
             .draw(|frame| {
                 let screen = Screen {
+                    root: None,
                     annotations: Some(&annotations),
                     ..Screen::of(editor)
                 };
@@ -1186,6 +1196,7 @@ fn search_everywhere_draws_over_everything() {
                 title: None,
             }));
             let screen = Screen {
+                root: None,
                 popup: Some(&popup),
                 mode: Mode::Popup,
                 ..Screen::of(&editor)
@@ -1256,6 +1267,7 @@ fn search_matches_are_highlighted_and_the_current_one_stands_out() {
 fn matches_show_while_the_pattern_is_typed() {
     let editor = editor_after(Buffer::from_text("ab xab"), "");
     let screen = Screen {
+        root: None,
         search_prompt: Some(('/', "ab")),
         ..Screen::of(&editor)
     };
@@ -1299,6 +1311,7 @@ fn the_text_tab_shows_results_and_a_preview() {
     terminal
         .draw(|frame| {
             let screen = Screen {
+                root: None,
                 popup: Some(&popup),
                 mode: Mode::Popup,
                 ..Screen::of(&editor)
@@ -1357,6 +1370,7 @@ fn popup_screen(popup: &Popup, width: u16, height: u16) -> Vec<String> {
     terminal
         .draw(|frame| {
             let screen = Screen {
+                root: None,
                 popup: Some(popup),
                 mode: Mode::Popup,
                 ..Screen::of(&editor)
@@ -1588,6 +1602,7 @@ fn replace_in_files_shows_the_replacement_and_scope() {
     terminal
         .draw(|frame| {
             let screen = Screen {
+                root: None,
                 popup: Some(&popup),
                 mode: Mode::Popup,
                 ..Screen::of(&editor)
@@ -1825,6 +1840,7 @@ fn the_status_bar_drops_folders_before_it_cuts_the_file_name() {
         terminal
             .draw(|frame| {
                 let screen = Screen {
+                    root: None,
                     project: Some(panel),
                     ..Screen::of(&editor)
                 };
@@ -1892,11 +1908,52 @@ fn wide_chars_take_two_columns() {
 #[test]
 fn horizontal_scroll_drops_chars_cut_at_the_edges() {
     let line = Rope::from_str("日本語");
-    assert_eq!(shown(line.slice(..), 1, 3), "本");
+    // the cell left of the one cut at the left stays, so the cursor is on what it is over
+    assert_eq!(shown(line.slice(..), 1, 3), " 本");
 }
 
 #[test]
 fn control_chars_are_shown_as_placeholders() {
     let line = Rope::from_str("a\u{1b}b");
     assert_eq!(shown(line.slice(..), 0, 80), "a\u{fffd}b");
+}
+
+#[test]
+fn a_wide_char_cut_at_the_left_leaves_its_cell() {
+    let cut = |text: &str, left: usize| {
+        let line = ropey::Rope::from_str(text);
+        let styles = vec![Style::new(); text.chars().count() + 1];
+        visible_line(line.slice(..), left, 6, &styles).to_string()
+    };
+    assert_eq!(cut("日abcdefgh", 1), " abcde");
+    assert_eq!(cut("日abcdefgh", 2), "abcdef");
+    let tab = crate::vim::indent::TAB_STOP - 1;
+    assert_eq!(
+        cut("\tabcdefgh", 1),
+        format!("{}abcdef", " ".repeat(tab))[..6]
+    );
+}
+
+#[test]
+fn an_empty_preview_can_be_copied_and_a_wider_one_moved_in() {
+    let dir = crate::testing::TempDir::new("preview-empty");
+    let file = dir.join("empty.md");
+    std::fs::write(&file, "").unwrap();
+    let mut session = crate::session::Session::new(Editor::for_test(Buffer::open(&file).unwrap()));
+    session.press("<Tab>");
+    screen(session.editor(), 40, 10);
+    session.press("vyVy");
+
+    std::fs::write(&file, "word ".repeat(40)).unwrap();
+    let mut session = crate::session::Session::new(Editor::for_test(Buffer::open(&file).unwrap()));
+    for keys in ["^", "w", "vy", "k", "0"] {
+        session.press("<Tab>");
+        screen(session.editor(), 24, 12);
+        session.press("Gv");
+        screen(session.editor(), 24, 12);
+        screen(session.editor(), 250, 12);
+        session.press(keys);
+        screen(session.editor(), 250, 12);
+        session.press("<Esc><Tab>");
+    }
 }

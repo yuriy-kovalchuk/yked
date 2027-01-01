@@ -48,7 +48,7 @@ struct Reader<'a> {
     lines: Vec<Line<'a>>,
     at: usize,
     first: usize,
-    anchors: HashMap<&'a str, Value>,
+    anchors: HashMap<String, Value>,
     count: usize,
     depth: usize,
 }
@@ -213,7 +213,7 @@ impl<'a> Reader<'a> {
                     (rest, around) => self.value(rest, around)?,
                 };
                 self.counted(size(&value))?;
-                self.anchors.insert(name, value.clone());
+                self.anchors.insert(name.to_string(), value.clone());
                 Ok(value)
             }
             '*' => {
@@ -252,11 +252,13 @@ impl<'a> Reader<'a> {
                 let mut flow = Flow {
                     text: &text,
                     count: 0,
+                    anchors: &mut self.anchors,
                 };
                 let value = flow.value(0);
                 let value = value.filter(|_| flow.text.trim_start().is_empty());
+                let count = flow.count;
+                self.counted(count)?;
                 let value = value.ok_or_else(|| self.wrong(format!("can't read '{text}'")))?;
-                self.counted(flow.count)?;
                 Ok(value)
             }
             _ => {
@@ -387,6 +389,7 @@ impl Brackets {
 struct Flow<'a> {
     text: &'a str,
     count: usize,
+    anchors: &'a mut HashMap<String, Value>,
 }
 
 impl Flow<'_> {
@@ -399,8 +402,21 @@ impl Flow<'_> {
 
     fn value(&mut self, depth: usize) -> Option<Value> {
         self.count += 1;
-        if depth > MAX_DEPTH {
+        if depth > MAX_DEPTH || self.count > MAX_VALUES {
             return None;
+        }
+        if self.eat('*') {
+            let name = self.name().to_string();
+            let value = self.anchors.get(&name)?;
+            self.count += size(value);
+            return (self.count <= MAX_VALUES).then(|| value.clone());
+        }
+        if self.eat('&') {
+            let name = self.name().to_string();
+            let value = self.value(depth + 1)?;
+            self.count += size(&value);
+            self.anchors.insert(name, value.clone());
+            return Some(value);
         }
         if self.eat('[') {
             let mut values = Vec::new();
@@ -429,6 +445,15 @@ impl Flow<'_> {
             return Some(Value::Object(members));
         }
         self.scalar(false).map(Value::Scalar)
+    }
+
+    /// The name after a `&` or a `*`.
+    fn name(&mut self) -> &str {
+        let is_end = |c: char| c.is_whitespace() || ",[]{}".contains(c);
+        let end = self.text.find(is_end).unwrap_or(self.text.len());
+        let (name, rest) = self.text.split_at(end);
+        self.text = rest;
+        name
     }
 
     fn scalar(&mut self, is_key: bool) -> Option<String> {

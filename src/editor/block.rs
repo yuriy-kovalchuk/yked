@@ -149,10 +149,21 @@ impl Editor {
         Some(Position::new(line, col_at_display(text.chars(), col)))
     }
 
+    /// At most how many bytes [`put_block`](Self::put_block) adds: every row can be padded to the
+    /// cursor's column and the block's width.
+    pub(super) fn size_of_block(&self, text: &str, count: usize) -> usize {
+        let Position { line, col } = self.view.cursor.pos;
+        let before = display_col(self.doc.buffer.line(line).chars(), col + 1);
+        let rows: Vec<&str> = text.split('\n').collect();
+        let copies = (widest(&rows) * rows.len() + text.len()).saturating_mul(count);
+        copies.saturating_add(before * rows.len())
+    }
+
     /// `p` / `P` of a yanked block: its lines go one under another from the cursor's column
     /// (after it for `p`), lines added at the end as needed; where text follows, the block's
-    /// lines are padded to its width so that text stays in a column.
-    pub(super) fn put_block(&mut self, text: &str, before: bool) {
+    /// lines are padded to its width so that text stays in a column. With a `count`, as many
+    /// copies go side by side.
+    pub(super) fn put_block(&mut self, text: &str, before: bool, count: usize) {
         let Position { line, col } = self.view.cursor.pos;
         let cursor_line = self.doc.buffer.line(line);
         let mut screen_col = display_col(cursor_line.chars(), col);
@@ -160,11 +171,7 @@ impl Editor {
             screen_col = display_col(cursor_line.chars(), col + 1);
         }
         let rows: Vec<&str> = text.split('\n').collect();
-        let width = rows
-            .iter()
-            .map(|row| row.chars().count())
-            .max()
-            .unwrap_or(0);
+        let width = widest(&rows);
         for (offset, row) in rows.iter().enumerate() {
             let target = line + offset;
             if target > self.doc.buffer.last_line() {
@@ -176,12 +183,11 @@ impl Editor {
                 .at_screen_col(target, screen_col, true)
                 .expect("padded lines always reach the column");
             let has_text_after = at.col < self.doc.buffer.line_len(target);
-            let padding = if has_text_after {
-                " ".repeat(width - row.chars().count())
-            } else {
-                String::new()
-            };
-            self.doc.buffer.insert(at, &format!("{row}{padding}"));
+            let padding = " ".repeat(width - row.chars().count());
+            let copies = format!("{row}{padding}").repeat(count);
+            // nothing to keep in a column: the last copy needs no padding
+            let end = if has_text_after { 0 } else { padding.len() };
+            self.doc.buffer.insert(at, &copies[..copies.len() - end]);
         }
         let top = self.doc.buffer.line(line);
         self.place_cursor(Position::new(line, col_at_display(top.chars(), screen_col)));
@@ -204,9 +210,18 @@ impl Editor {
     }
 }
 
+/// How many chars the longest of `rows` has.
+fn widest(rows: &[&str]) -> usize {
+    rows.iter()
+        .map(|row| row.chars().count())
+        .max()
+        .unwrap_or(0)
+}
+
 #[cfg(test)]
 mod tests {
-    use crate::testing::{assert_normal, type_keys};
+    use crate::testing::{assert_normal, editor_after, type_keys};
+    use crate::text::Buffer;
     use crate::vim::Mode;
 
     #[test]
@@ -273,5 +288,13 @@ mod tests {
             );
             assert_eq!(editor.buffer().line_count(), 1, "{keys}");
         }
+    }
+
+    #[test]
+    fn a_padded_block_put_too_many_times_is_refused() {
+        let text = format!("{}{}", "x".repeat(10_000), "\n".repeat(3_000));
+        let editor = editor_after(Buffer::from_text(&text), "<C-v>G$y1000P");
+        assert!(editor.status().unwrap().contains("too long"));
+        assert_eq!(editor.buffer().text(), text);
     }
 }

@@ -349,14 +349,17 @@ fn find_arrow(line: &str) -> Option<(usize, &'static str, Arrow)> {
     })
 }
 
-/// `autonumber 10 5`, `autonumber off`
+/// `autonumber 10 0.25`, `autonumber off`: the first number and the step, in hundredths.
 fn numbers(text: &str) -> Option<(i64, i64)> {
     if text == "off" {
         return None;
     }
-    let mut numbers = text.split_whitespace().map_while(|word| word.parse().ok());
-    let first = numbers.next().unwrap_or(1);
-    Some((first, numbers.next().unwrap_or(1)))
+    let mut numbers = text.split_whitespace().map_while(|word| {
+        let number: f64 = word.parse().ok()?;
+        number.is_finite().then(|| (number * 100.0).round() as i64)
+    });
+    let first = numbers.next().unwrap_or(100);
+    Some((first, numbers.next().unwrap_or(100)))
 }
 
 fn plain_color(text: &str) -> Option<String> {

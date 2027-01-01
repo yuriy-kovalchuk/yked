@@ -4,6 +4,7 @@
 use std::cell::{Cell, RefCell};
 use std::ops::Range;
 use std::path::Path;
+use std::rc::Rc;
 
 use super::viewport::{SCROLL_OFF, margin};
 use super::{Editor, Flash};
@@ -30,7 +31,7 @@ fn shows_a_picture(path: &Path) -> bool {
 pub struct PageLink {
     pub line: usize,
     pub cols: Range<usize>,
-    pub target: String,
+    pub target: Rc<str>,
 }
 
 /// An image the terminal shows: its file, the page line and column it starts on, and its
@@ -130,14 +131,15 @@ pub struct Preview {
     pub page_images: RefCell<Vec<PageImage>>,
     /// The first line shown; drawing keeps the cursor in view.
     pub top: Cell<usize>,
-    /// The buffer revision and width `lines` were drawn for.
-    pub drawn: Cell<Option<(usize, usize)>>,
+    /// Which page `lines` are of.
+    pub drawn: Cell<Option<u64>>,
 }
 
 impl Preview {
     /// The selection's first and last positions (both included), and whether it is linewise.
     pub fn selected(&self) -> Option<(Position, Position, bool)> {
         let (anchor, linewise) = self.selection?;
+        let anchor = self.clamped(anchor);
         let cursor = self.cursor.get();
         let (start, end) = if anchor <= cursor {
             (anchor, cursor)
@@ -155,7 +157,7 @@ impl Preview {
     }
 
     /// `pos` moved onto the page: onto a line that exists, and onto a char of it.
-    fn clamped(&self, pos: Position) -> Position {
+    pub fn clamped(&self, pos: Position) -> Position {
         let lines = self.lines.borrow();
         let line = pos.line.min(lines.len().saturating_sub(1));
         let length = lines.get(line).map_or(0, |text| text.chars().count());
@@ -177,8 +179,11 @@ impl Preview {
                 block: false,
             });
         }
+        if lines.is_empty() {
+            return None;
+        }
         let mut text = String::new();
-        for line in start.line..=end.line.min(lines.len().saturating_sub(1)) {
+        for line in start.line..=end.line.min(lines.len() - 1) {
             let chars: Vec<char> = lines[line].chars().collect();
             let from = if linewise || line > start.line {
                 0
@@ -315,7 +320,7 @@ impl Editor {
         let link = links
             .iter()
             .find(|link| link.line == cursor.line && link.cols.contains(&cursor.col))?;
-        Some(link.target.clone())
+        Some(link.target.to_string())
     }
 
     /// A link to `file.md#anchor` just opened the file: its page shows, at that heading once

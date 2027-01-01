@@ -42,16 +42,18 @@ enum End {
 pub fn read(source: &Source) -> Result<Gantt, Error> {
     let config = &source.config;
     let mode = config.get("gantt.displayMode");
+    let axis_format = config.get("gantt.axisFormat").unwrap_or("%Y-%m-%d");
+    if axis_format.len() > MAX_FORMAT {
+        let message = "this format is too long".to_string();
+        return Err(config.error("gantt.axisFormat", 0, message));
+    }
     let mut reader = Reader {
         cursor: source.cursor(),
         now: source.now,
         chart: Gantt {
             title: None,
             sections: Vec::new(),
-            axis_format: config
-                .get("gantt.axisFormat")
-                .unwrap_or("%Y-%m-%d")
-                .to_string(),
+            axis_format: axis_format.to_string(),
             step: config.get("gantt.tickInterval").and_then(Step::read),
             week_start: config.get("gantt.weekday").map_or(0, weekday_named),
             has_top_axis: config.is("gantt.topAxis", false),

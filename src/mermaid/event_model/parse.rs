@@ -249,13 +249,18 @@ impl<'a> Reader<'a> {
 fn closing(text: &str) -> Option<usize> {
     let mut depth = 1;
     let mut chars = text.char_indices();
+    let mut before = ' ';
     while let Some((at, c)) = chars.next() {
+        // as in 5"
+        let is_inch = c == '"' && before.is_ascii_digit();
+        before = c;
         match c {
+            _ if is_inch => {}
             '{' => depth += 1,
             '}' if depth == 1 => return Some(at),
             '}' => depth -= 1,
             '"' => {
-                // a quote alone on its line, as in 5", is a char as others are
+                // a quote alone on its line is a char as others are
                 let mut ahead = chars.clone();
                 while let Some((_, c)) = ahead.next().filter(|&(_, c)| c != '\n') {
                     match c {

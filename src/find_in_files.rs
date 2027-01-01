@@ -175,6 +175,7 @@ impl FindInFiles {
     /// What open files hold right now, for the next search (and the one after a replace).
     pub fn set_open_texts(&mut self, texts: OpenTexts) {
         self.open_texts = Arc::new(texts);
+        self.preview.replace(None);
     }
 
     /// Replace in Files: the same, with a field for what matches become.
@@ -206,7 +207,7 @@ impl FindInFiles {
     pub fn directory_scope(&self) -> Option<String> {
         let directory = self.directory.as_ref().filter(|_| self.is_in_directory)?;
         let relative = directory.strip_prefix(&self.root).unwrap_or(directory);
-        Some(relative.to_string_lossy().replace('\\', "/"))
+        Some(relative.to_string_lossy().into_owned())
     }
 
     /// Whether the Directory scope is one file (`<Space>sb`) rather than a folder.
@@ -278,6 +279,7 @@ impl FindInFiles {
 
     /// Searches again (after replacing, so the results show what is left).
     pub fn refresh(&mut self) {
+        self.preview.replace(None);
         self.restart();
     }
 
@@ -534,7 +536,7 @@ fn search(
             if !entry.file_type().is_some_and(|kind| kind.is_file()) {
                 return WalkState::Continue;
             }
-            let matches = search_file(&root, entry.path(), &regex, &open_texts);
+            let matches = search_file(&root, entry.path(), &regex, &open_texts, &cancel);
             if matches.is_empty() {
                 return WalkState::Continue;
             }
@@ -566,7 +568,13 @@ pub fn rewrite_lines(path: &Path, changes: &[(usize, String)]) -> std::io::Resul
 
 /// The matches in one text file (its unsaved text if it is open); none for binary or
 /// unreadable files.
-fn search_file(root: &Path, path: &Path, regex: &Regex, open_texts: &OpenTexts) -> Vec<TextMatch> {
+fn search_file(
+    root: &Path,
+    path: &Path,
+    regex: &Regex,
+    open_texts: &OpenTexts,
+    cancel: &AtomicBool,
+) -> Vec<TextMatch> {
     let unsaved = (!open_texts.is_empty())
         .then(|| path.canonicalize().ok())
         .flatten()
@@ -584,11 +592,17 @@ fn search_file(root: &Path, path: &Path, regex: &Regex, open_texts: &OpenTexts) 
         .strip_prefix(root)
         .unwrap_or(path)
         .to_string_lossy()
-        .replace('\\', "/");
+        .into_owned();
     let mut matches = Vec::new();
     for (line, content) in lines.enumerate() {
         let Ok(content) = content else { break };
-        for found in regex.find_iter(&content).filter(|found| !found.is_empty()) {
+        // no more than are shown, and none for a search given up
+        if matches.len() >= MAX_MATCHES || cancel.load(Ordering::Relaxed) {
+            break;
+        }
+        let left = MAX_MATCHES - matches.len();
+        let found_here = regex.find_iter(&content).filter(|found| !found.is_empty());
+        for found in found_here.take(left) {
             let start = content[..found.start()].chars().count();
             let end = start + found.as_str().chars().count();
             matches.push(TextMatch {
@@ -930,5 +944,18 @@ mod tests {
         find.backspace();
         assert!(find.matches().is_empty());
         assert!(!find.is_searching());
+    }
+
+    #[test]
+    fn one_file_gives_no_more_matches_than_are_shown() {
+        let dir = crate::testing::TempDir::new("search-many");
+        let path = dir.join("a.txt");
+        std::fs::write(&path, "x\n".repeat(50_000)).unwrap();
+        let regex = Regex::new("x").unwrap();
+        let cancel = AtomicBool::new(false);
+        let found = search_file(&dir, &path, &regex, &OpenTexts::new(), &cancel);
+        assert_eq!(found.len(), MAX_MATCHES);
+        let cancel = AtomicBool::new(true);
+        assert!(search_file(&dir, &path, &regex, &OpenTexts::new(), &cancel).is_empty());
     }
 }

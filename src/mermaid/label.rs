@@ -316,6 +316,33 @@ fn is_known(tag: &str) -> bool {
     TAGS.contains(&tag.trim_matches('/'))
 }
 
+/// Characters by the names HTML has for them, beside those in [`entity`].
+const CHARACTERS: &str = "\
+    Alpha Α Beta Β Gamma Γ Delta Δ Epsilon Ε Zeta Ζ Eta Η Theta Θ Iota Ι Kappa Κ Lambda Λ Mu Μ \
+    Nu Ν Xi Ξ Omicron Ο Pi Π Rho Ρ Sigma Σ Tau Τ Upsilon Υ Phi Φ Chi Χ Psi Ψ Omega Ω \
+    alpha α beta β gamma γ delta δ epsilon ε zeta ζ eta η theta θ iota ι kappa κ lambda λ mu μ \
+    nu ν xi ξ omicron ο pi π rho ρ sigmaf ς sigma σ tau τ upsilon υ phi φ chi χ psi ψ omega ω \
+    quot \" amp & lt < gt > apos ' infin ∞ hearts ♥ spades ♠ clubs ♣ diams ♦ check ✓ cross ✗ \
+    larr ← uarr ↑ rarr → darr ↓ harr ↔ lArr ⇐ uArr ⇑ rArr ⇒ dArr ⇓ hArr ⇔ \
+    copy © reg ® trade ™ deg ° plusmn ± times × divide ÷ minus − ne ≠ le ≤ ge ≥ asymp ≈ equiv ≡ \
+    sum ∑ prod ∏ radic √ part ∂ int ∫ forall ∀ exist ∃ empty ∅ isin ∈ notin ∉ sub ⊂ sup ⊃ cap ∩ \
+    cup ∪ and ∧ or ∨ not ¬ there4 ∴ micro µ para ¶ sect § middot · bull • hellip … ndash – \
+    mdash — lsquo ‘ rsquo ’ ldquo “ rdquo ” laquo « raquo » lsaquo ‹ rsaquo › \
+    cent ¢ pound £ yen ¥ euro € frac12 ½ frac14 ¼ frac34 ¾ sup1 ¹ sup2 ² sup3 ³ \
+    iexcl ¡ iquest ¿ star ☆ starf ★ hash # num # semi ; colon : comma , lpar ( rpar ) lsqb [ \
+    rsqb ] lcub { rcub } vert | sol / bsol \\ percnt % lowbar _ hyphen ‐";
+
+/// The length of the name of a character (`#alpha;`) at the start of `text`, known or not.
+pub fn entity_length(text: &str) -> Option<usize> {
+    // after a word, as in `R&D;`, it is no more than an ampersand
+    let Some(inner) = text.strip_prefix('#') else {
+        return entity(text).map(|(_, length)| length);
+    };
+    let length = inner.find(|c: char| !c.is_ascii_alphanumeric())?;
+    let is_name = (1..=32).contains(&length) && inner[length..].starts_with(';');
+    is_name.then(|| text.len() - inner.len() + length + 1)
+}
+
 /// The character `#name;`, `#number;` or HTML's `&name;` at the start of `text` stands for, and
 /// its length.
 pub fn entity(text: &str) -> Option<(char, usize)> {
@@ -326,24 +353,16 @@ pub fn entity(text: &str) -> Option<(char, usize)> {
         Some(hex) => u32::from_str_radix(hex, 16).ok(),
         None => name.parse().ok(),
     };
-    let c = match name {
-        "quot" => '"',
-        "amp" => '&',
-        "lt" => '<',
-        "gt" => '>',
-        "apos" => '\'',
-        "nbsp" => '\u{a0}',
-        "infin" => '∞',
-        "hearts" => '♥',
-        "rarr" => '→',
-        "larr" => '←',
-        "copy" => '©',
-        "deg" => '°',
-        "plusmn" => '±',
-        "times" => '×',
-        "euro" => '€',
-        "check" => '✓',
-        _ => char::from_u32(number?).filter(|c| !c.is_control())?,
+    let named = || {
+        let mut words = CHARACTERS.split(' ');
+        words.find(|&word| word == name)?;
+        words.next()?.chars().next()
+    };
+    let c = match number {
+        Some(number) => char::from_u32(number).filter(|c| !c.is_control())?,
+        None if name == "nbsp" => '\u{a0}',
+        None if name.len() > 1 => named()?,
+        None => return None,
     };
     Some((c, end + 2))
 }

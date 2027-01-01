@@ -115,8 +115,7 @@ pub(super) fn render_window(
     };
     if let Some(preview) = &content.view.preview {
         let flash = editor.flash().filter(|_| is_active);
-        let root = screen.project.as_ref().map(|panel| panel.tree.root());
-        let (body, cursor) = render_preview(frame, buffer, preview, flash, text_area, root);
+        let (body, cursor) = render_preview(frame, buffer, preview, flash, text_area, screen.root);
         window.body = body;
         return (window, Some(cursor));
     }

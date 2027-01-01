@@ -251,7 +251,7 @@ impl Painter<'_> {
             return;
         };
         self.number = Some((number.saturating_add(step), step));
-        let label = Label::new(&number.to_string(), f32::MAX);
+        let label = Label::new(&(number as f64 / 100.0).to_string(), f32::MAX);
         let width = (label.size.width + 8.0).max(20.0);
         let rect = Rect::around(at, Size::new(width, 20.0));
         let style = Style::filled(self.colors.node_line, self.colors.node_line);

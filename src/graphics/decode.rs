@@ -386,7 +386,10 @@ fn next_to(folder: &Path, href: &str) -> Option<Vec<u8>> {
     if !full.starts_with(folder) {
         return None;
     }
-    std::fs::read(&full).ok()
+    // as for a picture by itself: a regular file, and not a huge one
+    let picture = Picture::File(full);
+    picture.stamp()?;
+    picture.bytes()
 }
 
 /// An SVG's `<image href>`: the picture next to it, and nothing else. `refused` is set for a
@@ -785,5 +788,22 @@ pub(crate) mod tests {
                 }
             }
         }
+    }
+
+    #[cfg(feature = "svg")]
+    #[test]
+    fn an_svg_reads_only_files_of_a_sensible_size() {
+        let dir = crate::testing::TempDir::new("svg-next-to");
+        let pipe = dir.join("waiting.png");
+        let made = std::process::Command::new("mkfifo").arg(&pipe).status();
+        assert!(made.unwrap().success());
+        let (send, receive) = std::sync::mpsc::channel();
+        let folder = dir.to_path_buf();
+        std::thread::spawn(move || send.send(next_to(&folder, "waiting.png").is_none()));
+        let wait = std::time::Duration::from_secs(2);
+        assert_eq!(receive.recv_timeout(wait), Ok(true), "a pipe is no picture");
+        let large = std::fs::File::create(dir.join("large.png")).unwrap();
+        large.set_len(super::super::picture::MAX_BYTES + 1).unwrap();
+        assert!(next_to(&dir, "large.png").is_none());
     }
 }

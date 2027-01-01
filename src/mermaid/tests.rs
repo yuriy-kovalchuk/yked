@@ -1254,3 +1254,219 @@ fn wide_nodes_of_a_sankey_diagram_are_apart() {
     };
     assert_eq!(width(200) - width(10), 2.0 * 190.0);
 }
+
+#[test]
+fn a_directive_goes_over_a_list_before_it() {
+    let text = "---\ngantt:\n  axisFormat:\n    - x\n---\n\
+                %%{init: {\"gantt\": {\"axisFormat\": \"%Y\"}}}%%\ngantt\na : 2024-01-01, 1d";
+    assert!(words(&svg(text)).contains(&"2024".to_string()));
+    let text = "---\ngantt:\n  axisFormat: '%d'\n---\n\
+                %%{init: {\"gantt\": {\"axisFormat\": \"%Y\"}}}%%\ngantt\na : 2024-01-01, 1d";
+    assert!(words(&svg(text)).contains(&"2024".to_string()));
+}
+
+#[test]
+fn a_class_given_again_is_the_last_one() {
+    let red = svg(
+        "flowchart TD\nA\nclassDef red fill:#ff0000\nclassDef blue fill:#0000ff\n\
+                   class A red\nclass A blue\nclass A red",
+    );
+    assert!(red.contains("#ff0000") && !red.contains("#0000ff"), "{red}");
+}
+
+#[test]
+fn lengths_of_every_unit_svg_has_are_kept() {
+    for width in ["2mm", "0.1cm", "1pc", "1ex", "0.1in", "3"] {
+        let drawn = svg(&format!("flowchart LR\nA\nstyle A stroke-width:{width}"));
+        assert!(
+            drawn.contains(&format!("stroke-width=\"{width}\"")),
+            "{width}"
+        );
+    }
+}
+
+/// Where the text `word` stands: the numbers of its `x` and `y`.
+fn place_of(drawn: &str, word: &str) -> (f32, f32) {
+    let end = drawn.find(&format!(">{word}<")).expect("it is drawn");
+    let tag = &drawn[..end];
+    let number = |name: &str| {
+        let at = tag.rfind(&format!(" {name}=\"")).unwrap() + name.len() + 3;
+        tag[at..].split('"').next().unwrap().parse().unwrap()
+    };
+    (number("x"), number("y"))
+}
+
+#[test]
+fn values_below_bars_are_not_on_the_names_of_categories() {
+    let config = "---\nconfig:\n  xyChart:\n    showDataLabel: true\n    \
+                  showDataLabelOutsideBar: true\n---\n";
+    let text = "x-axis [Loss, Gain]\ny-axis -10 --> 10\nbar [-10, 10]";
+    let upright = svg(&format!("{config}xychart\n{text}"));
+    // the axis has a -10 too, and is drawn first
+    let value = upright.rfind(">-10<").unwrap();
+    let (_, value) = place_of(&upright[value - 200..], "-10");
+    let (_, name) = place_of(&upright, "Loss");
+    assert!(name - value > 14.0, "{value} {name}");
+}
+
+#[test]
+fn a_short_links_text_is_on_the_map() {
+    let drawn = svg(
+        "wardley\ncomponent A [1, 0.50] label [0, 20]\ncomponent B [1, 0.52] label [0, 20]\n\
+         A +'data'> B",
+    );
+    let top: f32 = {
+        let view = drawn.split("viewBox=\"").nth(1).unwrap();
+        view.split(' ').nth(1).unwrap().parse().unwrap()
+    };
+    assert!(
+        place_of(&drawn, "data").1 - 10.0 > top,
+        "{top} {:?}",
+        place_of(&drawn, "data")
+    );
+}
+
+#[test]
+fn a_grid_of_large_diagrams_is_refused_before_links_are_laid() {
+    let inner = "block\ncolumns 200\nblock\ncolumns 200\nspace\nend\n";
+    let text = format!(
+        "---\nconfig:\n  layout: grid\n  grid:\n    columns: 2\n---\nflowchart TD\n\
+         mermaid A {{\n{inner}}}\nmermaid B {{\n{inner}}}\nA --> B"
+    );
+    assert!(matches!(draw(&text, &COLORS), Err(Error::TooLarge)));
+}
+
+#[test]
+fn an_inch_mark_ends_no_frame_later() {
+    let drawn = svg("eventmodeling\ntf 01 evt A { size: 5\" }; tf 02 evt B { size: 6\" }");
+    let words = words(&drawn);
+    assert!(words.contains(&"B".to_string()), "{words:?}");
+}
+
+#[test]
+fn a_date_format_in_the_settings_is_no_longer_than_in_the_text() {
+    let text = format!(
+        "---\nconfig:\n  gantt:\n    axisFormat: '{}'\n---\ngantt\na : 2024-01-01, 10d",
+        "%c".repeat(200)
+    );
+    let error = draw(&text, &COLORS).unwrap_err();
+    assert!(matches!(error, Error::Invalid { line: 4, .. }), "{error:?}");
+}
+
+#[test]
+fn shapes_that_open_alike_end_at_their_own_edge() {
+    for (text, expected) in [
+        (
+            "A[/Christmas\\] --> B[/Shopping/]",
+            ["Christmas", "Shopping"],
+        ),
+        ("A[\\Up/] --> B[\\Down\\]", ["Up", "Down"]),
+        ("A[/One/] --> B[/Two\\]", ["One", "Two"]),
+    ] {
+        let words = words(&svg(&format!("flowchart TD\n{text}")));
+        assert_eq!(words, expected, "{text}");
+    }
+}
+
+#[test]
+fn a_subgraph_can_lead_to_itself() {
+    let text = "flowchart TD\nsubgraph G\nA --> B\nend\nG -->|retry| G";
+    assert!(words(&svg(text)).contains(&"retry".to_string()));
+    // but what is in one that is folded is not shown
+    let text = "flowchart TD\nsubgraph G\nA -->|inner| A\nend\nG@{ view: collapsed }";
+    assert!(!words(&svg(text)).contains(&"inner".to_string()));
+}
+
+#[test]
+fn messages_are_numbered_in_parts_too() {
+    let drawn = svg(
+        "sequenceDiagram\nautonumber 10 0.25\nA->>B: First\nB->>A: Second\nA->>B: Third\nA->>B: x\nA->>B: y",
+    );
+    let words = words(&drawn);
+    for number in ["10", "10.25", "10.5", "10.75", "11"] {
+        assert!(words.contains(&number.to_string()), "{number}: {words:?}");
+    }
+}
+
+#[test]
+fn a_character_by_name_ends_no_message() {
+    let message = |name: &str| {
+        let text = format!("sequenceDiagram\nA->>B: Is #{name}; rising");
+        words(&svg(&text))
+    };
+    assert!(message("alpha").contains(&"Is α rising".to_string()));
+    assert!(message("Omega").contains(&"Is Ω rising".to_string()));
+    // one that yked does not know stays as it is written
+    let unknown = message("gjcy");
+    assert!(
+        unknown.contains(&"Is #gjcy; rising".to_string()),
+        "{unknown:?}"
+    );
+}
+
+#[test]
+fn keys_with_quotes_are_told_from_paths() {
+    let text = "json\n[\"a b\"][\"c d\"]@{ view: collapsed }\n\
+                {\"a b\": {\"c d\": {\"first\": 1}}, \"a b\\\"][\\\"c d\": {\"second\": 2}}";
+    let shown = words(&svg(text));
+    assert!(shown.contains(&"second".to_string()), "{shown:?}");
+    assert!(!shown.contains(&"first".to_string()), "{shown:?}");
+    let text = "json\n[\"a\\\"b\"]@{ view: collapsed }\n{\"a\\\"b\": {\"first\": 1}}";
+    assert!(!words(&svg(text)).contains(&"first".to_string()));
+}
+
+#[test]
+fn a_key_that_starts_as_a_statement_is_in_the_document() {
+    for key in ["style guide", "class list"] {
+        let words = words(&svg(&format!("yaml\n{key}: draft\nowner: Alice")));
+        assert!(words.contains(&key.to_string()), "{key}: {words:?}");
+    }
+}
+
+#[test]
+fn what_has_a_name_is_used_again_in_brackets() {
+    let words_of = |text: &str| words(&svg(text));
+    let used = words_of("yaml\nd: &d\n  retries: 3\nservices: [*d, {x: *d}]");
+    let count = used.iter().filter(|word| *word == "retries").count();
+    assert_eq!(count, 3, "{used:?}");
+    let used = words_of("yaml\na: [&one first, *one]");
+    assert_eq!(used.iter().filter(|word| *word == "first").count(), 2);
+    let missing = draw("yaml\na: [*gone]", &COLORS);
+    assert!(matches!(missing, Err(Error::Invalid { line: 2, .. })));
+    // not more of it than fits
+    let many = format!(
+        "yaml\na: &a [{}1]\nb: [{}1]",
+        "1,".repeat(5000),
+        "*a,".repeat(9000)
+    );
+    assert!(matches!(draw(&many, &COLORS), Err(Error::TooLarge)));
+}
+
+#[test]
+fn names_of_a_sankey_diagram_that_face_each_other_are_apart() {
+    let drawn = svg("sankey\nWWWWWWWWWW,MMMMMMMMMM,10");
+    let (left, right) = (
+        place_of(&drawn, "WWWWWWWWWW").0,
+        place_of(&drawn, "MMMMMMMMMM").0,
+    );
+    let width = label::Label::plain("WWWWWWWWWW").size.width;
+    assert!(left + width < right, "{left} + {width}, {right}");
+}
+
+#[test]
+fn everyone_in_a_task_is_shown_on_it() {
+    let drawn = svg("journey\nsection Review\nApprove: 4: A,B,C,D,E,F,G,H,I,J,K,L,M,N,O,P");
+    // a mark is a circle as wide as 12, which is a path moved to its place
+    let marks = drawn
+        .split("<path ")
+        .filter(|path| path.contains("d=\"M-6 0A6 6"));
+    let places: Vec<f32> = marks
+        .map(|path| {
+            let place = path.split("translate(").nth(1).unwrap();
+            place.split(' ').next().unwrap().parse().unwrap()
+        })
+        .filter(|&x: &f32| x >= 0.0)
+        .collect();
+    assert!(places.len() >= 16, "{places:?}");
+    assert!(places.iter().all(|&x| x < 150.0), "{places:?}");
+}

@@ -157,6 +157,9 @@ fn append(register: &mut Register, content: &Register) {
     }
     register.text.push_str(&content.text);
     register.linewise |= content.linewise;
+    if register.linewise && !register.text.ends_with('\n') {
+        register.text.push('\n');
+    }
 }
 
 fn clipboard_error(error: io::Error) -> String {
@@ -304,5 +307,10 @@ mod tests {
             registers().get(Some('%')),
             Err("E354: Invalid register name: '%'".to_string())
         );
+    }
+
+    #[test]
+    fn chars_appended_to_lines_are_a_line() {
+        crate::testing::assert_normal(&[("|one\ntwo", "\"ayy\"Ayiw\"aP", "|one\none\none\ntwo")]);
     }
 }

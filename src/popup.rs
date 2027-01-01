@@ -171,7 +171,7 @@ impl Everywhere {
             .iter()
             .map(|path| {
                 let path = path.strip_prefix(root).unwrap_or(path);
-                path.to_string_lossy().replace('\\', "/")
+                path.to_string_lossy().into_owned()
             })
             .collect();
         Self {

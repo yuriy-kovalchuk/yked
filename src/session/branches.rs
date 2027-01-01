@@ -76,6 +76,16 @@ impl Session {
             Ok(mut popup) => {
                 // the panel's list may be filtered: find the same line by what it is
                 popup.opened_over_a_list();
+                let row = self
+                    .git_panel
+                    .as_ref()
+                    .and_then(|panel| popup.same_row(&panel.branches, row));
+                let Some(row) = row else {
+                    self.reload_git_panel();
+                    self.editor
+                        .show_message("Branches: it is not there any more".to_string());
+                    return;
+                };
                 let request = popup.open_row(row);
                 self.open_popup(Popup::Branches(Box::new(popup)));
                 if let Some(request) = request {
@@ -160,6 +170,10 @@ impl Session {
             return;
         }
         if self.start_remote_task(&root, &request) {
+            return;
+        }
+        // what runs in the background works on the branch it began with
+        if self.says_busy() {
             return;
         }
         // git works on files, so unsaved edits are saved first

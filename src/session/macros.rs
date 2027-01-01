@@ -1,7 +1,5 @@
 //! Macros (`q`, `@`) and repeating the last change (`.`).
 
-use std::collections::VecDeque;
-
 use ratatui::crossterm::event::KeyCode;
 
 use super::Session;
@@ -24,11 +22,54 @@ pub(super) struct Macros {
     pub(super) keys: Vec<Key>,
     /// The keys macros being played still have to type, as vim's typeahead: a macro played
     /// from a macro puts its keys first, and a failed motion drops them all.
-    queue: VecDeque<Key>,
-    /// Whether `queue` is being typed.
+    /// The one being typed is the last.
+    playing: Vec<Playing>,
+    /// Whether `playing` is being typed.
     is_playing: bool,
     /// The register `@@` plays again.
     last: Option<char>,
+}
+
+/// A macro being played.
+#[derive(Debug)]
+struct Playing {
+    keys: Vec<Key>,
+    /// The next key to type, and how many more times they are all typed after this one.
+    at: usize,
+    left: usize,
+}
+
+impl Playing {
+    fn next(&mut self) -> Option<Key> {
+        if self.at == self.keys.len() && self.left > 0 {
+            (self.at, self.left) = (0, self.left - 1);
+        }
+        let key = self.keys.get(self.at).copied();
+        self.at += 1;
+        key
+    }
+
+    fn is_done(&self) -> bool {
+        self.at >= self.keys.len() && self.left == 0
+    }
+}
+
+impl Macros {
+    /// The next key to type. A macro is gone with its last key, so one that plays itself at its
+    /// end does not wait for what it starts.
+    fn next_key(&mut self) -> Option<Key> {
+        let playing = self.playing.last_mut()?;
+        let key = playing.next();
+        if playing.is_done() {
+            self.playing.pop();
+        }
+        key
+    }
+
+    /// How many keys wait for the macros they started.
+    fn waiting(&self) -> usize {
+        self.playing.iter().map(|it| it.keys.len()).sum()
+    }
 }
 
 /// What `.` repeats: the keys being typed, until they come to a change.
@@ -103,6 +144,8 @@ impl Session {
     pub(super) fn play_macro(&mut self, register: char, count: Option<usize>) {
         /// A macro that keeps playing itself without failing stops after this many keys.
         const MAX_KEYS: usize = 1_000_000;
+        /// So many macros can wait for the one they started.
+        const MAX_DEPTH: usize = 1000;
         let register = match (register, self.macros.last) {
             ('@', Some(last)) => last,
             ('@', None) => {
@@ -128,24 +171,28 @@ impl Session {
                 key => key,
             })
             .collect();
-        let mut queue: VecDeque<Key> = std::iter::repeat_n(keys, count.unwrap_or(1))
-            .flatten()
-            .collect();
-        queue.append(&mut self.macros.queue);
-        self.macros.queue = queue;
+        let left = count.unwrap_or(1).saturating_sub(1);
+        if !keys.is_empty() {
+            self.macros.playing.push(Playing { keys, at: 0, left });
+        }
+        if self.macros.playing.len() > MAX_DEPTH || self.macros.waiting() > MAX_KEYS {
+            self.macros.playing.clear();
+            let message = "The macro stopped: it keeps starting itself".to_string();
+            self.editor.show_message(message);
+        }
         if self.macros.is_playing {
             return;
         }
         self.macros.is_playing = true;
         self.editor.take_failure();
         let mut typed = 0;
-        while let Some(key) = self.macros.queue.pop_front() {
+        while let Some(key) = self.macros.next_key() {
             self.type_key(key);
             typed += 1;
             if self.editor.take_failure() {
-                self.macros.queue.clear();
+                self.macros.playing.clear();
             } else if typed == MAX_KEYS {
-                self.macros.queue.clear();
+                self.macros.playing.clear();
                 let message = "The macro stopped after a million keys".to_string();
                 self.editor.show_message(message);
             }

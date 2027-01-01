@@ -172,26 +172,35 @@ fn update(root: &Path, progress: &Sender<Event>) -> Outcome {
 /// Push: the current branch to its upstream; a branch with none goes to `origin` (or the only
 /// remote) and follows it from then on. `force` overwrites what is on the remote, but only if we
 /// have seen it (`--force-with-lease`): a remote nobody fetched is not thrown away.
+///
+/// Git is told which branch goes where: by itself it sends every branch the remote has too, or
+/// what the remote's `push` setting names.
 fn push(root: &Path, progress: &Sender<Event>, force: bool) -> Outcome {
-    let branch = current_branch(root);
-    let (mut args, target): (Vec<String>, String) = match upstream(root) {
-        Some(upstream) => (vec!["push".into(), "--progress".into()], upstream),
-        None => {
-            let Some(remote) = super::remotes::default_remote(root) else {
-                return Outcome::Failed("Push: the repository has no remote".to_string());
-            };
-            let target = format!("{remote}/{branch}");
-            let args = ["push", "--progress", "-u", &remote, &branch].map(String::from);
-            (args.to_vec(), target)
-        }
-    };
-    if force {
-        args.insert(1, "--force-with-lease".to_string());
-    }
     let what = if force { "Force Push" } else { "Push" };
+    let branch = current_branch(root);
+    let followed = followed(root, &branch);
+    let other = [&format!("branch.{branch}.pushRemote"), "remote.pushDefault"];
+    let remote = match &followed {
+        Some((remote, _)) => other
+            .iter()
+            .find_map(|key| config(root, key))
+            .or(Some(remote.clone())),
+        None => super::remotes::default_remote(root),
+    };
+    let Some(remote) = remote else {
+        return Outcome::Failed("Push: the repository has no remote".to_string());
+    };
+    let (refspec, name) = match refspec(root, &branch, &remote) {
+        Ok(found) => found,
+        Err(error) => return Outcome::Failed(format!("{what}: {error}")),
+    };
+    let target = format!("{remote}/{name}");
+    let mut args = vec!["push", "--progress"];
+    args.extend(force.then_some("--force-with-lease"));
+    args.extend(followed.is_none().then_some("-u"));
+    args.extend([remote.as_str(), &refspec]);
     let is_new = !target_exists(root, &target);
     let count = commits_between(root, &target, "HEAD");
-    let args: Vec<&str> = args.iter().map(String::as_str).collect();
     match streaming(root, &args, progress) {
         Err(error) if is_rejected(&error) => Outcome::Failed(format!(
             "{what} rejected: {target} has commits you don't have; Update Project first"
@@ -201,6 +210,41 @@ fn push(root: &Path, progress: &Sender<Event>, force: bool) -> Outcome {
         Ok(_) if count == 0 => Outcome::Done(format!("{what}: everything is up to date")),
         Ok(_) => Outcome::Done(format!("Pushed {} to {target}", counted(count, "commit"))),
     }
+}
+
+/// What sends `branch` to `remote`, and the name it gets there: its own, as a branch that
+/// follows one of another name (`topic`, made from `origin/main`) is seldom meant to go over
+/// that one. Git's `push.default` can say it is.
+fn refspec(root: &Path, branch: &str, remote: &str) -> Result<(String, String), String> {
+    let mut name = branch.to_string();
+    let others = followed(root, branch).filter(|(from, other)| from == remote && other != branch);
+    if let Some((_, other)) = others {
+        match config(root, "push.default").as_deref() {
+            Some("upstream" | "tracking") => name = other,
+            Some("current") => {}
+            _ => {
+                return Err(format!(
+                    "'{branch}' follows {remote}/{other}, a branch of another name; \
+                     `git config push.default` says where such a one goes"
+                ));
+            }
+        }
+    }
+    Ok((format!("refs/heads/{branch}:refs/heads/{name}"), name))
+}
+
+/// The remote and the branch on it that `branch` follows.
+fn followed(root: &Path, branch: &str) -> Option<(String, String)> {
+    let remote = config(root, &format!("branch.{branch}.remote"))?;
+    let merge = config(root, &format!("branch.{branch}.merge"))?;
+    Some((remote, merge.strip_prefix("refs/heads/")?.to_string()))
+}
+
+/// A setting of git's, when it is set.
+fn config(root: &Path, key: &str) -> Option<String> {
+    let value = run(root, &["config", key]).ok()?;
+    let value = String::from_utf8_lossy(&value).trim().to_string();
+    (!value.is_empty()).then_some(value)
 }
 
 /// Push every tag to the remote the branches go to; a separate operation, because Push sends
@@ -238,7 +282,11 @@ pub fn push_remote(root: &Path, remote: &str) -> Task {
         let Some(remote) = super::revision(&remote).ok() else {
             return Outcome::Failed(format!("Push: '{remote}' is not a name git accepts"));
         };
-        let args = ["push", "--progress", remote];
+        let refspec = match refspec(&root, &current_branch(&root), remote) {
+            Ok((refspec, _)) => refspec,
+            Err(error) => return Outcome::Failed(format!("Push: {error}")),
+        };
+        let args = ["push", "--progress", remote, &refspec];
         pushed(
             "The current branch",
             remote,
@@ -662,6 +710,91 @@ mod tests {
         assert_eq!(
             task(&dir, Operation::Push),
             Outcome::Failed("Push: the repository has no remote".into())
+        );
+    }
+
+    #[test]
+    fn push_sends_the_current_branch_whatever_git_is_told_to_match() {
+        let (mine, _theirs) = with_remote("push-matching");
+        git_in(&mine, &["branch", "side"]);
+        git_in(&mine, &["push", "-q", "origin", "side"]);
+        git_in(&mine, &["config", "push.default", "matching"]);
+        let commit = |name: &str| {
+            std::fs::write(mine.join("a.txt"), name).unwrap();
+            git_in(&mine, &["commit", "-qam", name]);
+        };
+        git_in(&mine, &["checkout", "-q", "side"]);
+        commit("side");
+        git_in(&mine, &["checkout", "-q", "main"]);
+        commit("main");
+        let before = git_in(&mine, &["ls-remote", "origin", "refs/heads/side"]);
+        for push in [Operation::Push, Operation::ForcePush] {
+            assert!(matches!(task(&mine, push), Outcome::Done(_)));
+            commit(push.label());
+        }
+        push_remote(&mine, "origin").wait();
+        assert_eq!(
+            git_in(&mine, &["ls-remote", "origin", "refs/heads/side"]),
+            before
+        );
+        assert_eq!(
+            git_in(&mine, &["rev-parse", "origin/main"]),
+            git_in(&mine, &["rev-parse", "HEAD"])
+        );
+    }
+
+    #[test]
+    fn push_sends_the_current_branch_whatever_the_remote_is_set_to_take() {
+        let (mine, _theirs) = with_remote("push-refspec");
+        git_in(&mine, &["branch", "side"]);
+        git_in(&mine, &["push", "-q", "origin", "side"]);
+        let refspec = "refs/heads/*:refs/heads/*";
+        git_in(&mine, &["config", "--add", "remote.origin.push", refspec]);
+        let commit = |name: &str| {
+            std::fs::write(mine.join("a.txt"), name).unwrap();
+            git_in(&mine, &["commit", "-qam", name]);
+        };
+        git_in(&mine, &["checkout", "-q", "side"]);
+        commit("side");
+        git_in(&mine, &["checkout", "-q", "main"]);
+        commit("main");
+        let side = || git_in(&mine, &["ls-remote", "origin", "refs/heads/side"]);
+        let before = side();
+        for push in [Operation::Push, Operation::ForcePush] {
+            assert!(matches!(task(&mine, push), Outcome::Done(_)));
+            commit(push.label());
+        }
+        push_remote(&mine, "origin").wait();
+        // and a branch nobody pushed before
+        git_in(&mine, &["checkout", "-q", "-b", "topic"]);
+        assert!(matches!(task(&mine, Operation::Push), Outcome::Done(_)));
+        assert_eq!(side(), before);
+        for branch in ["main", "topic"] {
+            assert_eq!(
+                git_in(&mine, &["rev-parse", &format!("origin/{branch}")]),
+                git_in(&mine, &["rev-parse", "HEAD"])
+            );
+        }
+    }
+
+    #[test]
+    fn a_branch_that_follows_one_of_another_name_is_not_pushed_over_it() {
+        let (mine, _theirs) = with_remote("push-other-name");
+        git_in(
+            &mine,
+            &["checkout", "-q", "-b", "topic", "--track", "origin/main"],
+        );
+        std::fs::write(mine.join("a.txt"), "topic\n").unwrap();
+        git_in(&mine, &["commit", "-qam", "topic"]);
+        let Outcome::Failed(reason) = task(&mine, Operation::Push) else {
+            panic!("main is not topic's");
+        };
+        assert!(reason.contains("follows origin/main"), "{reason}");
+        // unless git is told that is what is wanted
+        git_in(&mine, &["config", "push.default", "upstream"]);
+        assert_eq!(
+            task(&mine, Operation::Push),
+            Outcome::Done("Pushed 1 commit to origin/main".into())
         );
     }
 }

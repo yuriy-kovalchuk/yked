@@ -34,6 +34,9 @@ pub struct Dispatcher {
     search_history: PromptHistory,
 }
 
+/// The most times a count repeats a key (`3L`, `5u`): each one is an action of its own.
+const MAX_REPEAT: usize = 10_000;
+
 impl Dispatcher {
     pub fn new(keymap: Keymap) -> Self {
         Self {
@@ -231,7 +234,7 @@ impl Dispatcher {
             (None, Binding::Counted(CountedCommand::Scroll(scroll))) => {
                 vec![Action::Scroll { scroll, count }]
             }
-            (None, Binding::Repeat(action)) => vec![action; count.unwrap_or(1)],
+            (None, Binding::Repeat(action)) => vec![action; count.unwrap_or(1).min(MAX_REPEAT)],
             (None, Binding::Actions(actions)) => actions,
         };
         self.reset();

@@ -22,7 +22,9 @@ pub use diff::{
 };
 pub use status::{Change, FileStatus, Status};
 
+use std::ffi::OsStr;
 use std::io::{self, Write};
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -123,6 +125,15 @@ pub fn revision(name: &str) -> io::Result<&str> {
     Ok(name)
 }
 
+/// `path` as an argument for git. One that isn't UTF-8 is refused: with its odd bytes replaced
+/// it could name another file.
+fn git_path(path: &Path) -> io::Result<&str> {
+    path.to_str().ok_or_else(|| {
+        let name = path.display();
+        io::Error::other(format!("'{name}' has a name that is not UTF-8"))
+    })
+}
+
 /// The top folder of the repository holding `dir`, if it is in one.
 pub fn repository_root(dir: &Path) -> Option<PathBuf> {
     let output = run(dir, &["rev-parse", "--show-toplevel"]).ok()?;
@@ -160,7 +171,9 @@ pub fn commit(root: &Path, message: &str, files: &[CommitFile], amend: bool) -> 
         let index = None;
         return commit_with_index(root, index, message, files, amend);
     }
-    let index_path = run(root, &["rev-parse", "--git-path", "yked-commit-index"])?;
+    // another yked can be committing in the same repository
+    let name = format!("yked-commit-index-{}", std::process::id());
+    let index_path = run(root, &["rev-parse", "--git-path", &name])?;
     let index = root.join(String::from_utf8_lossy(&index_path).trim());
     let result = commit_with_index(root, Some(&index), message, files, amend);
     // a failed commit (a hook said no) leaves nothing behind either
@@ -179,7 +192,7 @@ fn commit_with_index(
 ) -> io::Result<()> {
     let relative = |path: &Path| -> io::Result<String> {
         let relative = path.strip_prefix(root).map_err(io::Error::other)?;
-        Ok(relative.to_string_lossy().into_owned())
+        git_path(relative).map(str::to_string)
     };
     let staged = |args: &[&str], input: Option<&str>| run_in(root, index, args, input);
     let has_commits = run(root, &["rev-parse", "--verify", "-q", "HEAD"]).is_ok();
@@ -194,19 +207,25 @@ fn commit_with_index(
         let old = file.change.old_path.as_deref().map(relative).transpose()?;
         match &file.partial {
             None => {
-                let mut args = vec!["add", "-A", "--", path.as_str()];
-                args.extend(old.as_deref());
-                staged(&args, None)?;
+                staged(&["add", "-A", "--", &path], None)?;
             }
             Some(text) => {
                 let blob = run_in(root, None, &["hash-object", "-w", "--stdin"], Some(text))?;
                 let blob = String::from_utf8_lossy(&blob).trim().to_string();
-                let listed = staged(&["ls-files", "-s", "--", &path], None)?;
+                // a renamed file is known by its old name so far
+                let mut listing = vec!["ls-files", "-s", "--", path.as_str()];
+                listing.extend(old.as_deref());
+                let listed = staged(&listing, None)?;
                 let listed = String::from_utf8_lossy(&listed);
                 let mode = listed.split(' ').next().filter(|mode| !mode.is_empty());
                 let entry = format!("{},{blob},{path}", mode.unwrap_or(REGULAR_FILE));
                 staged(&["update-index", "--add", "--cacheinfo", &entry], None)?;
             }
+        }
+        // the old name goes, even if there is a new file by it: one that is not in this commit
+        let is_chosen = |old: &str| files.iter().any(|it| it.change.path == root.join(old));
+        if let Some(old) = old.as_deref().filter(|old| !is_chosen(old)) {
+            staged(&["update-index", "--force-remove", "--", old], None)?;
         }
         paths.push(path);
         paths.extend(old);
@@ -229,20 +248,29 @@ fn commit_with_index(
 /// file gets its committed text back, an added one goes, a renamed one is back under its old
 /// name.
 pub fn roll_back(root: &Path, changes: &[Change]) -> io::Result<()> {
-    let relative = |path: &Path| {
-        path.strip_prefix(root)
-            .unwrap_or(path)
-            .to_string_lossy()
-            .into_owned()
-    };
-    let paths: Vec<String> = changes
+    let paths = changes
         .iter()
         .flat_map(|change| std::iter::once(&change.path).chain(&change.old_path))
-        .map(|path| relative(path))
-        .collect();
+        .map(|path| git_path(path.strip_prefix(root).unwrap_or(path)))
+        .collect::<io::Result<Vec<&str>>>()?;
     let mut args = vec!["restore", "--source=HEAD", "--staged", "--worktree", "--"];
-    args.extend(paths.iter().map(String::as_str));
+    args.extend(paths);
     run(root, &args).map(drop)
+}
+
+/// The files that the next commit changes as git's index has them, by full path.
+pub fn staged_files(root: &Path) -> Vec<PathBuf> {
+    let args = ["diff", "--cached", "--name-only", "--no-renames", "-z"];
+    names(root, &run(root, &args).unwrap_or_default())
+}
+
+/// The files `listed` by git, each ending in a NUL.
+fn names(root: &Path, listed: &[u8]) -> Vec<PathBuf> {
+    listed
+        .split(|&byte| byte == 0)
+        .filter(|name| !name.is_empty())
+        .map(|name| root.join(OsStr::from_bytes(name)))
+        .collect()
 }
 
 /// Puts the local changes away in a new stash; false when git found none to put away (only
@@ -256,12 +284,8 @@ fn stash(root: &Path, message: &str) -> io::Result<bool> {
 
 /// The files with unresolved conflicts, by full path.
 pub fn conflicted_files(root: &Path) -> Vec<PathBuf> {
-    let output = run(root, &["diff", "--name-only", "--diff-filter=U", "-z"]).unwrap_or_default();
-    output
-        .split(|&byte| byte == 0)
-        .filter(|name| !name.is_empty())
-        .map(|name| root.join(String::from_utf8_lossy(name).as_ref()))
-        .collect()
+    let args = ["diff", "--name-only", "--diff-filter=U", "-z"];
+    names(root, &run(root, &args).unwrap_or_default())
 }
 
 /// The last commit's message, for amending it.
@@ -772,5 +796,95 @@ mod tests {
         let text = |name: &str| std::fs::read_to_string(dir.join(name)).unwrap();
         assert_eq!(text("[id].tsx"), "edited\n");
         assert_eq!(text("i.tsx"), "edited\n", "the other file keeps its edits");
+    }
+
+    #[test]
+    fn a_partial_commit_of_a_renamed_file_takes_the_old_one_away() {
+        use std::os::unix::fs::PermissionsExt;
+        let text: String = (1..40).map(|n| format!("line {n}\n")).collect();
+        let dir = crate::testing::git_repository("partial-rename", &[("old.sh", &text)]);
+        std::fs::set_permissions(dir.join("old.sh"), std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+        run(&dir, &["add", "old.sh"]).unwrap();
+        crate::testing::commit_all(&dir, "executable");
+        run(&dir, &["mv", "old.sh", "new.sh"]).unwrap();
+        std::fs::write(dir.join("new.sh"), format!("first\n{text}last\n")).unwrap();
+        let change = Change {
+            path: dir.join("new.sh"),
+            old_path: Some(dir.join("old.sh")),
+            status: FileStatus::Renamed,
+        };
+        let partial = Some(format!("first\n{text}"));
+        let files = [CommitFile {
+            change: &change,
+            partial,
+        }];
+        commit(&dir, "partly", &files, false).unwrap();
+        let listed = run(&dir, &["ls-tree", "-r", "HEAD"]).unwrap();
+        let listed = String::from_utf8(listed).unwrap();
+        assert!(!listed.contains("old.sh"), "{listed}");
+        assert!(listed.starts_with("100755"), "{listed}");
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_name_that_is_not_text_is_refused_rather_than_mistaken_for_another() {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = crate::testing::git_repository("bad-name", &[("bad\u{fffd}", "a\n")]);
+        std::fs::write(dir.join("bad\u{fffd}"), "mine\n").unwrap();
+        let change = Change {
+            path: dir.join(std::ffi::OsStr::from_bytes(b"bad\xff")),
+            old_path: None,
+            status: FileStatus::Modified,
+        };
+        assert!(roll_back(&dir, std::slice::from_ref(&change)).is_err());
+        let text = std::fs::read_to_string(dir.join("bad\u{fffd}")).unwrap();
+        assert_eq!(text, "mine\n");
+    }
+
+    #[test]
+    fn a_rename_is_committed_without_what_is_at_the_old_name_now() {
+        let text: String = (0..40).map(|line| format!("line {line}\n")).collect();
+        for partial in [false, true] {
+            let name = format!("rename-again-{partial}");
+            let dir = repository(&name, &[("old.txt", &text)]);
+            run(&dir, &["mv", "old.txt", "new.txt"]).unwrap();
+            let edited = text.replace("line 1\n", "ONE\n");
+            std::fs::write(dir.join("new.txt"), &edited).unwrap();
+            std::fs::write(dir.join("old.txt"), "another\n").unwrap();
+            let status = status(&dir).unwrap();
+            let renamed = status.changes().iter().find(|it| it.old_path.is_some());
+            let file = CommitFile {
+                change: renamed.expect("git sees the rename"),
+                partial: partial.then(|| edited.clone()),
+            };
+            commit(&dir, "Rename", &[file], false).unwrap();
+            let files = run(&dir, &["ls-tree", "--name-only", "HEAD"]).unwrap();
+            assert_eq!(String::from_utf8_lossy(&files), "new.txt\n");
+            let old = std::fs::read_to_string(dir.join("old.txt")).unwrap();
+            assert_eq!(old, "another\n");
+        }
+    }
+
+    #[test]
+    fn names_that_are_not_utf_8_stay_apart_in_conflicts() {
+        use std::os::unix::ffi::OsStrExt;
+        let odd = std::ffi::OsStr::from_bytes(b"a\xff.txt");
+        let dir = repository("conflict-names", &[("b.txt", "b\n")]);
+        if std::fs::write(dir.join(odd), "base\n").is_err() {
+            return; // macOS has no such names
+        }
+        let side = |text: &str| {
+            std::fs::write(dir.join(odd), text).unwrap();
+            run(&dir, &["add", "-A"]).unwrap();
+            crate::testing::commit_all(&dir, text);
+        };
+        side("base\n");
+        branch::new_branch(&dir, "other", "main").unwrap();
+        side("theirs\n");
+        run(&dir, &["checkout", "-q", "main"]).unwrap();
+        side("ours\n");
+        assert!(branch::merge(&dir, "other").is_err());
+        assert_eq!(conflicted_files(&dir), [dir.join(odd)]);
     }
 }

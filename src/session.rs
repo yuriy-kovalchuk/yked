@@ -78,6 +78,8 @@ pub struct Session {
     last_search: Option<Popup>,
     /// Where focus goes back to when the popup closes.
     focus_before_popup: Focus,
+    /// The same for the Commit dialog, which popups open over.
+    focus_before_commit: Focus,
     focus: Focus,
     dispatcher: Dispatcher,
     /// The command palette's entries run before, by name.
@@ -137,6 +139,7 @@ impl Session {
             popup: None,
             last_search: None,
             focus_before_popup: Focus::Editor,
+            focus_before_commit: Focus::Editor,
             focus: Focus::Editor,
             dispatcher: Dispatcher::new(default_keymap()),
             palette_history: PromptHistory::default(),
@@ -245,6 +248,11 @@ impl Session {
         self.project.as_ref().filter(|_| self.is_project_shown)
     }
 
+    /// The project's top folder, if one is open, whether or not its tree is shown.
+    pub fn project_folder(&self) -> Option<&Path> {
+        self.project.as_ref().map(ProjectTree::root)
+    }
+
     fn project_mut(&mut self) -> Option<&mut ProjectTree> {
         self.project.as_mut().filter(|_| self.is_project_shown)
     }
@@ -286,6 +294,7 @@ impl Session {
     /// Takes in what background work has produced since the last call.
     /// Takes in what background work has found; true when there is something new to draw.
     pub fn tick(&mut self) -> bool {
+        self.editor.note_recovery();
         if self.editor.expire_flash(Instant::now()) {
             return true;
         }
@@ -530,7 +539,11 @@ impl Session {
             }
             return;
         }
-        if !self.dispatcher.pending().is_empty() {
+        // nor does it answer a question, or go into the text under one
+        let is_asking = self.editor.jump_labels().is_some()
+            || self.editor.is_confirming_substitute()
+            || self.editor.is_offering_recovery();
+        if !self.dispatcher.pending().is_empty() || (is_asking && self.focus == Focus::Editor) {
             return;
         }
         match self.input_mode() {

@@ -278,6 +278,12 @@ impl Session {
             self.roll_back_on_disk();
             return;
         }
+        let current = self.edited_text();
+        if !view.shows(&current) {
+            // the file was read again under the diff: its lines are others now
+            self.show_diff_again(&current);
+            return;
+        }
         let lines = view.old_lines(block.old.clone()).to_vec();
         self.editor.replace_line_range(block.new.clone(), &lines);
         let current = self.edited_text();
@@ -286,9 +292,22 @@ impl Session {
         }
     }
 
+    /// The diff with the file's text as it is now, to be checked before anything goes back.
+    fn show_diff_again(&mut self, current: &str) {
+        if let Some(view) = &mut self.diff_view {
+            *view = view.with_current(current);
+        }
+        self.editor.show_message(
+            "Roll back: the file changed; check the diff and press >> again".to_string(),
+        );
+    }
+
     /// `>>` in the diff viewer opened from the Commit dialog: the current change goes back to
     /// the last commit's text in the file on disk; open tabs reload and the view follows.
     fn roll_back_on_disk(&mut self) {
+        if self.says_busy() {
+            return;
+        }
         let Some(view) = &self.diff_view else {
             return;
         };
@@ -297,6 +316,11 @@ impl Session {
         };
         let lines = view.old_lines(block.old.clone()).to_vec();
         let path = view.path.clone();
+        if std::fs::symlink_metadata(&path).is_ok_and(|it| it.is_symlink()) {
+            let message = "Roll back: a link goes back whole, with d in the Commit dialog";
+            self.editor.show_message(message.to_string());
+            return;
+        }
         // git works on files: the file's unsaved edits are saved first
         self.editor.save_file(&path, false);
         let current = match std::fs::read_to_string(&path) {
@@ -308,12 +332,7 @@ impl Session {
         };
         if !view_shows(&self.diff_view, &current) {
             // saving (or another program) changed the file: show it as it is now
-            if let Some(view) = &mut self.diff_view {
-                *view = view.with_current(&current);
-            }
-            self.editor.show_message(
-                "Roll back: the file changed; check the diff and press >> again".to_string(),
-            );
+            self.show_diff_again(&current);
             return;
         }
         let rolled_back = replace_lines(&current, block.new.clone(), &lines);
@@ -337,15 +356,37 @@ fn view_shows(view: &Option<DiffView>, text: &str) -> bool {
     view.as_ref().is_some_and(|view| view.shows(text))
 }
 
-/// `text` with lines `range` replaced by `lines`, keeping its line endings (`\r\n` or `\n`)
-/// and whether it ends with one.
+/// `text` with lines `range` replaced by `lines`, which get the line ending of the lines they
+/// are beside; the others keep theirs, and a last line without one stays without.
 pub(super) fn replace_lines(text: &str, range: std::ops::Range<usize>, lines: &[String]) -> String {
-    let ending = if text.contains("\r\n") { "\r\n" } else { "\n" };
-    let mut all: Vec<&str> = text.lines().collect();
-    all.splice(range, lines.iter().map(String::as_str));
-    let mut joined = all.join(ending);
-    if !joined.is_empty() && (text.ends_with('\n') || text.is_empty()) {
-        joined.push_str(ending);
+    let all: Vec<&str> = text.split_inclusive('\n').collect();
+    let beside = all.get(range.start).or(all.last()).copied();
+    let has_windows_ending = |line: &str| line.ends_with("\r\n");
+    let ending = match beside {
+        Some(line) if line.ends_with('\n') && !has_windows_ending(line) => "\n",
+        Some(line) if has_windows_ending(line) => "\r\n",
+        // the last line has none to go by: as the file's other lines
+        _ if text.contains("\r\n") => "\r\n",
+        _ => "\n",
+    };
+    let mut replaced = all[..range.start].concat();
+    if !replaced.is_empty() && !replaced.ends_with('\n') {
+        replaced.push_str(ending);
     }
-    joined
+    for line in lines {
+        replaced.push_str(line);
+        replaced.push_str(ending);
+    }
+    replaced.push_str(&all[range.end..].concat());
+    if !text.is_empty() && !text.ends_with('\n') && replaced.ends_with('\n') {
+        let end = replaced
+            .trim_end_matches('\n')
+            .len()
+            .max(replaced.len() - 1);
+        replaced.truncate(end);
+        if replaced.ends_with('\r') {
+            replaced.pop();
+        }
+    }
+    replaced
 }

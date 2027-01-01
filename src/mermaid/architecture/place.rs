@@ -2,7 +2,7 @@
 //! leaves one on its right and enters the other on its left puts them side by side. A group is
 //! arranged by itself first, and then takes one cell of the grid around it.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use super::{Architecture, Kind};
 use crate::mermaid::geometry::{Point, Rect};
@@ -253,6 +253,58 @@ impl Placer<'_> {
 
     /// The cells of all that `align` joins to `first`, seen from its own.
     fn aligned_with(&self, first: usize, is_placed: &mut [bool]) -> Vec<(usize, Cell)> {
+        let near = self.near_each_other(first, is_placed);
+        if self.is_aligned(&near) {
+            return near;
+        }
+        self.in_rows_and_columns(&near).unwrap_or(near)
+    }
+
+    /// Whether `cells` are as `align` asks for.
+    fn is_aligned(&self, cells: &[(usize, Cell)]) -> bool {
+        let all: HashMap<usize, Cell> = cells.iter().copied().collect();
+        cells.iter().all(|(item, (x, y))| {
+            self.aligned[*item].iter().all(|(other, step)| {
+                let (dx, dy) = (all[other].0 - x, all[other].1 - y);
+                (dx.signum(), dy.signum()) == *step
+            })
+        })
+    }
+
+    /// The same items where a row and a column may share any of them: each has as many rows above
+    /// it and columns before it as it needs. `None` when what is asked for can't be.
+    fn in_rows_and_columns(&self, cells: &[(usize, Cell)]) -> Option<Vec<(usize, Cell)>> {
+        let mut all: HashMap<usize, Cell> = cells.iter().map(|&(item, _)| (item, (0, 0))).collect();
+        // every pass puts at least one further, and none goes past as many as there are
+        for _ in 0..=2 * cells.len() {
+            let mut is_done = true;
+            for &(item, _) in cells {
+                for &(other, step) in &self.aligned[item] {
+                    let (from, to) = (all[&item], all[&other]);
+                    let after = |from: i32, to: i32, step: i32| match step {
+                        0 | 1 => to.max(from + step),
+                        _ => to,
+                    };
+                    let moved = (after(from.0, to.0, step.0), after(from.1, to.1, step.1));
+                    is_done &= moved == to;
+                    all.insert(other, moved);
+                }
+            }
+            if is_done {
+                let taken: HashSet<Cell> = all.values().copied().collect();
+                let (x, y) = all[&cells[0].0];
+                let seen = cells.iter().map(|(item, _)| {
+                    let cell = all[item];
+                    (*item, (cell.0 - x, cell.1 - y))
+                });
+                return (taken.len() == cells.len()).then(|| seen.collect());
+            }
+        }
+        None
+    }
+
+    /// The same, each beside the one that leads to it.
+    fn near_each_other(&self, first: usize, is_placed: &mut [bool]) -> Vec<(usize, Cell)> {
         is_placed[first] = true;
         let mut cells = vec![(first, (0, 0))];
         let mut taken: HashSet<Cell> = HashSet::from([(0, 0)]);
@@ -366,5 +418,16 @@ mod tests {
         for (index, one) in all.iter().enumerate() {
             assert!(!all[index + 1..].contains(one), "{all:?}");
         }
+    }
+
+    #[test]
+    fn rows_and_columns_make_a_grid() {
+        let text = "architecture\nservice a\nservice b\nservice c\nservice d\nservice e\n\
+                    align row a b c\nalign column a d\nalign column c e\nalign row d e";
+        let all = read(&Source::read(text)).unwrap().places().centers;
+        let [a, b, c, d, e] = all[..] else { panic!() };
+        assert!(a.x < b.x && b.x < c.x && a.y == b.y && b.y == c.y);
+        assert!(d.x == a.x && e.x == c.x, "{all:?}");
+        assert!(d.y == e.y && d.y > a.y, "{all:?}");
     }
 }

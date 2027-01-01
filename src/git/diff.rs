@@ -1,7 +1,9 @@
 //! Which lines of a file differ from its last commit, for the gutter markers and `]h` / `[h`.
 
 use std::collections::HashMap;
+use std::io;
 use std::ops::Range;
+use std::os::unix::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -273,18 +275,34 @@ pub fn change_texts(root: &Path, change: &Change) -> Result<(String, String), St
         _ => {
             let path = change.old_path.as_ref().unwrap_or(&change.path);
             let relative = path.strip_prefix(root).map_err(|error| error.to_string())?;
-            let spec = format!("HEAD:{}", relative.to_string_lossy());
+            let spec = format!(
+                "HEAD:{}",
+                super::git_path(relative).map_err(|it| it.to_string())?
+            );
             run(root, &["show", &spec]).unwrap_or_default()
         }
     };
     let current = match change.status {
         FileStatus::Deleted => Vec::new(),
-        _ => std::fs::read(&change.path).map_err(|error| error.to_string())?,
+        _ => content(&change.path).map_err(|error| error.to_string())?,
     };
     match (String::from_utf8(base), String::from_utf8(current)) {
         (Ok(base), Ok(current)) => Ok((base, current)),
         _ => Err("Binary file: no text to compare".to_string()),
     }
+}
+
+/// What git keeps of the file at `path`: its bytes, and for a link where it points, not what is
+/// there.
+fn content(path: &Path) -> io::Result<Vec<u8>> {
+    let kind = std::fs::symlink_metadata(path)?.file_type();
+    if kind.is_symlink() {
+        return Ok(std::fs::read_link(path)?.into_os_string().into_vec());
+    }
+    if !kind.is_file() {
+        return Err(io::Error::other("not a regular file"));
+    }
+    std::fs::read(path)
 }
 
 /// The biggest new file whose lines are counted.

@@ -440,6 +440,8 @@ impl Parser<'_> {
             outermost
         };
         let mut targets = Vec::new();
+        // the subgraphs that links name themselves, not through something folded in them
+        let mut is_itself = Vec::new();
         for node in &mut self.nodes {
             let named = group_named
                 .get(node.id.as_str())
@@ -465,6 +467,8 @@ impl Parser<'_> {
                     target
                 }
             };
+            let group = named.copied();
+            is_itself.push(group.is_some_and(|group| target == Target::Group(group)));
             targets.push(target);
         }
         let of_all = self.link_styles.iter().filter(|(at, _)| at.is_none());
@@ -478,7 +482,8 @@ impl Parser<'_> {
         }
         for (index, link) in self.links.iter().enumerate() {
             let (from, to) = (targets[link.from], targets[link.to]);
-            if from == to && matches!(from, Target::Group(_)) {
+            let is_written = link.from == link.to && is_itself[link.from];
+            if from == to && matches!(from, Target::Group(_)) && !is_written {
                 // inside a collapsed subgraph
                 continue;
             }

@@ -8,9 +8,9 @@ use std::collections::{HashMap, VecDeque};
 
 use super::arrange::Scene;
 use super::{Plan, Target};
-use crate::mermaid::Error;
 use crate::mermaid::config::Config;
 use crate::mermaid::source::settings;
+use crate::mermaid::{Error, MAX_SIDE};
 
 /// The settings of the layout, and what is said of the place of each box.
 #[derive(Debug, Clone)]
@@ -192,8 +192,11 @@ impl Grid {
         place.or(self.base)
     }
 
-    pub(super) fn arrange(&self, plan: &Plan) -> Scene {
+    /// `None` when that is too large.
+    pub(super) fn arrange(&self, plan: &Plan) -> Option<Scene> {
         let placed = cells::place(plan, self);
-        route::join(plan, self, placed)
+        let size = placed.scene.size;
+        let has_room = size.width <= MAX_SIDE && size.height <= MAX_SIDE;
+        has_room.then(|| route::join(plan, self, placed))
     }
 }

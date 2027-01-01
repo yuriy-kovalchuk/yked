@@ -1,5 +1,6 @@
 //! The way to a part of a document: `jobs.build.steps[0]["a key"]`, and nothing for all of it.
 
+use crate::mermaid::json::{self, Value};
 use crate::mermaid::source::Cursor;
 
 /// The path of `key` in the object at `path`.
@@ -9,7 +10,10 @@ pub fn in_object(path: &str, key: &str) -> String {
     match (is_plain, path) {
         (true, "") => key.to_string(),
         (true, _) => format!("{path}.{key}"),
-        _ => format!("{path}[\"{key}\"]"),
+        _ => {
+            let key = key.replace('\\', "\\\\").replace('"', "\\\"");
+            format!("{path}[\"{key}\"]")
+        }
     }
 }
 
@@ -28,8 +32,11 @@ pub fn read(cursor: &mut Cursor) -> Option<String> {
     let mut is_named = has_root;
     loop {
         if cursor.eat("[") {
-            if let Some(key) = cursor.quoted() {
-                path = in_object(&path, key);
+            if cursor.peek() == Some('"') {
+                let Ok(Value::Scalar(key)) = json::read(cursor) else {
+                    return None;
+                };
+                path = in_object(&path, &key);
             } else {
                 let at = cursor.take_while(|c| c.is_ascii_digit());
                 path = in_list(&path, at.parse().ok()?);

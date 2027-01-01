@@ -46,7 +46,9 @@ impl Styles {
     fn add(&mut self, id: &str, classes: &[Rc<str>]) {
         let given = self.given.entry(id.to_string()).or_default();
         for class in classes {
-            if given.len() < MAX_CLASSES && !given.contains(class) {
+            // one given again goes over those given since
+            given.retain(|other| other != class);
+            if given.len() < MAX_CLASSES {
                 given.push(class.clone());
             }
         }

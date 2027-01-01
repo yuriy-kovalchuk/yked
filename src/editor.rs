@@ -118,7 +118,7 @@ pub struct Editor {
     /// The files whose text this editor kept, so their kept text is dropped once they have no
     /// unsaved changes (saved, undone back or closed); a file kept by an earlier session is
     /// left alone until this one changes it.
-    kept: Vec<PathBuf>,
+    kept: Vec<recovery::Kept>,
 }
 
 /// How long copied text stays lit up, as LazyVim's yank highlight.
@@ -335,6 +335,15 @@ impl Editor {
             self.set_mode(Mode::Normal);
         }
         self.place_cursor(pos);
+        self.restart_typing();
+    }
+
+    /// After the cursor went elsewhere while typing: what is typed starts anew there.
+    fn restart_typing(&mut self) {
+        if self.mode.is_typing() {
+            self.view.insert_start = Some(self.view.cursor.pos);
+            self.view.replaced.clear();
+        }
     }
 
     /// A drag from `anchor` to `pos`: the text between is selected, as in Visual mode.
@@ -487,9 +496,7 @@ impl Editor {
             Action::Move { motion, count } => {
                 self.move_cursor(*motion, *count);
                 // an arrow key while typing starts a new insert where it lands, as in vim
-                if self.mode.is_typing() {
-                    self.view.insert_start = Some(self.view.cursor.pos);
-                }
+                self.restart_typing();
             }
             Action::SetMode(mode) => self.set_mode(*mode),
             Action::InsertChar(c) if self.mode == Mode::Command => {
@@ -1129,7 +1136,11 @@ impl Editor {
             self.save_as(path, force);
             return;
         }
-        if path.exists() && !force && !self.doc.is_file(path) {
+        if self.doc.is_file(path) {
+            self.save(force);
+            return;
+        }
+        if path.exists() && !force {
             self.status = Some("E13: File exists (add ! to override)".to_string());
             return;
         }
@@ -1146,8 +1157,17 @@ impl Editor {
 
     /// `:sav {path}`: the file is saved under `path`, which is its name from now on.
     fn save_as(&mut self, path: &Path, force: bool) {
-        if path.exists() && !force && !self.doc.is_file(path) {
+        if self.doc.is_file(path) {
+            self.save(force);
+            return;
+        }
+        if path.exists() && !force {
             self.status = Some("E13: File exists (add ! to override)".to_string());
+            return;
+        }
+        // one that can't be written is no name for the file
+        if let Err(error) = self.doc.buffer.write_copy(path) {
+            self.status = Some(format!("save failed: {error}"));
             return;
         }
         self.doc.rename(path.to_path_buf());
@@ -1954,5 +1974,66 @@ mod tests {
             editor_after(Buffer::open(&path).unwrap(), &format!("{keys}:w<CR>"));
             assert_eq!(std::fs::read_to_string(&path).unwrap(), expected, "{keys}");
         }
+    }
+
+    #[test]
+    fn writing_to_the_files_own_name_is_saving_it() {
+        for (command, name) in [("w", "a.txt"), ("sav", "a.txt"), ("w", "./a.txt")] {
+            let dir = crate::testing::TempDir::new("write-own-name");
+            let file = dir.join("a.txt");
+            std::fs::write(&file, "one\n").unwrap();
+            let editor = editor_after(Buffer::open(&file).unwrap(), "x");
+            std::fs::write(&file, "theirs\n").unwrap();
+            let path = dir.join(name);
+            let editor = typed_into(editor, &format!(":{command} {}<CR>", path.display()));
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), "theirs\n");
+            assert!(editor.status().unwrap().contains("changed on disk"));
+            let editor = typed_into(editor, &format!(":{command}! {}<CR>", path.display()));
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), "ne\n");
+            assert!(!editor.buffer().is_dirty(), "{command} {name}");
+        }
+    }
+
+    #[test]
+    fn saving_under_a_name_that_fails_keeps_the_old_name() {
+        let dir = crate::testing::TempDir::new("sav-fails");
+        let file = dir.join("a.txt");
+        std::fs::write(&file, "one\n").unwrap();
+        let keys = format!(":sav {}<CR>", dir.join("missing").join("b.txt").display());
+        let editor = editor_after(Buffer::open(&file).unwrap(), &keys);
+        assert_eq!(editor.buffer().path(), Some(file.as_path()));
+        assert!(editor.status().unwrap().starts_with("save failed"));
+    }
+
+    #[test]
+    fn backspace_in_replace_mode_only_moves_after_the_cursor_moved() {
+        assert_eq!(
+            type_keys("|abcdef", "Rxy<Right><Right><BS>"),
+            ("xyc|def".to_string(), Mode::Replace)
+        );
+    }
+
+    #[test]
+    fn huge_counts_come_to_an_end() {
+        for keys in [
+            "u", "<C-r>", "L", "H", "g;", "n", "N", "*", "j", "w", "b", "e", "x", "~", "J", "gJ",
+            "]h", "dd", "yy", ">>", "fa", "}", "%", "<C-d>", "<C-e>", "ix<Esc>", "ob<Esc>", "rx",
+            "dw", "<C-a>", ".", "da(", "dia", "<C-w>+", "vj",
+        ] {
+            let started = std::time::Instant::now();
+            editor_after(
+                Buffer::from_text("a (a) 1\na b\nc"),
+                &format!("/a<CR>x999999999999{keys}"),
+            );
+            assert!(started.elapsed().as_secs() < 5, "{keys}");
+        }
+    }
+
+    #[test]
+    fn marks_follow_edits_by_chars() {
+        assert_normal(&[
+            ("éé |x", "mxIé<Esc>`x", "ééé |x"),
+            ("|é x", "fxmx0x`x", " |x"),
+        ]);
     }
 }

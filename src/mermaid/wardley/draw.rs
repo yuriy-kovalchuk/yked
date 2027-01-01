@@ -175,8 +175,9 @@ impl Painter<'_> {
                 fill: Some(self.colors.background.to_string()),
                 ..Style::default()
             };
-            self.front
-                .rect(Rect::around(middle, link.label.size), 0.0, &ground);
+            let room = Rect::around(middle, link.label.size);
+            self.bounds = self.bounds.with(room);
+            self.front.rect(room, 0.0, &ground);
             self.front.label(&link.label, middle, &self.text);
         }
     }

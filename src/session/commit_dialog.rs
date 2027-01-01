@@ -52,14 +52,14 @@ impl Session {
         self.commit.count_in_background();
         self.commit.focus(CommitPane::Files);
         self.is_commit_shown = true;
-        self.focus_before_popup = self.focus;
+        self.focus_before_commit = self.focus;
         self.focus = Focus::Commit;
     }
 
     /// Closes the Commit dialog (keeping its ticks and message); focus goes back.
     pub(super) fn close_commit(&mut self) {
         self.is_commit_shown = false;
-        self.focus = self.focus_before_popup;
+        self.focus = self.focus_before_commit;
     }
 
     pub(super) fn commit_action(&mut self, action: CommitAction) {

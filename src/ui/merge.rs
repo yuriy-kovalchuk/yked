@@ -278,6 +278,7 @@ mod tests {
             base: "a\nold\nc\n".into(),
             ours: "a\nmine\nc\n".into(),
             theirs: "a\nother\nc\n".into(),
+            conflict: String::new(),
         };
         let sides = Sides {
             yours: "main".into(),

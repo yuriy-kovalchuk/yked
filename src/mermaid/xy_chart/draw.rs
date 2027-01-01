@@ -42,6 +42,30 @@ impl Frame {
     fn room(&self) -> Rect {
         Rect::new(0.0, 0.0, self.width, self.height)
     }
+
+    /// How long the values' side is.
+    fn length(&self) -> f32 {
+        if self.is_sideways {
+            self.width
+        } else {
+            self.height
+        }
+    }
+
+    /// The size of `text` along the values.
+    fn along(&self, text: &Label) -> f32 {
+        if self.is_sideways {
+            text.size.width
+        } else {
+            text.size.height
+        }
+    }
+
+    /// Whether a bar over `part` of the values has its own in it, which is `along` long: one that
+    /// is too short has it outside.
+    fn holds(&self, values_at: ValuesAt, along: f32, part: f32) -> bool {
+        values_at == ValuesAt::Inside && along + 4.0 <= part * self.length()
+    }
 }
 
 impl Diagram for XyChart {
@@ -122,14 +146,7 @@ impl XyChart {
             let (from, to) = (frame.point(0.0, part), frame.point(end, part));
             svg.line(from, to, &Style::line(colors.group_line, 1.0));
             let label = Label::plain(&text);
-            room = room.with(draw_beside(
-                svg,
-                &label,
-                from,
-                !frame.is_sideways,
-                frame,
-                colors,
-            ));
+            room = room.with(draw_beside(svg, &label, from, !frame.is_sideways, colors));
         }
         draw_title(
             svg,
@@ -139,6 +156,24 @@ impl XyChart {
             frame,
             colors,
         )
+    }
+
+    /// How far the values under bars go past the plot, where the categories' names are.
+    fn overhang(&self, frame: &Frame) -> f32 {
+        let Some(values_at) = self.values_on_bars else {
+            return 0.0;
+        };
+        let base = frame.scale.part(0.0);
+        let values = self.plots_of(Kind::Bar).flat_map(|(_, plot)| &plot.values);
+        let past = values.map(|(value, _)| {
+            let end = frame.scale.part(*value);
+            let along = frame.along(&Label::plain(&value.to_string()));
+            if end >= base || frame.holds(values_at, along, base - end) {
+                return 0.0;
+            }
+            along + 4.0 - end * frame.length()
+        });
+        past.fold(0.0, f32::max)
     }
 
     /// The categories' names, or the numbers they stand for, with the line under them.
@@ -176,15 +211,16 @@ impl XyChart {
             .fold(0.0, f32::max);
         // names that would meet are turned
         let is_turned = !frame.is_sideways && widest > frame.slot - 6.0 && names.len() > 1;
+        let past = self.overhang(frame);
         for (along, name) in &names {
             let at = match frame.is_sideways {
-                true => Point::new(0.0, *along),
-                false => Point::new(*along, frame.height),
+                true => Point::new(-past, *along),
+                false => Point::new(*along, frame.height + past),
             };
             room = room.with(if is_turned {
                 draw_turned(svg, name, at, colors)
             } else {
-                draw_beside(svg, name, at, frame.is_sideways, frame, colors)
+                draw_beside(svg, name, at, frame.is_sideways, colors)
             });
         }
         draw_title(
@@ -220,13 +256,8 @@ impl XyChart {
                 continue;
             };
             let text = Label::plain(&value.to_string());
-            let is_inside = values_at == ValuesAt::Inside;
-            let (along, out) = match frame.is_sideways {
-                true => (text.size.width, bar.width),
-                false => (text.size.height, bar.height),
-            };
-            // one that is too short for its value has it outside
-            let is_inside = is_inside && along + 4.0 <= out;
+            let along = frame.along(&text);
+            let is_inside = frame.holds(values_at, along, (end - base).abs());
             let is_below = end < base;
             let away = (along / 2.0 + 4.0) * if is_inside == is_below { 1.0 } else { -1.0 };
             let top = frame.point(start + width / 2.0, end);
@@ -275,18 +306,11 @@ fn draw_line(svg: &mut Svg, plot: &Plot, color: &str, frame: &Frame, colors: &Co
 }
 
 /// Writes `label` at the place `at` of an axis: to its left, or under it.
-fn draw_beside(
-    svg: &mut Svg,
-    label: &Label,
-    at: Point,
-    is_left: bool,
-    frame: &Frame,
-    colors: &Colors,
-) -> Rect {
+fn draw_beside(svg: &mut Svg, label: &Label, at: Point, is_left: bool, colors: &Colors) -> Rect {
     let center = if is_left {
-        Point::new(-BESIDE - label.size.width / 2.0, at.y)
+        Point::new(at.x - BESIDE - label.size.width / 2.0, at.y)
     } else {
-        Point::new(at.x, frame.height + BESIDE + label.size.height / 2.0)
+        Point::new(at.x, at.y + BESIDE + label.size.height / 2.0)
     };
     svg.label(label, center, &colors.text.to_string());
     Rect::around(center, label.size)

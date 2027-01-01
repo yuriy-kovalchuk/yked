@@ -188,9 +188,13 @@ impl Settings {
         let Some(store) = &self.store else {
             return;
         };
-        if let Some(folder) = store.parent() {
-            let _ = std::fs::create_dir_all(folder);
+        let is_link = |path: &Path| std::fs::symlink_metadata(path).is_ok_and(|it| it.is_symlink());
+        let folder = store.parent().unwrap_or(store);
+        // a cloned project could point them at any of the user's files
+        if is_link(folder) || is_link(store) {
+            return;
         }
+        let _ = std::fs::create_dir_all(folder);
         let _ = std::fs::write(store, self.project.write());
     }
 }
@@ -306,5 +310,26 @@ mod tests {
         assert_eq!(kept, "theme = nord\n");
         // with no file anywhere, yked's own look
         assert_eq!(Settings::new(None).theme(), DEFAULT_THEME);
+    }
+
+    #[test]
+    fn a_settings_file_that_is_a_link_is_not_written_through() {
+        let (dir, root, global) = layers("settings-link", "", "");
+        let outside = dir.path().join("outside");
+        std::fs::write(&outside, "precious\n").unwrap();
+        let store = root.join(".yked/settings");
+        std::fs::remove_file(&store).unwrap();
+        std::os::unix::fs::symlink(&outside, &store).unwrap();
+        let mut settings = Settings::for_root(&root, Some(&global));
+        settings.set_theme("dracula");
+        assert_eq!(settings.theme(), "dracula");
+        assert_eq!(std::fs::read_to_string(&outside).unwrap(), "precious\n");
+        // nor a folder that is one
+        let elsewhere = dir.path().join("elsewhere");
+        std::fs::rename(root.join(".yked"), &elsewhere).unwrap();
+        std::fs::remove_file(elsewhere.join("settings")).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, root.join(".yked")).unwrap();
+        settings.set_theme("graphite");
+        assert!(!elsewhere.join("settings").exists());
     }
 }

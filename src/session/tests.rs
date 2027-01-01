@@ -1360,6 +1360,13 @@ fn replacing_lines_keeps_the_line_endings() {
         "x\na\n",
         "a line put back"
     );
+    assert_eq!(
+        replace_lines("x\r\ny\nz\n", 2..3, &old),
+        "x\r\ny\na\n",
+        "the other lines keep theirs"
+    );
+    assert_eq!(replace_lines("x\n", 0..1, &[String::new()]), "\n");
+    assert_eq!(replace_lines("x\ny", 2..2, &old), "x\ny\na");
 }
 
 #[test]
@@ -3819,4 +3826,256 @@ fn counts_are_separated_from_the_keys() {
             ..Change::default()
         }
     );
+}
+
+fn git_as_test(dir: &std::path::Path, args: &[&str]) {
+    let mut all = vec!["-c", "user.name=t", "-c", "user.email=t@example.com"];
+    all.extend(["-c", "commit.gpgsign=false"]);
+    all.extend(args);
+    git::run(dir, &all).unwrap();
+}
+
+#[test]
+fn a_rename_through_a_folder_that_is_not_there_never_replaces_a_file() {
+    let (_session, root) = on_folder("rename-dots", "");
+    let dialog = crate::file_dialog::FileDialog::Rename {
+        path: root.join("notes.txt"),
+        text: "missing/../docs/guide.md".to_string(),
+        cursor: 0,
+    };
+    let request = dialog.open().unwrap();
+    assert!(request.run().is_err());
+    assert_eq!(
+        std::fs::read_to_string(root.join("docs/guide.md")).unwrap(),
+        "# Guide\n"
+    );
+    assert!(!root.join("missing").exists());
+}
+
+#[test]
+fn a_diff_of_text_that_changed_is_shown_again_instead_of_rolled_back() {
+    let text: String = (1..=100).map(|n| format!("{n}\n")).collect();
+    let dir = crate::testing::git_repository("stale-diff", &[("a.txt", &text)]);
+    let path = dir.join("a.txt");
+    std::fs::write(&path, text.replace("90\n", "ninety\n")).unwrap();
+    let mut session = on_repository(&dir, Buffer::open(&path).unwrap());
+    session.press("<Esc> gd]c");
+    std::fs::write(&path, "one line\n").unwrap();
+    session.editor_mut().reload_changed_files();
+    session.press(">>");
+    assert_eq!(session.editor().buffer().text(), "one line");
+    assert!(session.editor().status().unwrap().contains("changed"));
+}
+
+#[test]
+fn a_link_is_compared_by_where_it_points_and_not_rolled_back_by_line() {
+    let dir = crate::testing::git_repository("link-diff", &[("a.txt", "a\n")]);
+    let outside = crate::testing::TempDir::new("link-diff-outside");
+    let target = outside.join("precious.txt");
+    std::fs::write(&target, "precious\n").unwrap();
+    let link = dir.join("link");
+    std::os::unix::fs::symlink("a.txt", &link).unwrap();
+    git::run(&dir, &["add", "link"]).unwrap();
+    git_as_test(&dir, &["commit", "-qm", "link"]);
+    std::fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    let mut session = on_repository(&dir, Buffer::default());
+    session.press(" gc");
+    let panel = session.commit_panel().unwrap();
+    let lines = panel.preview().unwrap().lines.as_ref().unwrap();
+    assert!(lines.iter().any(|line| line.text.contains("precious.txt")));
+    session.press("<CR>]c>>");
+    session.press("<CR>");
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "precious\n");
+    assert!(std::fs::symlink_metadata(&link).unwrap().is_symlink());
+}
+
+#[test]
+fn closing_the_commit_dialog_after_a_question_in_it_goes_back_to_the_editor() {
+    let dir = crate::testing::git_repository("commit-focus", &[("a.txt", "a\n")]);
+    std::fs::write(dir.join("a.txt"), "a2\n").unwrap();
+    let mut session = on_repository(&dir, Buffer::default());
+    session.press("<Esc> gcd<Esc><Esc>");
+    assert!(session.commit_panel().is_none());
+    assert_eq!(session.input_mode(), Mode::Normal);
+}
+
+#[test]
+fn a_branch_is_not_switched_while_git_is_busy() {
+    let dir = crate::testing::git_repository("busy-checkout", &[("a.txt", "a\n")]);
+    git::branch::new_branch(&dir, "other", "main").unwrap();
+    git::run(&dir, &["checkout", "-q", "main"]).unwrap();
+    let mut session = on_repository(&dir, Buffer::default());
+    session.remote = Some(git::remote::Task::spawn("Update Project", |_| {
+        std::thread::sleep(Duration::from_millis(300));
+        git::remote::Outcome::Done("done".to_string())
+    }));
+    session.press("<Esc> gbother<CR>");
+    assert_eq!(
+        session.editor().status(),
+        Some("Update Project is still running")
+    );
+    let branch = git::run(&dir, &["branch", "--show-current"]).unwrap();
+    assert_eq!(String::from_utf8_lossy(&branch).trim(), "main");
+}
+
+/// A repository in the middle of a merge that changed `a.txt` on both sides.
+fn in_a_merge(name: &str) -> crate::testing::TempDir {
+    let dir = crate::testing::git_repository(name, &[("a.txt", "a\nb\nc\n")]);
+    git::branch::new_branch(&dir, "other", "main").unwrap();
+    std::fs::write(dir.join("a.txt"), "a\nTHEIRS\nc\n").unwrap();
+    git_as_test(&dir, &["commit", "-qam", "theirs"]);
+    git::run(&dir, &["checkout", "-q", "main"]).unwrap();
+    std::fs::write(dir.join("a.txt"), "a\nYOURS\nc\n").unwrap();
+    git_as_test(&dir, &["commit", "-qam", "yours"]);
+    assert!(git::branch::merge(&dir, "other").is_err());
+    dir
+}
+
+#[test]
+fn a_merge_resolved_with_yours_only_is_committed() {
+    let dir = in_a_merge("merge-yours");
+    let mut session = on_repository(&dir, Buffer::default());
+    session.press("<Esc> gmy");
+    assert!(
+        session.commit_panel().is_some(),
+        "the merge is to be committed"
+    );
+    session.press("c");
+    session.wait_for_background();
+    assert_eq!(git::merge::operation(&dir), git::merge::Operation::Other);
+}
+
+#[test]
+fn a_macro_played_a_huge_number_of_times_comes_to_an_end() {
+    let mut session = Session::new(Editor::for_test(Buffer::from_text("a")));
+    session.press("qarbrcq9999999999@a");
+    assert!(
+        session
+            .editor()
+            .status()
+            .unwrap()
+            .contains("a million keys")
+    );
+}
+
+#[test]
+fn a_replaced_match_is_gone_from_its_preview() {
+    let (mut session, root) = on_folder("replace-preview", "");
+    session.press(" srnote<Tab>memo");
+    session.wait_for_background();
+    let shown = |session: &Session| {
+        let Some(Popup::Replace(find)) = session.popup() else {
+            panic!("Replace in Files");
+        };
+        find.preview().map(|preview| preview.buffer.text())
+    };
+    assert_eq!(shown(&session).as_deref(), Some("note"));
+    let Some(Popup::Replace(find)) = &mut session.popup else {
+        panic!("Replace in Files");
+    };
+    find.set_open_texts([(root.join("notes.txt"), "another note".to_string())].into());
+    find.refresh();
+    session.wait_for_background();
+    assert_eq!(shown(&session).as_deref(), Some("another note"));
+}
+
+#[test]
+fn a_paste_answers_no_question() {
+    // `:s///c` asks
+    let pasted = after_paste("|foo bar\nb", ":%s/b.*/X/gc<CR>", "X\nY", "yq");
+    assert_eq!(pasted.0, "|foo X\nb");
+    // jump labels show
+    let pasted = after_paste("|foo bar foo", "sfo", "new", "<Esc>");
+    assert_eq!(pasted.0, "|foo bar foo");
+}
+
+#[test]
+fn a_macro_that_plays_itself_first_comes_to_an_end() {
+    // each round puts a million keys before those of the last one
+    let mut session = Session::new(Editor::for_test(Buffer::from_text("999999999@a")));
+    session.press("\"ayy@a");
+    assert!(session.editor().status().unwrap().contains("macro stopped"));
+    // the usual way, at the end, goes on to the last line
+    let mut session = Session::new(Editor::for_test(Buffer::from_text(&"a\n".repeat(3000))));
+    session.press("qaqqaxj@aq@a");
+    assert_eq!(session.editor().buffer().text().trim_end_matches('\n'), "");
+}
+
+#[test]
+fn rolling_back_a_link_leaves_the_file_it_points_to() {
+    let dir = crate::testing::git_repository("roll-back-link", &[("b.txt", "b\n")]);
+    let (link, target) = (dir.join("link"), dir.join("a.txt"));
+    std::os::unix::fs::symlink("b.txt", &link).unwrap();
+    git::run(&dir, &["add", "link"]).unwrap();
+    git_as_test(&dir, &["commit", "-qm", "link"]);
+    std::fs::write(&target, "a\n").unwrap();
+    std::fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink("a.txt", &link).unwrap();
+    let mut session = on_repository(&dir, Buffer::open(&target).unwrap());
+    session.press("<Esc>Ax<Esc> gcd<CR>");
+    assert_eq!(std::fs::read_link(&link).unwrap(), Path::new("b.txt"));
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "a\n");
+    assert!(session.editor().buffer().is_dirty());
+}
+
+/// Has `session` seem to update from a remote for a while.
+fn keep_busy(session: &mut Session) {
+    session.remote = Some(git::remote::Task::spawn("Update Project", |_| {
+        std::thread::sleep(Duration::from_millis(1500));
+        git::remote::Outcome::Done("done".to_string())
+    }));
+}
+
+#[test]
+fn no_file_changes_under_a_running_git() {
+    let busy = Some("Update Project is still running");
+    let dir = crate::testing::git_repository("busy-lines", &[("f.txt", "1\n2\n3\n")]);
+    std::fs::write(dir.join("f.txt"), "ONE\n2\n3\n").unwrap();
+    let mut session = on_repository(&dir, Buffer::default());
+    session.press("<Esc> gc<CR>]c");
+    keep_busy(&mut session);
+    session.press(">>");
+    assert_eq!(session.editor().status(), busy);
+    let text = std::fs::read_to_string(dir.join("f.txt")).unwrap();
+    assert_eq!(text, "ONE\n2\n3\n");
+
+    let dir = in_a_merge("busy-merge");
+    let marked = std::fs::read_to_string(dir.join("a.txt")).unwrap();
+    for keys in ["<Esc> gmmy<C-s>", "<Esc> gmaa"] {
+        let mut session = on_repository(&dir, Buffer::default());
+        let (before, last) = match keys.strip_suffix("<C-s>") {
+            Some(before) => (before, "<C-s>"),
+            None => keys.split_at(keys.len() - 1),
+        };
+        session.press(before);
+        keep_busy(&mut session);
+        session.press(last);
+        assert_eq!(session.editor().status(), busy, "{keys}");
+        let text = std::fs::read_to_string(dir.join("a.txt")).unwrap();
+        assert_eq!(text, marked, "{keys}");
+    }
+}
+
+#[test]
+fn a_merge_window_of_another_conflict_is_not_saved() {
+    let dir = in_a_merge("merge-replaced");
+    let mut session = on_repository(&dir, Buffer::default());
+    session.press("<Esc> gmmy");
+    // elsewhere that merge is undone, and another one stops at the same file
+    git::run(&dir, &["merge", "--abort"]).unwrap();
+    std::fs::write(dir.join("a.txt"), "a\nNEWER\nc\n").unwrap();
+    git_as_test(&dir, &["commit", "-qam", "newer"]);
+    assert!(git::branch::merge(&dir, "other").is_err());
+    session.press("<C-s>");
+    let text = std::fs::read_to_string(dir.join("a.txt")).unwrap();
+    assert!(text.contains("NEWER"), "{text}");
+    assert_eq!(git::conflicted_files(&dir), [dir.join("a.txt")]);
+}
+
+#[test]
+fn the_projects_folder_is_known_while_its_tree_is_hidden() {
+    let (mut session, root) = on_folder("hidden-tree", "");
+    session.is_project_shown = false;
+    assert_eq!(session.project_folder(), Some(root.path()));
 }

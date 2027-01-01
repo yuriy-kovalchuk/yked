@@ -38,7 +38,7 @@ pub use project::ProjectPanel;
 pub use screen_layout::ScreenLayout;
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
@@ -78,6 +78,8 @@ pub struct Screen<'a> {
     pub pending: &'a [Key],
     /// The Project tool window, while it is shown.
     pub project: Option<ProjectPanel<'a>>,
+    /// The project's top folder: a preview shows no images from outside of it.
+    pub root: Option<&'a Path>,
     /// The Commit dialog, over the editor, while it is open.
     pub commit: Option<CommitView<'a>>,
     /// The Git panel, over the editor, while it is open.
@@ -109,6 +111,7 @@ impl<'a> Screen<'a> {
     #[cfg(test)]
     pub fn of(editor: &'a Editor) -> Self {
         Self {
+            root: None,
             editor,
             pending: &[],
             project: None,

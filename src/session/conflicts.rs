@@ -30,6 +30,9 @@ impl Session {
 
     /// The merge or rebase undone, once that was confirmed.
     pub(super) fn abort_operation(&mut self) {
+        if self.says_busy() {
+            return;
+        }
         let Some(root) = self.git_root().map(Path::to_path_buf) else {
             return;
         };
@@ -60,6 +63,12 @@ impl Session {
             conflicts.move_by(if key == 'j' { 1 } else { -1 });
             return;
         }
+        if matches!(key, 'y' | 't' | 'c') && self.says_busy() {
+            return;
+        }
+        let Some(Popup::Conflicts(conflicts)) = &mut self.popup else {
+            return;
+        };
         let file = conflicts.selected_file().map(Path::to_path_buf);
         let result = match (key, file) {
             ('y' | 't', Some(file)) => merge::accept(&root, &file, key == 'y'),
@@ -87,7 +96,7 @@ impl Session {
         };
         if let Err(error) = result {
             // a rebase that stops at the next commit's conflicts just shows them
-            if git::conflicted_files(&root).is_empty() {
+            if key != 'c' || git::conflicted_files(&root).is_empty() {
                 self.editor.show_message(error);
             }
         }
@@ -162,7 +171,6 @@ impl Session {
     }
 
     pub(super) fn merge_action(&mut self, action: MergeAction) {
-        let root = self.git_root().map(Path::to_path_buf);
         let Some(view) = &mut self.merge_view else {
             return;
         };
@@ -192,30 +200,40 @@ impl Session {
                 self.merge_view = None;
                 self.focus = Focus::Popup;
             }
-            MergeAction::Save | MergeAction::Confirm => {
-                let left = view.unresolved_count();
-                if left > 0 {
-                    view.show_unresolved();
-                    let left = counted(left, "conflict");
-                    let message = format!("{left} left: y yours, t theirs, b both or x neither");
-                    self.editor.show_message(message);
-                    return;
-                }
-                let Some(root) = root else {
-                    return;
-                };
-                let (path, text) = (view.path.clone(), view.result_text());
-                match merge::resolve(&root, &path, &text) {
-                    Ok(()) => {
-                        self.merge_view = None;
-                        self.focus = Focus::Popup;
-                        self.editor
-                            .show_message(format!("Resolved {}", relative_name(&root, &path)));
-                        self.refresh_conflicts("merged");
-                    }
-                    Err(error) => self.editor.show_message(format!("Merge: {error}")),
-                }
+            MergeAction::Save | MergeAction::Confirm => self.save_merge(),
+        }
+    }
+
+    /// The merged text becomes the file's, once every conflict in it has an answer.
+    fn save_merge(&mut self) {
+        if self.says_busy() {
+            return;
+        }
+        let (Some(root), Some(view)) =
+            (self.git_root().map(Path::to_path_buf), &mut self.merge_view)
+        else {
+            return;
+        };
+        let left = view.unresolved_count();
+        if left > 0 {
+            view.show_unresolved();
+            let left = counted(left, "conflict");
+            let message = format!("{left} left: y yours, t theirs, b both or x neither");
+            self.editor.show_message(message);
+            return;
+        }
+        let (path, text) = (view.path.clone(), view.result_text());
+        let result = merge::is_still(&root, &path, &view.conflict)
+            .and_then(|()| merge::resolve(&root, &path, &text));
+        match result {
+            Ok(()) => {
+                self.merge_view = None;
+                self.focus = Focus::Popup;
+                self.editor
+                    .show_message(format!("Resolved {}", relative_name(&root, &path)));
+                self.refresh_conflicts("merged");
             }
+            Err(error) => self.editor.show_message(format!("Merge: {error}")),
         }
     }
 }

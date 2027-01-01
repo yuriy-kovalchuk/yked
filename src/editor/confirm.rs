@@ -37,6 +37,8 @@ pub(super) struct ConfirmSubstitute {
     line: usize,
     col: usize,
     last_line: usize,
+    /// Whether a match that had text ends right before `col`.
+    is_after_text: bool,
     /// The match being asked about: line, first column, one past its last.
     asked: (usize, usize, usize),
     /// Whether any match was asked about: declining them all is no error.
@@ -55,11 +57,14 @@ impl ConfirmSubstitute {
             if self.line > self.last_line {
                 return None;
             }
-            let found = self
-                .search
-                .spans_on(buffer, self.line)
-                .into_iter()
-                .find(|(start, _)| *start >= self.col);
+            let from = |col| self.search.span_from(buffer, self.line, col);
+            let found = match from(self.col) {
+                // no text right after a match is no match of its own
+                Some((start, end)) if start == end && self.is_after_text && start == self.col => {
+                    from(self.col + 1)
+                }
+                found => found,
+            };
             if let Some((start, end)) = found {
                 let matched = (self.line, start, end);
                 self.asked = matched;
@@ -68,26 +73,20 @@ impl ConfirmSubstitute {
             }
             self.line += 1;
             self.col = 0;
+            self.is_after_text = false;
         }
     }
 
-    /// Looks past the match just answered: `added` is the line breaks the replacement put in
-    /// and `delta` how many chars the line gained.
-    fn after(&mut self, start: usize, end: usize, added: usize, delta: isize) {
-        if added > 0 {
-            // the rest of the line moved onto the last line the replacement made, and the
-            // range's end moved down with it
-            self.line += added;
-            self.last_line += added;
-            self.col = 0;
-        } else if self.all {
-            let next = (end as isize + delta).max(0) as usize;
-            // past a match of no text that was left as it was, or it is found again
-            self.col = if start == end && delta == 0 {
-                next + 1
-            } else {
-                next
-            };
+    /// Looks past the match just answered, which ends at `end` now: the text its replacement
+    /// put in is not searched again. The range's end moves down with the line breaks put in.
+    fn after(&mut self, end: Position) {
+        let (_, start, old_end) = self.asked;
+        self.last_line += end.line - self.line;
+        self.line = end.line;
+        if self.all {
+            // past a match of no text too, or it is found again
+            self.col = end.col + usize::from(start == old_end);
+            self.is_after_text = start != old_end;
         } else {
             self.line += 1;
             self.col = 0;
@@ -118,6 +117,7 @@ impl Editor {
             line: first,
             col: 0,
             last_line: last,
+            is_after_text: false,
             asked: (first, 0, 0),
             found: false,
             replaced: 0,
@@ -167,25 +167,21 @@ impl Editor {
                 return;
             }
         };
-        let (line, start, end) = asking.asked;
-        let (added, delta) = if matches!(
-            answer,
-            Answer::Replace | Answer::ReplaceRest | Answer::ReplaceLast
-        ) {
-            self.replace_match(&mut asking, line, start)
+        let end = if matches!(answer, Answer::Skip | Answer::Stop) {
+            Position::new(asking.asked.0, asking.asked.2)
         } else {
-            (0, 0)
+            self.replace_asked(&mut asking)
         };
-        asking.after(start, end, added, delta);
+        asking.after(end);
         // `q` and `l` end the command here; `a` takes the rest without asking again
         if matches!(answer, Answer::Stop | Answer::ReplaceLast) {
             self.finish_substitute(asking);
             return;
         }
         if answer == Answer::ReplaceRest {
-            while let Some((line, start, end)) = asking.next_match(&self.doc.buffer) {
-                let (added, delta) = self.replace_match(&mut asking, line, start);
-                asking.after(start, end, added, delta);
+            while asking.next_match(&self.doc.buffer).is_some() {
+                let end = self.replace_asked(&mut asking);
+                asking.after(end);
             }
             self.finish_substitute(asking);
             return;
@@ -199,20 +195,22 @@ impl Editor {
         }
     }
 
-    /// Replaces the match `start..end` on `line`; the line breaks it put in and the chars the
-    /// line gained.
-    fn replace_match(
-        &mut self,
-        asking: &mut ConfirmSubstitute,
-        line: usize,
-        start: usize,
-    ) -> (usize, isize) {
+    /// `:s/…/…/c` stops asking, as `q` does: another tab or text is about to take its place.
+    pub(super) fn stop_asking(&mut self) {
+        if let Some(asking) = self.confirm_substitute.take() {
+            self.finish_substitute(asking);
+        }
+    }
+
+    /// Replaces the match asked about; where its replacement ends.
+    fn replace_asked(&mut self, asking: &mut ConfirmSubstitute) -> Position {
+        let (line, start, end) = asking.asked;
         let text = self.doc.buffer.line(line).to_string();
         let Some((new, _)) = asking
             .search
             .substitute_at(&text, start, &asking.replacement)
         else {
-            return (0, 0);
+            return Position::new(line, end);
         };
         let end_of_line = Position::new(line, self.doc.buffer.line_len(line));
         self.doc.buffer.remove(Position::new(line, 0), end_of_line);
@@ -224,10 +222,10 @@ impl Editor {
         }
         asking.counted_line = Some(line + added);
         asking.cursor_line = Some(line + added);
-        (
-            added,
-            new.chars().count() as isize - text.chars().count() as isize,
-        )
+        // what followed the match follows its replacement
+        let rest = text.chars().count() - end;
+        let last = new.rsplit('\n').next().unwrap_or_default();
+        Position::new(line + added, last.chars().count() - rest)
     }
 
     /// The command is over: the cursor and the counts, as plain `:s` leaves them, and one
@@ -253,5 +251,25 @@ impl Editor {
         } else {
             None
         };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::testing::editor_after;
+    use crate::text::Buffer;
+
+    #[test]
+    fn a_takes_the_same_matches_as_without_asking() {
+        for (text, command) in [
+            ("aaaa", "s/aa/a/g"),
+            ("xab", "s/x*/-/g"),
+            ("aXbX", "s/X/XX/g"),
+            ("a b", "s/\\<lt>/_/g"),
+        ] {
+            let plain = editor_after(Buffer::from_text(text), &format!(":{command}<CR>"));
+            let asked = editor_after(Buffer::from_text(text), &format!(":{command}c<CR>a"));
+            assert_eq!(asked.buffer().text(), plain.buffer().text(), "{command}");
+        }
     }
 }

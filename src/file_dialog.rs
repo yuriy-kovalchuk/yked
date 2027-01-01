@@ -5,7 +5,7 @@
 
 use std::fs;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use crate::git::{self, Change};
 use crate::popup::QueryInput;
@@ -174,7 +174,7 @@ impl FileDialog {
             FileDialog::New { folder, text, .. } => {
                 let name = text.trim().trim_end_matches('/');
                 (!name.is_empty()).then(|| Request::Create {
-                    path: folder.join(name),
+                    path: named(folder, name),
                     is_folder: text.trim().ends_with('/'),
                 })
             }
@@ -183,7 +183,7 @@ impl FileDialog {
                 let folder = path.parent()?;
                 (!name.is_empty()).then(|| Request::Rename {
                     from: path.clone(),
-                    to: folder.join(name),
+                    to: named(folder, name),
                 })
             }
             FileDialog::Paste {
@@ -195,7 +195,7 @@ impl FileDialog {
             } => {
                 let name = text.trim();
                 (!name.is_empty()).then(|| {
-                    let to = folder.join(name);
+                    let to = named(folder, name);
                     if *is_cut {
                         Request::Rename {
                             from: path.clone(),
@@ -305,6 +305,22 @@ fn count_files(folder: &Path, count: &mut usize) {
             *count += 1;
         }
     }
+}
+
+/// The path of `name` in `folder`, with its `.` and `..` worked out: a folder on the way that
+/// is not there yet must not hide what is at the end of it.
+fn named(folder: &Path, name: &str) -> PathBuf {
+    let mut path = PathBuf::new();
+    for part in folder.join(name).components() {
+        match part {
+            Component::ParentDir => {
+                path.pop();
+            }
+            Component::CurDir => {}
+            part => path.push(part),
+        }
+    }
+    path
 }
 
 /// An error when something is at `path` already.

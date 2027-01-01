@@ -102,7 +102,7 @@ type Key = (Picture, Stamp, Target);
 const CACHE_BYTES: usize = 64 * 1024 * 1024;
 
 /// More pictures that cannot be shown than this are not remembered.
-const MAX_REFUSED: usize = 16;
+const MAX_REFUSED: usize = 1024;
 
 /// The encoded images, oldest use first, and the keys already refused.
 #[derive(Default)]
@@ -211,7 +211,7 @@ pub fn info(picture: impl Into<Picture>) -> Option<Info> {
 
 /// More sizes than this are not kept: drawing reads them again every frame, and an image
 /// that changes leaves its size behind anyway.
-const CACHED_SIZES: usize = 32;
+const CACHED_SIZES: usize = 1024;
 
 thread_local! {
     static SIZES: RefCell<HashMap<(Picture, Stamp), Size>> = RefCell::default();

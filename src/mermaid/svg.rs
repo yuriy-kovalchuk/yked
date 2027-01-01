@@ -206,9 +206,9 @@ impl Style {
     }
 }
 
-/// Whether `text` is a number from 0 up, which may have a unit.
+/// Whether `text` is a number from 0 up, which may have a unit that SVG knows.
 fn is_number(text: &str) -> bool {
-    const UNITS: [&str; 5] = ["px", "%", "em", "rem", "pt"];
+    const UNITS: [&str; 9] = ["px", "%", "em", "ex", "pt", "pc", "mm", "cm", "in"];
     let unit = UNITS.into_iter().find_map(|unit| text.strip_suffix(unit));
     let number = unit.unwrap_or(text).parse::<f32>();
     number.is_ok_and(|number| number.is_finite() && number >= 0.0)

@@ -774,6 +774,30 @@ impl Branches {
         }
     }
 
+    /// The row here of what `row` is in `other`, a list read earlier: another program may have
+    /// added or deleted some since. None for one that went.
+    pub fn same_row(&self, other: &Self, row: Row) -> Option<Row> {
+        match row {
+            Row::Branch(index) => {
+                let branch = other.branches.get(index)?;
+                let is_same =
+                    |it: &Branch| it.name == branch.name && it.is_remote == branch.is_remote;
+                self.branches.iter().position(is_same).map(Row::Branch)
+            }
+            Row::Tag(index) => {
+                let name = &other.tags.get(index)?.name;
+                let at = self.tags.iter().position(|it| it.name == *name);
+                at.map(Row::Tag)
+            }
+            Row::Remote(index) => {
+                let name = &other.remotes.get(index)?.name;
+                let at = self.remotes.iter().position(|it| it.name == *name);
+                at.map(Row::Remote)
+            }
+            row => Some(row),
+        }
+    }
+
     /// Opens `row`: its actions, the name it needs, or the request it is. The Git panel has the
     /// list behind this popup, filtered or not, so a row is found by what it is.
     pub fn open_row(&mut self, row: Row) -> Option<Request> {

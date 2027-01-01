@@ -66,6 +66,10 @@ impl View {
             "class" | "style" => {
                 let paths = paths(&mut ahead).ok_or_else(|| ahead.unexpected())?;
                 let rest = ahead.directive();
+                if rest.starts_with(':') {
+                    // a key of the document, as in `style guide: draft`
+                    return Ok(false);
+                }
                 for path in paths {
                     if word == "class" {
                         self.styles.give(&path, rest);

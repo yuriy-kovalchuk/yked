@@ -243,6 +243,10 @@ def sha256_of(path):
     return hashlib.sha256(read(path)).hexdigest()
 
 
+# the archives this run has unpacked
+UNPACKED = set()
+
+
 def fetch(name, url, revision, sha256, cache):
     """The repository at `revision`, unpacked into the cache; its archive must match sha256."""
     archive = download(name, url, revision, cache)
@@ -253,10 +257,14 @@ def fetch(name, url, revision, sha256, cache):
                           f'sha256 = "{digest}"')
         raise Refused(f'{name}: {archive} has sha256 {digest}, the lock file says {sha256}')
     folder = archive[:-len('.tar.gz')]
-    if not os.path.isdir(folder):
+    # only what this run unpacked is known to be what the archive holds
+    if folder not in UNPACKED:
+        for old in (folder, folder + '.part'):
+            shutil.rmtree(old, ignore_errors=True)
         with tarfile.open(archive) as tar:
             tar.extractall(folder + '.part', filter='data')
         os.replace(folder + '.part', folder)
+        UNPACKED.add(folder)
     tops = os.listdir(folder)
     if len(tops) != 1:
         raise Refused(f'{archive}: expected one top folder, found {tops}')

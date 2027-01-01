@@ -3,7 +3,7 @@
 
 use super::Error;
 use super::config::Config;
-use super::label::entity;
+use super::label::entity_length;
 
 /// A diagram's text without its front matter, directives and comments.
 #[derive(Debug, Default, PartialEq)]
@@ -31,6 +31,7 @@ impl Source {
         // a setting is on the line it has in the text
         let (mut yaml, mut yaml_lines) = (String::new(), 0);
         let (mut directive, mut directive_line) = (String::new(), 1);
+        let mut directives = Vec::new();
         while let Some((index, line)) = lines.next() {
             let trimmed = line.trim();
             let has_started = !source.kind.is_empty();
@@ -44,8 +45,7 @@ impl Source {
                 directive += part.strip_prefix("%%{").unwrap_or(part);
                 directive.push('\n');
                 if !is_directive {
-                    source.config.read_directive(&directive, directive_line);
-                    directive.clear();
+                    directives.push((std::mem::take(&mut directive), directive_line));
                 }
             } else if !has_started && trimmed == "---" {
                 is_front_matter = !is_front_matter;
@@ -76,7 +76,11 @@ impl Source {
                 source.body.push('\n');
             }
         }
+        // what a directive says goes over what is before the diagram
         source.config.read_yaml(&yaml);
+        for (directive, line) in &directives {
+            source.config.read_directive(directive, *line);
+        }
         let title = source.config.get("title").map(str::to_string);
         source.title = title.filter(|title| !title.is_empty());
         source
@@ -281,7 +285,9 @@ impl<'a> Cursor<'a> {
                 ';' if !is_quoted => {
                     let is_name = name
                         .take()
-                        .and_then(|start| entity(&line[start..]).map(|(_, length)| start + length))
+                        .and_then(|start| {
+                            entity_length(&line[start..]).map(|length| start + length)
+                        })
                         .is_some_and(|end| end == at + 1);
                     return (!is_name).then_some(at);
                 }

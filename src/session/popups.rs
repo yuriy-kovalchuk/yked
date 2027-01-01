@@ -225,6 +225,9 @@ impl Session {
     /// of a moved file follow it, those of a deleted one close. The tree shows what is new.
     /// Returns whether it worked; if not, the message line says why.
     pub(super) fn run_file_request(&mut self, request: &FileRequest) -> bool {
+        if matches!(request, FileRequest::RollBack { .. }) && self.says_busy() {
+            return false;
+        }
         let root = self.project_root();
         // the open files it moves or deletes, found while they are still there
         let affected = match request {
@@ -234,8 +237,14 @@ impl Session {
             FileRequest::Create { .. } | FileRequest::Copy { .. } => Vec::new(),
             FileRequest::RollBack { change, .. } => {
                 // git works on files: the file's unsaved edits are saved first, then rolled
-                // back too
-                self.editor.save_file(&change.path, true);
+                // back too; those of a file that a link points to are not the link's
+                let is_link = change
+                    .path
+                    .symlink_metadata()
+                    .is_ok_and(|it| it.is_symlink());
+                if !is_link {
+                    self.editor.save_file(&change.path, true);
+                }
                 Vec::new()
             }
         };

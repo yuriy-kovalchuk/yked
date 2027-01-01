@@ -123,6 +123,41 @@ fn around_itself(rect: Rect) -> Vec<Point> {
     ]
 }
 
+/// What the search for a way has found so far. It is kept from link to link, as most of them
+/// reach only a small part of the grid. A state is a crossing and whether the way there went
+/// down.
+struct Reached {
+    costs: Vec<u32>,
+    before: Vec<usize>,
+    /// The states with a cost.
+    states: Vec<usize>,
+}
+
+impl Reached {
+    fn new(crossings: usize) -> Self {
+        Self {
+            costs: vec![u32::MAX; 2 * crossings],
+            before: vec![usize::MAX; 2 * crossings],
+            states: Vec::new(),
+        }
+    }
+
+    fn set(&mut self, state: usize, cost: u32, before: usize) {
+        if self.costs[state] == u32::MAX {
+            self.states.push(state);
+        }
+        self.costs[state] = cost;
+        self.before[state] = before;
+    }
+
+    fn clear(&mut self) {
+        for state in self.states.drain(..) {
+            self.costs[state] = u32::MAX;
+            self.before[state] = usize::MAX;
+        }
+    }
+}
+
 /// The lines links can go along, and what stands on them between each two crossings.
 struct Streets {
     xs: Vec<f32>,
@@ -131,6 +166,7 @@ struct Streets {
     blocked: [Vec<Vec<Target>>; 2],
     /// How many links go there.
     used: [Vec<u32>; 2],
+    reached: Reached,
     steps: usize,
 }
 
@@ -150,6 +186,7 @@ impl Streets {
         let mut streets = Self {
             blocked: [vec![Vec::new(); count], vec![Vec::new(); count]],
             used: [vec![0; count], vec![0; count]],
+            reached: Reached::new(count),
             steps: 0,
             xs,
             ys,
@@ -213,12 +250,10 @@ impl Streets {
             let at = place(at);
             ((at.x - end.x).abs() + (at.y - end.y).abs()) as u32
         };
-        // a state is a crossing and whether the way there went down
-        let mut costs = vec![u32::MAX; 2 * count];
-        let mut before = vec![usize::MAX; 2 * count];
+        self.reached.clear();
         let mut next = BinaryHeap::new();
         for state in [2 * start, 2 * start + 1] {
-            costs[state] = 0;
+            self.reached.set(state, 0, usize::MAX);
             next.push(Reverse((left(start), 0, state)));
         }
         let mut found = None;
@@ -228,7 +263,7 @@ impl Streets {
                 found = Some(state);
                 break;
             }
-            if cost > costs[state] {
+            if cost > self.reached.costs[state] {
                 continue;
             }
             self.steps += 1;
@@ -240,10 +275,9 @@ impl Streets {
                 (at >= width).then(|| (at - width, 1, at - width)),
             ];
             for (to, is_down, street) in ways.into_iter().flatten() {
-                if !self.blocked[is_down][street]
-                    .iter()
-                    .all(|&target| allowed(target))
-                {
+                let state_there = 2 * to + is_down;
+                // no street makes the way there shorter than the one here
+                if self.reached.costs[state_there] <= cost {
                     continue;
                 }
                 let (a, b) = (place(at), place(to));
@@ -253,18 +287,17 @@ impl Streets {
                 let shared = used.saturating_mul(length.saturating_add(12));
                 let steps = [length, bend, shared];
                 let cost = steps.into_iter().fold(cost, u32::saturating_add);
-                let state_there = 2 * to + is_down;
-                if cost < costs[state_there] {
-                    costs[state_there] = cost;
-                    before[state_there] = state;
+                let on_it = &self.blocked[is_down][street];
+                if cost < self.reached.costs[state_there] && on_it.iter().all(|&on| allowed(on)) {
+                    self.reached.set(state_there, cost, state);
                     next.push(Reverse((cost.saturating_add(left(to)), cost, state_there)));
                 }
             }
         }
         let mut state = found?;
         let mut way = vec![state / 2];
-        while before[state] != usize::MAX {
-            state = before[state];
+        while self.reached.before[state] != usize::MAX {
+            state = self.reached.before[state];
             way.push(state / 2);
         }
         way.reverse();

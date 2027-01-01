@@ -63,6 +63,8 @@ impl Figure for Box<dyn Figure> {
 
 #[derive(Debug)]
 pub struct Chart<N> {
+    /// The one its own text gives it.
+    pub title: Option<String>,
     pub direction: Direction,
     pub nodes: Vec<N>,
     pub links: Vec<Link>,
@@ -73,6 +75,7 @@ pub struct Chart<N> {
 impl<N> Default for Chart<N> {
     fn default() -> Self {
         Self {
+            title: None,
             direction: Direction::default(),
             nodes: Vec::new(),
             links: Vec::new(),
@@ -82,6 +85,10 @@ impl<N> Default for Chart<N> {
 }
 
 impl<N: Figure> Diagram for Chart<N> {
+    fn title(&self) -> Option<&str> {
+        self.title.as_deref()
+    }
+
     fn draw(&self, colors: &Colors) -> Result<Drawing, Error> {
         let plan = Plan {
             direction: self.direction,
@@ -160,6 +167,10 @@ pub enum Frame {
     Box,
     /// Only a part of the group around it.
     Part,
+    /// A folder: its title is on a tab.
+    Package,
+    /// A band across the whole chart, beside the other lanes.
+    Lane,
 }
 
 /// What a link joins.

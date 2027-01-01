@@ -5,7 +5,7 @@ fn draw(text: &str, colors: &Colors) -> Result<Drawing, Error> {
     super::draw(text, colors, 0)
 }
 
-const COLORS: Colors = {
+pub const COLORS: Colors = {
     let (dark, light) = (Rgb(30, 31, 34), Rgb(220, 221, 225));
     Colors {
         background: dark,
@@ -79,6 +79,55 @@ fn a_drawing_is_well_formed_and_has_its_words() {
         (MINDMAP, &["Middle", "Bang", "lines", "Six", "Plain"]),
         (PIE, &["Pets", "Dogs [386]", "82%"]),
         (
+            REQUIREMENT,
+            &[
+                "«Requirement»",
+                "need",
+                "must",
+                "High",
+                "a/b",
+                "«satisfies»",
+            ],
+        ),
+        (
+            C4,
+            &[
+                "Bank",
+                "«person»",
+                "Customer",
+                "[SQL]",
+                "[container]",
+                "Mail, all",
+                "[HTTPS]",
+            ],
+        ),
+        (
+            USE_CASE,
+            &[
+                "Ann",
+                "«Staff»",
+                "The shop",
+                "Buy it",
+                "a.b[1]",
+                "Look here",
+                "«include»",
+            ],
+        ),
+        (SWIMLANES, &["Team one", "Ok?", "Empty", "yes"]),
+        (BLOCK, &["Wide one", "Yes", "B", "The group", "Six", "why"]),
+        (
+            ARCHITECTURE,
+            &[
+                "Cloud",
+                "Public API",
+                "Deep",
+                "lambda",
+                "My data",
+                "ec2",
+                "reads",
+            ],
+        ),
+        (
             TIMELINE,
             &["Long ago", "It began", "Later", "Three at 10:30"],
         ),
@@ -121,8 +170,31 @@ fn a_type_that_is_not_drawn_says_so() {
 fn nothing_typed_halfway_breaks_it() {
     // as it is while somebody types, and with any one char missing
     for text in [
-        FLOWCHART, SEQUENCE, CLASS, STATE, ENTITY, GANTT, GIT, MINDMAP, PIE, TIMELINE, JOURNEY,
-        QUADRANT, XY_CHART, RADAR, PACKET, KANBAN, TREEMAP, TREE_VIEW, SANKEY,
+        FLOWCHART,
+        SEQUENCE,
+        CLASS,
+        STATE,
+        ENTITY,
+        GANTT,
+        GIT,
+        MINDMAP,
+        PIE,
+        REQUIREMENT,
+        C4,
+        USE_CASE,
+        SWIMLANES,
+        BLOCK,
+        ARCHITECTURE,
+        TIMELINE,
+        JOURNEY,
+        QUADRANT,
+        XY_CHART,
+        RADAR,
+        PACKET,
+        KANBAN,
+        TREEMAP,
+        TREE_VIEW,
+        SANKEY,
     ] {
         for (at, c) in text.char_indices() {
             let _ = draw(&text[..at], &COLORS);
@@ -143,6 +215,29 @@ fn a_huge_diagram_is_refused() {
     );
 }
 
+const REQUIREMENT: &str = "requirementDiagram\ndirection LR\nrequirement need:::hot {\nid: 1.1\n\
+    text: \"*must* be **good**\"\nrisk: High\nverifymethod: test\n}\nelement \"the thing\" {\n\
+    type: word doc\ndocref: a/b\n}\n\"the thing\" - satisfies -> need\nneed <- contains - \"the thing\"\n\
+    classDef hot fill:#f96";
+const C4: &str = "C4Container\ntitle Bank\nPerson(p, \"Customer\", \"Has <br/> an account\")\n\
+    Container_Boundary(b, \"Online\") {\nContainerDb(db, \"Store\", \"SQL\", \"Keeps it\")\n\
+    SystemQueue_Ext(q, \"Mail, all\")\n}\nBiRel(p, db, \"Uses\", \"HTTPS\")\nRel_U(q, db, \"Tells\")\n\
+    UpdateElementStyle(p, $bgColor=\"red\")\nUpdateRelStyle(p, db, $lineColor=\"blue\")";
+const USE_CASE: &str = "usecase\ndirection LR\nactor Ann(\"`**Ann**`\")@{ type: hollow, business: true } <<Staff>>\n\
+    systemBoundary shop[\"The shop\"]@{ type: package }:::hot\nactor Bob\nBuy(\"Buy it\")@{ business: true }\n\
+    Pay[Pay now]\nend\njson Data@{ \"a\": { \"b\": [1, \"x\"] } }\nnote for Buy \"Look here\"\n\
+    Ann go@-- \"does, often\" ---> Buy\nBob --|> Ann\nBuy ..> : include Pay\nPay --> Data\n\
+    classDef hot stroke:#f96\nstyle go stroke:#06c";
+const SWIMLANES: &str = "swimlane LR\nsubgraph one [Team one]\na[Ask] --> b{Ok?}\nend\n\
+    subgraph Two\nc[Do it]\nend\nsubgraph Empty\nend\nb -->|yes| c\nb -->|no| a\nc --> Empty";
+const BLOCK: &str = "block\ncolumns 3\na[\"Wide one\"]:2 go<[\"Yes\"]>(right, down)\nspace b((\"B\"))\n\
+    block:in[\"The group\"]:3\ncolumns 1\nc{{Six}}\nend\na -- \"why\" --> b\nin --> a\nb <--> b\n\
+    style a fill:#f96\nclassDef hot stroke:#333\nclass in hot";
+const ARCHITECTURE: &str = "architecture\ntitle Cloud\ngroup api(cloud)[Public API]\n\
+    group deep(logos:aws-lambda)[Deep] in api\nservice db(database)[My data] in deep\n\
+    service web(aws:ec2)[Web] in api\nservice out(internet)[Out]\njunction j in api\n\
+    db{group}:R -[reads]-> L:web\nweb:T <-- B:out\nj:L -- R:web\nj:T -- R:out\ndb:R -- R:j\n\
+    align row web j";
 const TIMELINE: &str = "timeline TD\ntitle Long ago\n2000 : It began<br>here\nsection Later\n\
     2004 : One : Two\n : Three at 10:30";
 const JOURNEY: &str = "journey\ntitle My day\nsection Work\nMake tea: 5: Me\nDo it: 1: Me, Cat\n\
@@ -531,6 +626,57 @@ fn no_text_takes_long_to_read() {
         ),
         format!("gantt\n{}", many("a:1d\n", 9000)),
         format!("gantt\nA:{}1d", many("done,", 9000)),
+        format!(
+            "requirementDiagram\nelement a {{\n{}}}",
+            many("id:1\n", 9000)
+        ),
+        format!(
+            "requirementDiagram\n{}",
+            numbered(1190, |n| format!("a{}-copies->b{}\n", n % 290, n % 283))
+        ),
+        format!(
+            "C4Context\n{}",
+            many("Rel(a,b,c)\n", 1190) + &many("UpdateRelStyle(a,b,red)\n", 1400)
+        ),
+        format!(
+            "C4Context\n{}",
+            numbered(590, |n| format!(
+                "Person(a{n},b,c)\nRel(a{},a{n},d)\n",
+                n / 2
+            ))
+        ),
+        format!(
+            "usecase\n{}",
+            numbered(1190, |n| format!("a{} --> b{}\n", n % 290, n % 283))
+        ),
+        format!("usecase\na {}b", many("-- a ", 9000)),
+        format!("usecase\njson a@{{\"a\":[{}1]}}", many("1,", 20_000)),
+        format!(
+            "swimlane\n{}",
+            numbered(300, |n| format!(
+                "subgraph a{n}\nb{n}-->b{}\nend\n",
+                n * 7 % 300
+            ))
+        ),
+        format!("block\n{}", many("a-->b\n", 1190)),
+        format!(
+            "block\ncolumns 7\n{}",
+            numbered(590, |n| format!("a{n}:{}\n", n % 9 + 1))
+        ),
+        format!("block\n{}{}", many("block\n", 38), many("end\n", 38)),
+        format!(
+            "architecture\n{}",
+            numbered(590, |n| format!("service a{n}\n"))
+                + &numbered(589, |n| format!("a{n}:R--L:a{}\n", n / 2 + 1))
+        ),
+        format!(
+            "architecture\n{}",
+            numbered(38, |n| format!("group a{n} in a{}\n", n + 1)) + "group a38"
+        ),
+        format!(
+            "architecture\nservice a\nservice b\nalign row {}",
+            many("a b ", 9000)
+        ),
         format!("timeline\n{}", many("a : b\n", 8000)),
         format!("timeline\na{}", many(": b", 16_000)),
         format!("journey\n{}", numbered(6000, |n| format!("a:1:{n}\n"))),

@@ -451,6 +451,15 @@ impl Svg {
         );
     }
 
+    /// What `other` holds, drawn around 0, 0, at `at` and `factor` times as large.
+    pub fn scaled(&mut self, other: Self, at: Point, factor: f32) {
+        let _ = write!(
+            self.body,
+            r#"<g transform="translate({:.1} {:.1}) scale({factor})">{}</g>"#,
+            at.x, at.y, other.body
+        );
+    }
+
     /// The end of a line at `tip`, which comes from `from`, in `color`.
     pub fn head(&mut self, head: Head, from: Point, tip: Point, color: &str) {
         let (dx, dy) = (tip.x - from.x, tip.y - from.y);

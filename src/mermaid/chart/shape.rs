@@ -153,6 +153,9 @@ fn page(w: f32, h: f32) -> Outline {
 
 const PADDING: Size = Size::new(30.0, 22.0);
 
+/// The radius of a person's head.
+const HEAD: f32 = 16.0;
+
 fn padded(label: Size, width: f32, height: f32) -> Size {
     let width = (label.width + PADDING.width + width).max(44.0);
     Size::new(width, label.height.max(21.0) + PADDING.height + height)
@@ -196,7 +199,7 @@ fn lean(h: f32) -> f32 {
     (h * 0.6).min(18.0)
 }
 
-pub static SHAPES: [Shape; 51] = [
+pub static SHAPES: [Shape; 53] = [
     Shape {
         names: &["rect", "proc", "process", "rectangle"],
         fit: plain,
@@ -643,6 +646,46 @@ pub static SHAPES: [Shape; 51] = [
             Outline::ellipse(w, h)
                 .and(Paint::Line, line(&[(-x, -y), (x, y)]))
                 .and(Paint::Line, line(&[(-x, y), (x, -y)]))
+        },
+    },
+    Shape {
+        names: &["business-ellipse"],
+        fit: |label| Size::new(label.width * 1.25 + 54.0, label.height * 1.3 + 22.0),
+        outline: |w, h| {
+            // across its right end
+            let slash = line(&[(w * 0.6, h * 0.8), (w * 0.85, -h * 0.527)]);
+            Outline::ellipse(w, h).and(Paint::Line, slash)
+        },
+    },
+    Shape {
+        // a body with a head over it
+        names: &["person"],
+        fit: |label| padded(label, 0.0, 2.0 * HEAD),
+        outline: |w, h| {
+            let top = HEAD - h;
+            let (across, down) = (2.0 * w - 20.0, h - top - 20.0);
+            let body = format!(
+                "M{:.1} {top:.1}h{across:.1}a10 10 0 0 1 10 10v{down:.1}a10 10 0 0 1 -10 10\
+                 h-{across:.1}a10 10 0 0 1 -10 -10v-{down:.1}a10 10 0 0 1 10 -10z",
+                10.0 - w,
+            );
+            let head = format!(
+                "M-{HEAD} {top:.1}a{HEAD} {HEAD} 0 1 1 {0} 0a{HEAD} {HEAD} 0 1 1 -{0} 0z",
+                2.0 * HEAD,
+            );
+            let corners = [
+                (-w, top),
+                (-HEAD, top),
+                (-HEAD, -h),
+                (HEAD, -h),
+                (HEAD, top),
+                (w, top),
+                (w, h),
+                (-w, h),
+            ];
+            Outline::curved(&corners, body)
+                .and(Paint::Filled, head)
+                .shifted(HEAD)
         },
     },
     Shape {

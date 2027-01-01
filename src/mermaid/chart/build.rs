@@ -7,6 +7,7 @@ use super::styles::Styles;
 use super::{Chart, Direction, Figure, Group, Link, MAX_DEPTH, MAX_LINKS, MAX_NODES, Target};
 use crate::mermaid::Error;
 use crate::mermaid::label::Label;
+use crate::mermaid::source::Cursor;
 use crate::mermaid::svg::Style;
 
 /// What is known of a box while the text is read.
@@ -29,6 +30,7 @@ struct Item<T> {
 }
 
 pub struct Builder<T> {
+    pub title: Option<String>,
     pub styles: Styles,
     direction: Direction,
     items: Vec<Item<T>>,
@@ -45,6 +47,7 @@ pub struct Builder<T> {
 impl<T: Draft> Builder<T> {
     pub fn new() -> Self {
         Self {
+            title: None,
             styles: Styles::default(),
             direction: Direction::default(),
             items: Vec::new(),
@@ -55,6 +58,19 @@ impl<T: Draft> Builder<T> {
             group_named: HashMap::new(),
             open: Vec::new(),
         }
+    }
+
+    /// Reads a statement that most charts have: which way it goes, how things look, and the texts
+    /// for who can't see it. Whether one came next.
+    pub fn reads_common(&mut self, cursor: &mut Cursor) -> bool {
+        match cursor.keyword(&["direction", "classDef", "class", "style"]) {
+            Some("direction") => self.turn(cursor.directive()),
+            Some("classDef") => self.styles.define(cursor.directive()),
+            Some("class") => self.styles.classify(cursor.directive()),
+            Some(_) => self.styles.style(cursor.directive()),
+            None => return cursor.skips_description(),
+        }
+        true
     }
 
     /// The box called `id`. It is in the first group that names it.
@@ -123,6 +139,10 @@ impl<T: Draft> Builder<T> {
         self.open.last().copied()
     }
 
+    pub fn group_named(&self, id: &str) -> Option<usize> {
+        self.group_named.get(id).copied()
+    }
+
     pub fn group(&mut self, group: usize) -> &mut Group {
         &mut self.groups[group]
     }
@@ -155,6 +175,7 @@ impl<T: Draft> Builder<T> {
 
     pub fn finish(mut self) -> Chart<T::Node> {
         let mut chart = Chart {
+            title: self.title,
             direction: self.direction,
             ..Chart::default()
         };

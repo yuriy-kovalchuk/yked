@@ -12,7 +12,8 @@ const SWEEPS: usize = 12;
 /// The vertices of each rank from left to right.
 pub type Ranks = Vec<Vec<usize>>;
 
-pub fn order(vertices: &[Vertex], chains: &[Chain], groups: usize) -> Ranks {
+/// Of `lanes`, which are groups, each stays right of the one before it.
+pub fn order(vertices: &[Vertex], chains: &[Chain], groups: usize, lanes: &[usize]) -> Ranks {
     let mut near: [Vec<Vec<usize>>; 2] = [vec![Vec::new(); vertices.len()], Vec::new()];
     near[1] = near[0].clone();
     let [above, below] = &mut near;
@@ -28,6 +29,7 @@ pub fn order(vertices: &[Vertex], chains: &[Chain], groups: usize) -> Ranks {
         below,
         place: vec![0.0; vertices.len()],
         group_place: vec![0.0; groups],
+        lanes,
     };
     let mut ranks = state.first();
     let mut best = ranks.clone();
@@ -55,6 +57,7 @@ struct State<'a> {
     /// Each vertex's place in its rank, counted from the rank's middle so ranks compare.
     place: Vec<f32>,
     group_place: Vec<f32>,
+    lanes: &'a [usize],
 }
 
 impl State<'_> {
@@ -171,6 +174,11 @@ impl State<'_> {
         }
         for (place, (sum, count)) in self.group_place.iter_mut().zip(sums) {
             *place = sum / count.max(1) as f32;
+        }
+        let mut places: Vec<f32> = self.lanes.iter().map(|&l| self.group_place[l]).collect();
+        places.sort_by(f32::total_cmp);
+        for (&lane, place) in self.lanes.iter().zip(places) {
+            self.group_place[lane] = place;
         }
     }
 

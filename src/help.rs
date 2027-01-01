@@ -1363,8 +1363,9 @@ pub const SECTIONS: &[Section] = &[
             "(Ctrl+H, Ctrl+W ...), H / L and every <Space> key work here too, as in the text.",
             "An .svg file's <Tab> shows the drawing instead of the markup, which stays as it was.",
             "Where the terminal shows images, a ```mermaid block is drawn: flowcharts, sequence,",
-            "class, state, ER and Gantt diagrams, git graphs, mindmaps, timelines, journeys, kanban",
-            "boards, tree views, and the charts (pie, XY, quadrant, radar, Sankey, treemap, packet).",
+            "class, state, ER, use case, requirement, C4, architecture, block and Gantt diagrams,",
+            "swimlanes, git graphs, mindmaps, timelines, journeys, kanban boards, tree views, and",
+            "the charts (pie, XY, quadrant, radar, Sankey, treemap, packet).",
             "y on the drawing copies its text. Other diagrams stay code.",
         ],
         entries: &[

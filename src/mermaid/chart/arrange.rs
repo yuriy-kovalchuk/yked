@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 
-use super::{Direction, Plan, Target};
+use super::{Direction, Frame, Plan, Target};
 use crate::mermaid::geometry::{Point, Rect, Size};
 use crate::mermaid::label::Label;
 use crate::mermaid::layered::{self, Edge, End, Extent, Graph};
@@ -57,6 +57,9 @@ pub fn arrange(chart: &Plan) -> Option<Scene> {
 /// Whether a group is arranged by itself: it holds nothing, or no link goes in or out of it and
 /// it names a direction or leads to itself, which only a box can.
 fn is_apart(chart: &Plan, group: usize) -> bool {
+    if chart.groups[group].frame == Frame::Lane {
+        return false;
+    }
     let is_in = |target| chart.around(target).any(|around| around == group);
     let is_empty = !(0..chart.nodes.len()).any(|node| is_in(Target::Node(node)))
         && !(0..chart.groups.len()).any(|inner| is_in(Target::Group(inner)));
@@ -109,11 +112,13 @@ impl Arranger<'_> {
                     .parent
                     .and_then(|p| groups.iter().position(|&g| g == p)),
                 padding: self.padding(index, direction),
-                min_width: if direction.is_sideways() {
+                // a lane's title runs along its start, whichever way that is
+                min_width: if direction.is_sideways() && group.frame != Frame::Lane {
                     0.0
                 } else {
                     group.title.size.width + 2.0 * PADDING
                 },
+                is_lane: group.frame == Frame::Lane,
             });
             groups.push(index);
         }
@@ -237,6 +242,12 @@ impl Arranger<'_> {
             top,
             bottom,
         };
+        if self.chart.groups[group].frame == Frame::Lane {
+            return match direction {
+                Direction::Down | Direction::Right => extent(PADDING, PADDING, top, PADDING),
+                Direction::Up | Direction::Left => extent(PADDING, PADDING, PADDING, top),
+            };
+        }
         // sideways, nothing but its contents makes a group as wide as its title
         let is_in = |target| self.chart.around(target).any(|around| around == group);
         let widest = (0..self.chart.nodes.len())

@@ -61,6 +61,9 @@ pub struct Group {
     /// The room between its edge and what is in it.
     pub padding: Extent,
     pub min_width: f32,
+    /// Whether it goes through all ranks, in the order of [`Graph::groups`] with the others that
+    /// do. Such a one can be empty.
+    pub is_lane: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -124,10 +127,14 @@ pub fn layout(graph: &Graph) -> Option<Layout> {
     let paths: Vec<Vec<usize>> = (0..graph.groups.len()).map(|g| path(graph, g)).collect();
     let ranking = rank::ranks(graph, &paths);
     let (vertices, chains, spans) = vertices_of(graph, &paths, &ranking)?;
-    let order = order::order(&vertices, &chains, graph.groups.len());
+    let lanes: Vec<usize> = (0..graph.groups.len())
+        .filter(|&group| graph.groups[group].is_lane)
+        .collect();
+    let order = order::order(&vertices, &chains, graph.groups.len(), &lanes);
     let (xs, borders) = place::place(graph, &vertices, &chains, &order);
     let rows = Rows::of(graph, &vertices, &spans);
-    let groups = group_boxes(graph, &borders, &spans, &rows);
+    let mut groups = group_boxes(graph, &borders, &spans, &rows);
+    join(&mut groups, &lanes);
     let nodes: Vec<Point> = (0..graph.nodes.len())
         .map(|node| Point::new(xs[node], rows.middle[vertices[node].rank]))
         .collect();
@@ -170,6 +177,12 @@ fn vertices_of(
         for &group in &vertex.groups {
             let (first, last) = spans[group].unwrap_or((vertex.rank, vertex.rank));
             spans[group] = Some((first.min(vertex.rank), last.max(vertex.rank)));
+        }
+    }
+    let last = vertices.iter().map(|vertex| vertex.rank).max().unwrap_or(0);
+    for (span, group) in spans.iter_mut().zip(&graph.groups) {
+        if group.is_lane {
+            *span = Some((0, last));
         }
     }
     let covers = |group: usize, rank: usize| {
@@ -312,6 +325,27 @@ fn group_boxes(graph: &Graph, borders: &[(f32, f32)], spans: &Spans, rows: &Rows
         }
     }
     boxes
+}
+
+/// Makes lanes that stand beside each other meet, and all of them as long as the longest.
+fn join(boxes: &mut [Rect], lanes: &[usize]) {
+    let top = lanes
+        .iter()
+        .map(|&lane| boxes[lane].y)
+        .fold(f32::MAX, f32::min);
+    let bottom = lanes
+        .iter()
+        .map(|&lane| boxes[lane].bottom())
+        .fold(f32::MIN, f32::max);
+    for &lane in lanes {
+        (boxes[lane].y, boxes[lane].height) = (top, bottom - top);
+    }
+    for pair in lanes.windows(2) {
+        let middle = (boxes[pair[0]].right() + boxes[pair[1]].x) / 2.0;
+        boxes[pair[0]].width = middle - boxes[pair[0]].x;
+        boxes[pair[1]].width += boxes[pair[1]].x - middle;
+        boxes[pair[1]].x = middle;
+    }
 }
 
 fn routes(vertices: &[Vertex], chains: &[Chain], xs: &[f32], rows: &Rows) -> Vec<Route> {

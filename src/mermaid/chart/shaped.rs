@@ -21,6 +21,8 @@ pub enum Ground {
     #[default]
     Node,
     Note,
+    /// What is not part of what is shown, only joined to it.
+    Outside,
 }
 
 impl Ground {
@@ -28,6 +30,7 @@ impl Ground {
         match self {
             Self::Node => Style::filled(colors.node, colors.node_line),
             Self::Note => Style::filled(colors.note, colors.note_line),
+            Self::Outside => Style::filled(colors.group, colors.group_line),
         }
     }
 }

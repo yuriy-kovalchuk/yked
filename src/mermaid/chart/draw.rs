@@ -1,7 +1,7 @@
 //! Drawing an arranged chart.
 
 use super::arrange::{Scene, arrange};
-use super::{Frame, Group, Plan, Target, line};
+use super::{Direction, Frame, Group, Plan, Target, line};
 use crate::mermaid::geometry::{Point, Rect, Size};
 use crate::mermaid::svg::{Colors, Style, Svg};
 use crate::mermaid::{Drawing, Error};
@@ -23,7 +23,7 @@ pub fn draw(plan: &Plan, colors: &Colors) -> Result<Drawing, Error> {
         bounds = texts.into_iter().flatten().fold(bounds, Rect::with);
     }
     for &(group, rect) in &scene.groups {
-        draw_title(&mut svg, &plan.groups[group], rect, colors);
+        draw_title(&mut svg, &plan.groups[group], rect, plan.direction, colors);
     }
     for (link, way) in &scene.links {
         if let Some(at) = way.label {
@@ -42,24 +42,57 @@ fn draw_group(svg: &mut Svg, group: &Group, rect: Rect, colors: &Colors) {
         base = base.dashed("5 4");
     }
     let style = base.with(&group.style);
-    svg.rect(rect, 4.0, &style);
+    match group.frame {
+        Frame::Box | Frame::Part => svg.rect(rect, 4.0, &style),
+        Frame::Lane => svg.rect(rect, 0.0, &style),
+        Frame::Package => {
+            let tab = tab(group, rect);
+            let body = Rect::new(
+                rect.x,
+                tab.bottom(),
+                rect.width,
+                rect.bottom() - tab.bottom(),
+            );
+            svg.rect(body, 0.0, &style);
+            svg.rect(tab, 0.0, &style);
+        }
+    }
+}
+
+/// Where a package's title stands.
+fn tab(group: &Group, rect: Rect) -> Rect {
+    let title = group.title.size;
+    Rect::new(
+        rect.x,
+        rect.y,
+        (title.width + 20.0).min(rect.width),
+        title.height + 8.0,
+    )
 }
 
 /// A group's title, over the lines that go in through it.
-fn draw_title(svg: &mut Svg, group: &Group, rect: Rect, colors: &Colors) {
+fn draw_title(svg: &mut Svg, group: &Group, rect: Rect, direction: Direction, colors: &Colors) {
     if group.title.is_empty() {
         return;
     }
-    let at = Point::new(
-        rect.center().x,
-        rect.y + 8.0 + group.title.size.height / 2.0,
-    );
+    let color = group.style.text_color(colors);
+    let inwards = 8.0 + group.title.size.height / 2.0;
+    let at = match group.frame {
+        Frame::Package => return svg.label(&group.title, tab(group, rect).center(), &color),
+        Frame::Lane if direction.is_sideways() => {
+            let at = Point::new(rect.x + inwards, rect.center().y);
+            let mut text = Svg::default();
+            text.label(&group.title, at, &color);
+            return svg.turned(text, at, -90.0);
+        }
+        _ => Point::new(rect.center().x, rect.y + inwards),
+    };
     let back = Style {
         fill: group.style.fill.clone().or(Some(colors.group.to_string())),
         ..Style::default()
     };
     svg.rect(Rect::around(at, group.title.size), 0.0, &back);
-    svg.label(&group.title, at, &group.style.text_color(colors));
+    svg.label(&group.title, at, &color);
 }
 
 /// The corners of what a link leads to.

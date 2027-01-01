@@ -22,6 +22,7 @@ fn graph(edges: &[(usize, usize)], groups: &[Option<usize>]) -> Graph {
             bottom: 10.0,
         },
         min_width: 0.0,
+        is_lane: false,
     };
     Graph {
         nodes: groups.iter().map(node).collect(),

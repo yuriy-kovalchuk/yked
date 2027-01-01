@@ -5,6 +5,9 @@
 //! every type that is made of them. What is drawn means what Mermaid's own picture does, without
 //! being the same to the pixel.
 
+mod architecture;
+mod block;
+mod c4;
 mod chart;
 mod class;
 mod config;
@@ -25,14 +28,17 @@ mod palette;
 mod pie;
 mod quadrant;
 mod radar;
+mod requirement;
 mod sankey;
 mod sequence;
 mod source;
 mod state;
 mod svg;
+mod swimlanes;
 mod timeline;
 mod tree_view;
 mod treemap;
+mod use_case;
 mod xy_chart;
 
 use source::Source;
@@ -95,6 +101,11 @@ pub fn draw(text: &str, colors: &Colors, now: i64) -> Result<Drawing, Error> {
 /// The diagram `source` holds, of the type its first word names. A new type is added here.
 fn read(source: &Source) -> Result<Box<dyn Diagram>, Error> {
     Ok(match source.kind.as_str() {
+        "architecture" | "architecture-beta" => Box::new(architecture::read(source)?),
+        "block" | "block-beta" => Box::new(block::read(source)?),
+        "C4Context" | "C4Container" | "C4Component" | "C4Dynamic" | "C4Deployment" => {
+            Box::new(c4::read(source)?)
+        }
         "flowchart" | "graph" | "flowchart-elk" => Box::new(flowchart::read(source)?),
         "classDiagram" | "classDiagram-v2" => Box::new(class::read(source)?),
         "stateDiagram" | "stateDiagram-v2" => Box::new(state::read(source)?),
@@ -108,11 +119,14 @@ fn read(source: &Source) -> Result<Box<dyn Diagram>, Error> {
         "pie" => Box::new(pie::read(source)?),
         "quadrantChart" => Box::new(quadrant::read(source)?),
         "radar" | "radar-beta" => Box::new(radar::read(source)?),
+        "requirementDiagram" | "requirement" => Box::new(requirement::read(source)?),
         "sankey" | "sankey-beta" => Box::new(sankey::read(source)?),
         "sequenceDiagram" => Box::new(sequence::read(source)?),
+        "swimlane" | "swimlane-beta" => Box::new(swimlanes::read(source)?),
         "timeline" => Box::new(timeline::read(source)?),
         "treeView" | "treeView-beta" => Box::new(tree_view::read(source)?),
         "treemap" | "treemap-beta" => Box::new(treemap::read(source)?),
+        "usecase" | "usecase-beta" => Box::new(use_case::read(source)?),
         "xychart" | "xychart-beta" => Box::new(xy_chart::read(source)?),
         _ => return Err(Error::Unsupported),
     })

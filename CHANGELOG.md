@@ -7,6 +7,8 @@ refuses a tag with no section or an empty one rather than publishing notes nobod
 
 ## [Unreleased]
 
+## [0.1.0-alpha.6] - 2027-01-01
+
 ### Added
 
 - **Command palette** (`Ctrl+P`, `Ctrl+Shift+P` where the terminal passes it on, or `<Space>sC`):
@@ -459,7 +461,8 @@ executable and put it on your `PATH`. Check it against `SHA256SUMS`, or its `.si
 bundle with `cosign verify-blob`. On macOS the binary is not notarized yet: after downloading
 it with a browser, run `xattr -d com.apple.quarantine yked-aarch64-apple-darwin-*` once.
 
-[Unreleased]: https://github.com/yuriy-kovalchuk/yked/compare/v0.1.0-alpha.5...HEAD
+[Unreleased]: https://github.com/yuriy-kovalchuk/yked/compare/v0.1.0-alpha.6...HEAD
+[0.1.0-alpha.6]: https://github.com/yuriy-kovalchuk/yked/releases/tag/v0.1.0-alpha.6
 [0.1.0-alpha.5]: https://github.com/yuriy-kovalchuk/yked/releases/tag/v0.1.0-alpha.5
 [0.1.0-alpha.4]: https://github.com/yuriy-kovalchuk/yked/releases/tag/v0.1.0-alpha.4
 [0.1.0-alpha.3]: https://github.com/yuriy-kovalchuk/yked/releases/tag/v0.1.0-alpha.3

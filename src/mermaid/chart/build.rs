@@ -3,6 +3,7 @@
 
 use std::collections::HashMap;
 
+use super::grid::{Grid, Place};
 use super::styles::Styles;
 use super::{Chart, Direction, Figure, Group, Link, MAX_DEPTH, MAX_LINKS, MAX_NODES, Target};
 use crate::mermaid::Error;
@@ -32,6 +33,7 @@ struct Item<T> {
 pub struct Builder<T> {
     pub title: Option<String>,
     pub styles: Styles,
+    pub grid: Option<Grid>,
     direction: Direction,
     items: Vec<Item<T>>,
     item_named: HashMap<String, usize>,
@@ -49,6 +51,7 @@ impl<T: Draft> Builder<T> {
         Self {
             title: None,
             styles: Styles::default(),
+            grid: None,
             direction: Direction::default(),
             items: Vec::new(),
             item_named: HashMap::new(),
@@ -180,6 +183,11 @@ impl<T: Draft> Builder<T> {
             ..Chart::default()
         };
         let mut targets = Vec::new();
+        // a layout by name needs the names after the boxes are made
+        let ids: Vec<String> = match &self.grid {
+            Some(_) => self.items.iter().map(|item| item.id.clone()).collect(),
+            None => Vec::new(),
+        };
         for item in self.items {
             if let Some(&group) = self.group_named.get(&item.id) {
                 if let Some(title) = item.draft.title() {
@@ -204,6 +212,17 @@ impl<T: Draft> Builder<T> {
         for link in &mut self.links {
             (link.from, link.to) = (target(link.from), target(link.to));
         }
+        if let Some(grid) = &mut self.grid {
+            for (&target, id) in targets.iter().zip(&ids) {
+                if matches!(target, Target::Node(_)) {
+                    grid.place(target, id, Place::default());
+                }
+            }
+            for (index, id) in self.group_ids.iter().enumerate() {
+                grid.place(Target::Group(index), id, Place::default());
+            }
+        }
+        chart.grid = self.grid;
         chart.links = self.links;
         chart.groups = self.groups;
         chart

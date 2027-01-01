@@ -30,7 +30,8 @@ pub struct Way {
 }
 
 impl Scene {
-    fn take_in(&mut self, inner: Scene, at: Point) {
+    /// Takes in `inner` with its corner at `at`.
+    pub fn take_in(&mut self, inner: Scene, at: Point) {
         let moved = |(index, rect): (usize, Rect)| (index, rect.moved(at.x, at.y));
         self.nodes.extend(inner.nodes.into_iter().map(moved));
         self.groups.extend(inner.groups.into_iter().map(moved));
@@ -45,6 +46,9 @@ impl Scene {
 
 /// Arranges all of `chart`; `None` when it is too large.
 pub fn arrange(chart: &Plan) -> Option<Scene> {
+    if let Some(grid) = chart.grid {
+        return Some(grid.arrange(chart));
+    }
     let arranger = Arranger {
         chart,
         is_apart: (0..chart.groups.len())
@@ -394,7 +398,7 @@ fn curve(points: &[Point]) -> impl Iterator<Item = Point> + '_ {
 }
 
 /// A Bézier curve as a line of short steps.
-fn cubic(points: [Point; 4]) -> impl Iterator<Item = Point> {
+pub fn cubic(points: [Point; 4]) -> impl Iterator<Item = Point> {
     let is_straight = points[0] == points[1] && points[2] == points[3];
     let steps = if is_straight { 1 } else { 14 };
     (0..=steps).map(move |step| {

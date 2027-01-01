@@ -18,6 +18,8 @@ pub struct Source {
     pub config: Config,
     /// The time it is drawn at, in milliseconds since 1970.
     pub now: i64,
+    /// How many diagrams it is in.
+    pub depth: usize,
 }
 
 impl Source {

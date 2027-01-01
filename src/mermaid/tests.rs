@@ -187,6 +187,30 @@ fn a_drawing_is_well_formed_and_has_its_words() {
                 "Calls", "Ann", "Bob", "why", "Hello", "ask(1)", "«2»", "[ok]", "no",
             ],
         ),
+        (AGENTS, &["Team", "Ask", "Look up", "Guide", "The API"]),
+        (
+            JSON,
+            &[
+                "Manifest", "$", "checkout", "ports", "[2]", "ports[1]", "null", "{2}",
+            ],
+        ),
+        (
+            YAML,
+            &[
+                "deploy",
+                "push",
+                "main",
+                "steps[0]",
+                "depth",
+                "make make test",
+            ],
+        ),
+        (
+            INSIDE,
+            &["Checkout", "Cart", "Calls", "Ann", "Hello", "Done"],
+        ),
+        (GRID, &["A", "first", "B", "Group", "C", "D", "over"]),
+        (GRID_MAP, &["Services", "Api", "Worker", "Free"]),
         (
             TIMELINE,
             &["Long ago", "It began", "Later", "Three at 10:30"],
@@ -252,6 +276,12 @@ fn nothing_typed_halfway_breaks_it() {
         WARDLEY,
         EVENTS,
         ZENUML,
+        AGENTS,
+        JSON,
+        YAML,
+        INSIDE,
+        GRID,
+        GRID_MAP,
         TIMELINE,
         JOURNEY,
         QUADRANT,
@@ -324,6 +354,21 @@ const EVENTS: &str = "eventmodeling\ntf 01 ui Cart\ntf 02 cmd AddItem { descript
     data Added01 {\n  price: 20.4\n}";
 const ZENUML: &str = "zenuml\ntitle Calls\n@Actor Ann\nB as Bob\n// **why**\nAnn->B: Hello\nr = B.ask(1) {\n\
     new C(2)\nif(ok) {\nC.go()\n} else {\nreturn no\n}\n}";
+const AGENTS: &str = "agentflow LR\nflow team[\"Team\"]\nask[\"Ask\"]@{ shape: input, value: \"x\" }\n\
+    ask --> tool[\"Look up\"]@{ shape: tool }\nend\nglobal\ndoc[\"Guide\"]@{ shape: refdoc }\nend\n\
+    connector api[\"The API\"]\ntool -.- doc";
+const JSON: &str = "---\ntitle: Manifest\n---\njson\ndirection LR\nclassDef hot fill:#fef3c7\n\
+    deep.er@{ view: collapsed }\n{\"name\": \"checkout\", \"ports\": [80, {\"to\": null}], \"deep\": {\"er\": {\"x\": 1, \"y\": 2}}}\n\
+    class ports[1],deep hot";
+const YAML: &str = "yaml\ndirection LR\n\nname: deploy\non:\n  push: [main, dev]\nsteps:\n  - uses: checkout\n\
+    \x20   with: {depth: 0}\n  - run: |\n      make\n      make test";
+const INSIDE: &str = "stateDiagram\n[*] --> out\nmermaid out[\"Checkout\"] {\nflowchart LR\nCart --> in\n\
+    mermaid in[\"Calls\"] {\nsequenceDiagram\nAnn->>Bob: Hello\n}\n}\nout --> [*] : Done";
+const GRID: &str = "---\nconfig:\n  layout: grid\n  grid:\n    rowGap: 40\n    placements:\n      A: { row: 1, column: 1 }\n\
+    \x20     G: { row: 2, column: 2 }\n---\nflowchart\nA -->|first| B@{ row: 1, column: 3, verticalAlign: top }\n\
+    subgraph G[\"Group\"]\nC --> D\nend\nA --> D\nB --> A\nD --> D\nA -- over --> G";
+const GRID_MAP: &str = "---\nconfig:\n  layout: grid\n  grid:\n    placements:\n      s:\n        - { row: 2, column: 1 }\n\
+    \x20       - { row: 1, column: 2 }\n---\nmindmap\n  root((Services))\n    s[Api]\n    s[Worker]\n    Free";
 const TIMELINE: &str = "timeline TD\ntitle Long ago\n2000 : It began<br>here\nsection Later\n\
     2004 : One : Two\n : Three at 10:30";
 const JOURNEY: &str = "journey\ntitle My day\nsection Work\nMake tea: 5: Me\nDo it: 1: Me, Cat\n\
@@ -785,6 +830,39 @@ fn no_text_takes_long_to_read() {
         ),
         format!("zenuml\n{}{}", many("A.a() {\n", 38), many("}", 38)),
         format!("zenuml\n{}", many("x = A.b(c)\n", 1990)),
+        format!("json\n[{}1]", many("[1,{\"a\":1}],", 190)),
+        format!("yaml\n{}", many("- a: [1, 2]\n", 290)),
+        format!("yaml\n{}", many("a\n", 20_000)),
+        format!("yaml\na: [{}", many("\n'", 20_000)),
+        format!(
+            "graph\n{}",
+            numbered(60, |n| format!(
+                "mermaid m{n} {{\ngraph\n{}}}\n",
+                "a --> b --> c --> a\n".repeat(10)
+            ))
+        ),
+        format!(
+            "graph\n{}{}",
+            numbered(4, |n| format!("mermaid m{n} {{\ngraph\n")),
+            numbered(290, |n| format!("a{n} --> a{}\n", n / 2)) + &many("}\n", 4)
+        ),
+        format!(
+            "---\nconfig:\n  layout: grid\n---\ngraph\n{}",
+            numbered(590, |n| format!("a{n} --> a{}\n", n * 7 % 590))
+        ),
+        format!(
+            "---\nconfig:\n  layout: grid\n---\ngraph\n{}{}",
+            numbered(39, |n| format!("subgraph g{n}\na{n}\n")),
+            many("end\n", 39) + &numbered(200, |n| format!("a{} --> a{}\n", n % 39, n * 7 % 39))
+        ),
+        format!(
+            "---\nconfig:\n  layout: grid\n---\ngraph\n{}",
+            numbered(300, |n| format!("a{n}@{{ row: 1 }} --> a{}\n", n * 7 % 300))
+        ),
+        format!(
+            "---\nconfig:\n  layout: grid\n---\ngraph\n{}",
+            many("a -->|x| b\n", 1190)
+        ),
         format!("timeline\n{}", many("a : b\n", 8000)),
         format!("timeline\na{}", many(": b", 16_000)),
         format!("journey\n{}", numbered(6000, |n| format!("a:1:{n}\n"))),
@@ -925,4 +1003,16 @@ fn tags_side_by_side_do_not_meet() {
     let text = format!("gitGraph\ncommit id:\"A\" tag:\"{tag}\"\ncommit id:\"B\" tag:\"{tag}\"");
     let wide = label::text_width(&tag, false);
     assert!(draw(&text, &COLORS).unwrap().width > 2.0 * wide);
+}
+
+#[test]
+fn the_names_under_a_sequence_diagram_can_be_left_out() {
+    let text = |is_on: bool| {
+        format!(
+            "---\nconfig:\n  sequence:\n    mirrorActors: {is_on}\n---\nsequenceDiagram\nAnn->>Bob: Hi"
+        )
+    };
+    let count = |svg: &str| words(svg).iter().filter(|word| *word == "Ann").count();
+    assert_eq!(count(&svg(&text(true))), 2);
+    assert_eq!(count(&svg(&text(false))), 1);
 }

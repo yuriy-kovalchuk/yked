@@ -32,15 +32,24 @@ impl Config {
         number.is_finite().then_some(number)
     }
 
+    /// The settings whose path starts with `prefix`, by the rest of it.
+    pub fn under<'a>(&'a self, prefix: &'a str) -> impl Iterator<Item = (&'a str, &'a str)> {
+        let all = self.values.iter();
+        all.filter_map(move |(path, value)| Some((path.strip_prefix(prefix)?, value.as_str())))
+    }
+
     /// Keeps `value`, whichever way the settings were written: what is under `config` or `init`
     /// is no different from what is beside it.
     fn set(&mut self, path: &[&str], value: &str) {
-        let path = match path {
-            ["config" | "init" | "initialize", rest @ ..] => rest,
-            path => path,
-        };
         let value = unquoted(value.trim()).to_string();
-        self.values.insert(path.join("."), value);
+        self.values.insert(joined(path), value);
+    }
+
+    /// Adds a line to a setting that is a list.
+    fn add(&mut self, path: &[&str], item: &str) {
+        let list = self.values.entry(joined(path)).or_default();
+        *list += item.trim();
+        list.push('\n');
     }
 
     /// Reads the part of YAML settings are written in: names, each deeper than what it is in.
@@ -48,6 +57,15 @@ impl Config {
         let mut open: Vec<(usize, &str)> = Vec::new();
         for line in text.lines() {
             let line = without_comment(line);
+            let text = line.trim_start();
+            if let Some(item) = text.strip_prefix("- ") {
+                // the items of a list are lines of one setting
+                let depth = line.len() - text.len();
+                open.retain(|&(other, _)| other <= depth);
+                let path: Vec<&str> = open.iter().map(|&(_, name)| name).collect();
+                self.add(&path, item);
+                continue;
+            }
             let Some((name, value)) = line.split_once(':') else {
                 continue;
             };
@@ -103,6 +121,14 @@ impl Config {
             self.set(&[open, &[name]].concat(), word);
         }
     }
+}
+
+fn joined(path: &[&str]) -> String {
+    let path = match path {
+        ["config" | "init" | "initialize", rest @ ..] => rest,
+        path => path,
+    };
+    path.join(".")
 }
 
 /// `line` up to a `#` that starts a comment: one after a space, outside quotes.

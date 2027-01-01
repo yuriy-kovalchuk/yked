@@ -12,6 +12,7 @@ mod chart;
 mod class;
 mod config;
 mod cynefin;
+mod document;
 mod entity;
 mod event_model;
 mod flowchart;
@@ -20,6 +21,7 @@ mod geometry;
 mod git_graph;
 mod ishikawa;
 mod journey;
+mod json;
 mod kanban;
 mod label;
 mod layered;
@@ -112,7 +114,9 @@ fn read(source: &Source) -> Result<Box<dyn Diagram>, Error> {
         "C4Context" | "C4Container" | "C4Component" | "C4Dynamic" | "C4Deployment" => {
             Box::new(c4::read(source)?)
         }
-        "flowchart" | "graph" | "flowchart-elk" => Box::new(flowchart::read(source)?),
+        "flowchart" | "graph" | "flowchart-elk" | "agentflow" | "agentflow-beta" => {
+            Box::new(flowchart::read(source)?)
+        }
         "classDiagram" | "classDiagram-v2" => Box::new(class::read(source)?),
         "stateDiagram" | "stateDiagram-v2" => Box::new(state::read(source)?),
         "erDiagram" => Box::new(entity::read(source)?),
@@ -122,6 +126,7 @@ fn read(source: &Source) -> Result<Box<dyn Diagram>, Error> {
         "gitGraph" => Box::new(git_graph::read(source)?),
         "ishikawa" | "ishikawa-beta" => Box::new(ishikawa::read(source)?),
         "journey" => Box::new(journey::read(source)?),
+        "json" => Box::new(document::read_json(source)?),
         "kanban" => Box::new(kanban::read(source)?),
         "mindmap" => Box::new(mindmap::read(source)?),
         "packet" | "packet-beta" => Box::new(packet::read(source)?),
@@ -143,6 +148,7 @@ fn read(source: &Source) -> Result<Box<dyn Diagram>, Error> {
         "venn" | "venn-beta" => Box::new(venn::read(source)?),
         "wardley" | "wardley-beta" => Box::new(wardley::read(source)?),
         "xychart" | "xychart-beta" => Box::new(xy_chart::read(source)?),
+        "yaml" => Box::new(document::read_yaml(source)?),
         "zenuml" => Box::new(sequence::zenuml::read(source)?),
         _ => return Err(Error::Unsupported),
     })

@@ -6,7 +6,7 @@ mod parse;
 pub use parse::read;
 
 use super::chart::shape::Shape;
-use super::chart::{Figure, Ground, Shaped};
+use super::chart::{Chart, Figure, Grid, Ground, Link, Shaped, Target};
 use super::geometry::{Point, Rect};
 use super::label::Label;
 use super::svg::{Colors, Style, Svg};
@@ -18,6 +18,7 @@ pub struct Mindmap {
     /// The root first, every other node after its parent.
     nodes: Vec<Node>,
     colors_by_depth: bool,
+    grid: Option<Grid>,
 }
 
 #[derive(Debug)]
@@ -40,6 +41,9 @@ impl Diagram for Mindmap {
                 Shaped::new(node.label.clone(), node.shape, Ground::Node, style, None)
             })
             .collect();
+        if self.grid.is_some() {
+            return self.in_grid(figures).draw(colors);
+        }
         let sizes: Vec<_> = figures.iter().map(Figure::size).collect();
         let places = layout(&self.nodes, &sizes);
         let mut svg = Svg::default();
@@ -70,6 +74,20 @@ impl Diagram for Mindmap {
 }
 
 impl Mindmap {
+    /// The same nodes as a chart, which can be laid out as a grid.
+    fn in_grid(&self, nodes: Vec<Shaped>) -> Chart<Shaped> {
+        let links = self.nodes.iter().enumerate().filter_map(|(index, node)| {
+            let (from, to) = (Target::Node(node.parent?), Target::Node(index));
+            Some(Link::new(from, to))
+        });
+        Chart {
+            links: links.collect(),
+            grid: self.grid.clone(),
+            nodes,
+            ..Chart::default()
+        }
+    }
+
     fn color_of(&self, node: &Node, colors: &Colors) -> super::Rgb {
         let number = if self.colors_by_depth {
             node.depth - 1

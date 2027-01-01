@@ -3,7 +3,7 @@
 use super::Entry;
 use crate::mermaid::Error;
 use crate::mermaid::chart::table::Table;
-use crate::mermaid::chart::{Builder, Chart, Line, Link, Target};
+use crate::mermaid::chart::{Builder, Chart, Grid, Line, Link, Target};
 use crate::mermaid::label::Label;
 use crate::mermaid::source::{Cursor, Source, unquoted};
 use crate::mermaid::svg::Head;
@@ -41,6 +41,7 @@ const RELATIONS: [&str; 7] = [
 
 pub fn read(source: &Source) -> Result<Chart<Table>, Error> {
     let mut chart = Builder::<Entry>::new();
+    chart.grid = Grid::read(&source.config)?;
     let mut cursor = source.cursor();
     loop {
         cursor.skip_to_statement();

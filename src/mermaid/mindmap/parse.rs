@@ -2,6 +2,8 @@
 
 use super::{Mindmap, Node};
 use crate::mermaid::Error;
+use crate::mermaid::chart::Target;
+use crate::mermaid::chart::grid::{Grid, Place};
 use crate::mermaid::chart::shape::Shape;
 use crate::mermaid::label::{Label, WRAP_WIDTH};
 use crate::mermaid::nesting::Nesting;
@@ -12,6 +14,7 @@ pub fn read(source: &Source) -> Result<Mindmap, Error> {
     let mut map = Mindmap {
         nodes: Vec::new(),
         colors_by_depth: source.config.get("mindmap.colorBy") == Some("depth"),
+        grid: Grid::read(&source.config)?,
     };
     let mut nesting = Nesting::default();
     let mut branches = 0;
@@ -31,7 +34,10 @@ pub fn read(source: &Source) -> Result<Mindmap, Error> {
         if depth == 1 {
             branches += 1;
         }
-        let (text, shape) = node(&mut cursor)?;
+        let (id, text, shape) = node(&mut cursor)?;
+        if let Some(grid) = &mut map.grid {
+            grid.place(Target::Node(map.nodes.len()), id, Place::default());
+        }
         map.nodes.push(Node {
             label: Label::new(text, WRAP_WIDTH),
             shape: Shape::named(shape).expect("a shape there is"),
@@ -46,8 +52,9 @@ pub fn read(source: &Source) -> Result<Mindmap, Error> {
     Ok(map)
 }
 
-/// A node's text and the name of its shape: `id[text]`, or a text alone.
-fn node<'a>(cursor: &mut Cursor<'a>) -> Result<(&'a str, &'static str), Error> {
+/// A node's name, its text and its shape's name: `id[text]`, or a text alone, which is also its
+/// name.
+fn node<'a>(cursor: &mut Cursor<'a>) -> Result<(&'a str, &'a str, &'static str), Error> {
     const BRACKETS: [(&str, &str, &str); 6] = [
         ("((", "))", "circle"),
         ("))", "((", "bang"),
@@ -63,9 +70,11 @@ fn node<'a>(cursor: &mut Cursor<'a>) -> Result<(&'a str, &'static str), Error> {
         Some((at, found))
     });
     let Some((at, &(open, close, shape))) = start else {
-        return Ok((cursor.line(), "rounded"));
+        let text = cursor.line();
+        return Ok((text, text, "rounded"));
     };
-    cursor.take(at + open.len());
+    let id = cursor.take(at).trim();
+    cursor.take(open.len());
     let here = cursor.clone();
     let text = if cursor.peek() == Some('"') {
         // it can go on over more lines
@@ -86,7 +95,7 @@ fn node<'a>(cursor: &mut Cursor<'a>) -> Result<(&'a str, &'static str), Error> {
     if !matches!(cursor.peek(), None | Some('\n')) {
         return Err(cursor.unexpected());
     }
-    Ok((unquoted(text.trim()), shape))
+    Ok((id, unquoted(text.trim()), shape))
 }
 
 #[cfg(test)]

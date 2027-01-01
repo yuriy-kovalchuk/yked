@@ -2,17 +2,20 @@
 
 use super::{Kind, State};
 use crate::mermaid::Error;
-use crate::mermaid::chart::{Builder, Chart, Frame, Line, Link, Shaped, Target};
+use crate::mermaid::chart::embedded;
+use crate::mermaid::chart::{Builder, Chart, Frame, Grid, Line, Link, Shaped, Target};
 use crate::mermaid::label::{Label, WRAP_WIDTH};
 use crate::mermaid::source::{Cursor, Source};
 use crate::mermaid::svg::Head;
 
 pub fn read(source: &Source) -> Result<Chart<Shaped>, Error> {
     let mut reader = Reader {
+        source,
         cursor: source.cursor(),
         chart: Builder::new(),
         open: Vec::new(),
     };
+    reader.chart.grid = Grid::read(&source.config)?;
     loop {
         reader.cursor.skip_to_statement();
         if reader.cursor.is_done() {
@@ -53,6 +56,7 @@ struct Open {
 }
 
 struct Reader<'a> {
+    source: &'a Source,
     cursor: Cursor<'a>,
     chart: Builder<State>,
     open: Vec<Open>,
@@ -65,6 +69,13 @@ impl<'a> Reader<'a> {
         }
         if self.cursor.rest().starts_with("--") {
             return self.next_part();
+        }
+        if let Some(written) = embedded::read(&mut self.cursor, self.source)? {
+            let state = self.chart.item(written.id);
+            let state = self.chart.draft(state);
+            state.label = Some(Label::new(&written.title, WRAP_WIDTH));
+            state.embedded = Some(written.embedded);
+            return Ok(());
         }
         match self.cursor.keyword(&KEYWORDS) {
             Some("state") => self.state_statement(),
@@ -268,6 +279,7 @@ impl<'a> Reader<'a> {
         let note = self.chart.nameless(State {
             label: Some(Label::new(text, WRAP_WIDTH)),
             kind: Kind::Note,
+            ..State::default()
         });
         let (from, to) = if is_left {
             (note, about)

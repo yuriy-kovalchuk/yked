@@ -4,6 +4,8 @@ use std::collections::HashMap;
 
 use super::Flowchart;
 use crate::mermaid::Error;
+use crate::mermaid::chart::embedded::{self, Embedded};
+use crate::mermaid::chart::grid::{Grid, Place};
 use crate::mermaid::chart::shape::Shape;
 use crate::mermaid::chart::styles::Styles;
 use crate::mermaid::chart::written::{Arrow, arrow, bracketed};
@@ -21,6 +23,8 @@ const MAX_LENGTH: usize = 30;
 
 pub fn read(source: &Source) -> Result<Flowchart, Error> {
     let mut parser = Parser {
+        source,
+        is_agentic: source.kind.starts_with("agentflow"),
         cursor: source.cursor(),
         chart: Flowchart::default(),
         nodes: Vec::new(),
@@ -32,6 +36,7 @@ pub fn read(source: &Source) -> Result<Flowchart, Error> {
         styles: Styles::default(),
         link_styles: Vec::new(),
     };
+    parser.chart.grid = Grid::read(&source.config)?;
     parser.cursor.skip_spaces();
     let first = parser.cursor.clone();
     let name = parser.cursor.take_while(|c| !c.is_whitespace() && c != ';');
@@ -50,7 +55,11 @@ struct Written {
     shape: &'static Shape,
     /// Whether it says more than its name.
     is_described: bool,
+    embedded: Option<Embedded>,
     group: Option<usize>,
+    /// Whether it is in no subgraph, whichever names it.
+    is_global: bool,
+    place: Place,
 }
 
 struct WrittenLink {
@@ -67,23 +76,44 @@ struct WrittenGroup {
     parent: Option<usize>,
     direction: Option<Direction>,
     is_collapsed: bool,
+    place: Place,
+}
+
+/// What the text is in, up to its `end`.
+enum Open {
+    /// A subgraph, and the nodes named in it.
+    Group(usize, Vec<usize>),
+    /// A place for nodes that are in no subgraph.
+    Global,
 }
 
 struct Parser<'a> {
+    source: &'a Source,
+    /// Whether it is an agentflow: a flowchart with a few words of its own.
+    is_agentic: bool,
     cursor: Cursor<'a>,
     chart: Flowchart,
     nodes: Vec<Written>,
     links: Vec<WrittenLink>,
     groups: Vec<WrittenGroup>,
     by_id: HashMap<String, usize>,
-    /// The subgraphs being read, and the nodes named in each.
-    open: Vec<(usize, Vec<usize>)>,
+    open: Vec<Open>,
     /// How much text is on the links so far.
     link_text: usize,
     styles: Styles,
     /// What `linkStyle` says; `None` for all links.
     link_styles: Vec<(Option<usize>, Style)>,
 }
+
+/// What an agentflow calls some shapes.
+const AGENTIC_SHAPES: [(&str, &str); 6] = [
+    ("task", "rounded"),
+    ("tool", "fr-rect"),
+    ("input", "lean-r"),
+    ("decision", "diam"),
+    ("refdoc", "lin-doc"),
+    ("action", "hex"),
+];
 
 impl Parser<'_> {
     fn statements(&mut self) -> Result<(), Error> {
@@ -106,13 +136,23 @@ impl Parser<'_> {
     }
 
     fn statement(&mut self) -> Result<(), Error> {
+        if let Some(written) = embedded::read(&mut self.cursor, self.source)? {
+            let node = self.named(written.id);
+            let node = &mut self.nodes[node];
+            node.text = written.title;
+            node.embedded = Some(written.embedded);
+            node.is_described = true;
+            return Ok(());
+        }
         match self.keyword() {
-            "subgraph" => self.open_group(),
+            "global" => self.open.push(Open::Global),
+            "connector" => self.chain()?,
+            "subgraph" | "flow" => self.open_group(),
             "end" => self.close_group()?,
             "direction" => {
                 let direction = Direction::named(self.cursor.directive());
-                if let Some(&(group, _)) = self.open.last() {
-                    self.groups[group].direction = direction;
+                if let Some(Open::Group(group, _)) = self.open.last() {
+                    self.groups[*group].direction = direction;
                 }
             }
             "classDef" => self.styles.define(self.cursor.directive()),
@@ -147,7 +187,9 @@ impl Parser<'_> {
             "accTitle",
             "accDescr",
         ];
-        for keyword in KEYWORDS {
+        const AGENTIC: [&str; 3] = ["flow", "global", "connector"];
+        let own = if self.is_agentic { &AGENTIC[..] } else { &[] };
+        for &keyword in KEYWORDS.iter().chain(own) {
             let after = self.cursor.rest().strip_prefix(keyword);
             let is_word = after.is_some_and(|after| {
                 after.is_empty() || after.starts_with([' ', '\t', '\n', '\r', ';', ':'])
@@ -174,24 +216,30 @@ impl Parser<'_> {
             }
             _ => (line, line),
         };
-        let parent = self.open.last().map(|&(group, _)| group);
-        self.open.push((self.groups.len(), Vec::new()));
+        let parent = match self.open.last() {
+            Some(&Open::Group(group, _)) => Some(group),
+            _ => None,
+        };
+        self.open.push(Open::Group(self.groups.len(), Vec::new()));
         self.groups.push(WrittenGroup {
             id: unquoted(id).to_string(),
             title: unquoted(title.trim()).to_string(),
             parent,
             direction: None,
             is_collapsed: false,
+            place: Place::default(),
         });
     }
 
     /// A node belongs to the first subgraph closed around a place that names it.
     fn close_group(&mut self) -> Result<(), Error> {
-        let Some((group, named)) = self.open.pop() else {
+        let Some(open) = self.open.pop() else {
             return Err(self.cursor.error("'end' without a subgraph"));
         };
-        for node in named {
-            self.nodes[node].group.get_or_insert(group);
+        if let Open::Group(group, named) = open {
+            for node in named {
+                self.nodes[node].group.get_or_insert(group);
+            }
         }
         Ok(())
     }
@@ -288,24 +336,35 @@ impl Parser<'_> {
         }
     }
 
+    /// The node called `id`, which is there from now on.
+    fn named(&mut self, id: &str) -> usize {
+        let node = *self.by_id.entry(id.to_string()).or_insert_with(|| {
+            self.nodes.push(Written {
+                text: id.to_string(),
+                id: id.to_string(),
+                shape: Shape::named("rect").expect("it is in the table"),
+                is_described: false,
+                embedded: None,
+                group: None,
+                is_global: false,
+                place: Place::default(),
+            });
+            self.nodes.len() - 1
+        });
+        match self.open.last_mut() {
+            Some(Open::Group(_, named)) => named.push(node),
+            Some(Open::Global) => self.nodes[node].is_global = true,
+            None => {}
+        }
+        node
+    }
+
     fn node(&mut self) -> Result<usize, Error> {
         let id = self.cursor.name().to_string();
         if id.is_empty() {
             return Err(self.cursor.unexpected());
         }
-        let node = *self.by_id.entry(id.clone()).or_insert_with(|| {
-            self.nodes.push(Written {
-                text: id.clone(),
-                id: id.clone(),
-                shape: Shape::named("rect").expect("it is in the table"),
-                is_described: false,
-                group: None,
-            });
-            self.nodes.len() - 1
-        });
-        if let Some((_, named)) = self.open.last_mut() {
-            named.push(node);
-        }
+        let node = self.named(&id);
         if let Some((text, shape)) = bracketed(&mut self.cursor) {
             let written = &mut self.nodes[node];
             written.text = text;
@@ -331,7 +390,13 @@ impl Parser<'_> {
         let settings = settings(text);
         if let Some(group) = self.groups.iter_mut().find(|group| group.id == id) {
             group.is_collapsed |= settings.contains(&("view".into(), "collapsed".into()));
-            return Ok(());
+            return match self.chart.grid {
+                Some(_) => set_place(&mut group.place, &settings, &self.cursor),
+                None => Ok(()),
+            };
+        }
+        if self.chart.grid.is_some() {
+            set_place(&mut self.nodes[node].place, &settings, &self.cursor)?;
         }
         for (name, value) in settings {
             let written = &mut self.nodes[node];
@@ -339,6 +404,13 @@ impl Parser<'_> {
                 "label" => written.text = value,
                 "shape" => match Shape::named(&value) {
                     Some(shape) => written.shape = shape,
+                    None if self.is_agentic => {
+                        let mut own = AGENTIC_SHAPES.iter();
+                        let own = own.find(|(name, _)| *name == value);
+                        let shape = own.and_then(|(_, shape)| Shape::named(shape));
+                        let error = || self.cursor.error(format!("no shape is called '{value}'"));
+                        written.shape = shape.ok_or_else(error)?;
+                    }
                     None => return Err(self.cursor.error(format!("no shape is called '{value}'"))),
                 },
                 _ => {}
@@ -368,22 +440,29 @@ impl Parser<'_> {
             outermost
         };
         let mut targets = Vec::new();
-        for node in &self.nodes {
+        for node in &mut self.nodes {
             let named = group_named
                 .get(node.id.as_str())
                 .filter(|_| !node.is_described);
-            let target = match (named, hidden_in(node.group)) {
+            let target = match (named, hidden_in(node.group.filter(|_| !node.is_global))) {
                 (Some(&group), _) => Target::Group(hidden_in(Some(group)).unwrap_or(group)),
                 (None, Some(group)) => Target::Group(group),
                 (None, None) => {
-                    self.chart.nodes.push(Shaped::new(
-                        Label::new(&node.text, WRAP_WIDTH),
-                        node.shape,
-                        Ground::Node,
-                        self.styles.of(&node.id),
-                        node.group,
-                    ));
-                    Target::Node(self.chart.nodes.len() - 1)
+                    self.chart.nodes.push(Shaped {
+                        embedded: node.embedded.take(),
+                        ..Shaped::new(
+                            Label::new(&node.text, WRAP_WIDTH),
+                            node.shape,
+                            Ground::Node,
+                            self.styles.of(&node.id),
+                            node.group.filter(|_| !node.is_global),
+                        )
+                    });
+                    let target = Target::Node(self.chart.nodes.len() - 1);
+                    if let Some(grid) = &mut self.chart.grid {
+                        grid.place(target, &node.id, node.place);
+                    }
+                    target
                 }
             };
             targets.push(target);
@@ -426,6 +505,10 @@ impl Parser<'_> {
                 continue;
             }
             numbers[index] = Some(self.chart.groups.len());
+            if let Some(grid) = &mut self.chart.grid {
+                let target = Target::Group(self.chart.groups.len());
+                grid.place(target, &group.id, group.place);
+            }
             self.chart.groups.push(Group {
                 title: Label::new(&group.title, WRAP_WIDTH),
                 style: self.styles.of(&group.id),
@@ -448,6 +531,17 @@ impl Parser<'_> {
         }
         self.chart
     }
+}
+
+/// Takes in what `settings` say of a place in a grid.
+fn set_place(
+    place: &mut Place,
+    settings: &[(String, String)],
+    cursor: &Cursor,
+) -> Result<(), Error> {
+    let mut settings = settings.iter();
+    let set = settings.try_for_each(|(name, value)| place.set(name, value));
+    set.map_err(|message| cursor.error(message))
 }
 
 #[cfg(test)]
@@ -587,6 +681,62 @@ mod tests {
     fn a_links_settings_are_no_node() {
         let chart = chart("graph\na e1@--> b\ne1@{ animate: true }");
         assert_eq!((chart.nodes.len(), chart.links.len()), (2, 1));
+    }
+
+    #[test]
+    fn an_agentflow_has_words_of_its_own() {
+        let text = "agentflow LR\nflow a[\"A\"]\nt@{ shape: tool, params: \"x :: Y\" } --> s\nend\n\
+                    global\ns@{ shape: refdoc }\nend\nconnector c[\"C\"]\nc@{ protocol: http }\n\
+                    flow b\ns --> u\nend\nb@{ view: collapsed }";
+        let chart = chart(text);
+        let groups: Vec<_> = chart.nodes.iter().map(|node| node.group).collect();
+        assert_eq!(groups, [Some(0), None, None]);
+        assert_eq!(format!("{:?}", chart.nodes[0].shape), "fr-rect");
+        assert_eq!(chart.links[1].to, Target::Group(1));
+        // in a flowchart these are names as others are
+        assert_eq!(
+            super::tests::chart("graph\nflow --> global\nconnector")
+                .nodes
+                .len(),
+            3
+        );
+    }
+
+    #[test]
+    fn a_node_can_hold_a_diagram() {
+        let text = "graph\na --> b\nmermaid b[\"T\"] {\n ---\n title: x\n ---\n json\n {\n \"c\": {\n\
+                    \"d\": 1 }\n }\n}\nb:::x --> mermaid\nclassDef x fill:red";
+        // `}` at the start of a line is matched with the `{` at the end of one
+        let text = text.replace("\"d\": 1 }\n }", "\"d\": 1\n }\n }");
+        let chart = chart(&text);
+        assert_eq!((chart.nodes.len(), chart.links.len()), (3, 2));
+        let node = &chart.nodes[1];
+        assert!(
+            node.embedded
+                .as_ref()
+                .is_some_and(|inner| inner.size.width > 50.0)
+        );
+        assert_eq!(
+            (words(&node.label).as_str(), node.style.fill.as_deref()),
+            ("T", Some("red"))
+        );
+        for (inner, line) in [("graph\na b", 4), ("what", 3), ("", 2)] {
+            let text = format!("graph\nmermaid a {{\n{inner}\n}}");
+            let found = match read(&Source::read(&text)) {
+                Err(Error::Invalid { line, .. }) => line,
+                other => panic!("{other:?}"),
+            };
+            assert!(found.abs_diff(line) < 2, "{inner}: {found}");
+        }
+        let nested = |count: usize| {
+            format!(
+                "graph\n{}a\n{}",
+                "mermaid a {\ngraph\n".repeat(count),
+                "}\n".repeat(count)
+            )
+        };
+        assert!(read(&Source::read(&nested(4))).is_ok());
+        assert_eq!(read(&Source::read(&nested(5))).err(), Some(Error::TooLarge));
     }
 
     #[test]

@@ -443,6 +443,13 @@ impl Svg {
     }
 
     /// What `other` holds, turned around `at` by so many degrees.
+    /// Draws all of another drawing with its corner at `at`.
+    pub fn embed(&mut self, drawing: &Drawing, at: Point) {
+        if let Some(rest) = drawing.svg.strip_prefix("<svg ") {
+            let _ = write!(self.body, r#"<svg x="{:.1}" y="{:.1}" {rest}"#, at.x, at.y);
+        }
+    }
+
     pub fn turned(&mut self, other: Self, at: Point, degrees: f32) {
         let _ = write!(
             self.body,

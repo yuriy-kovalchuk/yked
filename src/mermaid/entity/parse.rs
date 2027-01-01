@@ -3,7 +3,7 @@
 use super::{Attribute, Entity};
 use crate::mermaid::Error;
 use crate::mermaid::chart::table::Table;
-use crate::mermaid::chart::{Builder, Chart, Line, Link, Target};
+use crate::mermaid::chart::{Builder, Chart, Grid, Line, Link, Target};
 use crate::mermaid::label::{Label, WRAP_WIDTH, generics};
 use crate::mermaid::source::{Cursor, Source, unquoted};
 use crate::mermaid::svg::Head;
@@ -13,6 +13,7 @@ pub fn read(source: &Source) -> Result<Chart<Table>, Error> {
         cursor: source.cursor(),
         chart: Builder::new(),
     };
+    reader.chart.grid = Grid::read(&source.config)?;
     loop {
         reader.cursor.skip_to_statement();
         if reader.cursor.is_done() {

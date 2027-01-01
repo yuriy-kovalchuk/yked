@@ -3,7 +3,7 @@
 use super::actor::Look;
 use super::{Kind, Thing, json};
 use crate::mermaid::Error;
-use crate::mermaid::chart::{Builder, Chart, Figure, Frame, Line, Link, Target};
+use crate::mermaid::chart::{Builder, Chart, Figure, Frame, Grid, Line, Link, Target};
 use crate::mermaid::label::{Label, WRAP_WIDTH};
 use crate::mermaid::source::{Cursor, Source, settings};
 use crate::mermaid::svg::Head;
@@ -17,6 +17,7 @@ pub fn read(source: &Source) -> Result<Chart<Box<dyn Figure>>, Error> {
         chart: Builder::new(),
         links: Vec::new(),
     };
+    reader.chart.grid = Grid::read(&source.config)?;
     loop {
         reader.cursor.take_while(char::is_whitespace);
         if reader.cursor.is_done() {

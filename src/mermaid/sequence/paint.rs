@@ -377,12 +377,16 @@ impl Painter<'_> {
 
     /// Ends all lifelines, with the heads once more under them, and the boxes around them.
     fn finish(mut self, highest: f32) -> Drawing {
+        let has_feet = !self.diagram.has_no_feet;
+        let highest = if has_feet { highest } else { 0.0 };
         self.y += 24.0;
         let bottom = self.y;
         for who in 0..self.xs.len() {
             if self.lives[who].is_some() {
                 self.end_life(who);
-                self.head(who, bottom + self.heads[who].height / 2.0);
+                if has_feet {
+                    self.head(who, bottom + self.heads[who].height / 2.0);
+                }
             }
         }
         let mut bounds = Rect::new(0.0, 0.0, 0.0, bottom + highest);

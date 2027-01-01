@@ -3,7 +3,7 @@
 use super::Class;
 use super::member::Member;
 use crate::mermaid::Error;
-use crate::mermaid::chart::{Builder, Chart, Figure, Line, Link, Target};
+use crate::mermaid::chart::{Builder, Chart, Figure, Grid, Line, Link, Target};
 use crate::mermaid::label::{Label, WRAP_WIDTH, generics, generics_end};
 use crate::mermaid::source::{Cursor, Source, unquoted};
 use crate::mermaid::svg::Head;
@@ -15,6 +15,7 @@ pub fn read(source: &Source) -> Result<Chart<Box<dyn Figure>>, Error> {
         namespaces: Vec::new(),
         is_nested: source.config.is("class.hierarchicalNamespaces", true),
     };
+    reader.chart.grid = Grid::read(&source.config)?;
     let hides_empty = source.config.is("class.hideEmptyMembersBox", false);
     loop {
         reader.cursor.skip_to_statement();

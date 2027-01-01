@@ -1,6 +1,7 @@
 //! A box that is one of Mermaid's shapes with a text in it.
 
 use super::Figure;
+use super::embedded::Embedded;
 use super::shape::{Paint, Shape};
 use crate::mermaid::geometry::{Point, Rect, Size};
 use crate::mermaid::label::Label;
@@ -12,6 +13,8 @@ pub struct Shaped {
     pub shape: &'static Shape,
     pub ground: Ground,
     pub style: Style,
+    /// What is under its text.
+    pub embedded: Option<Embedded>,
     pub group: Option<usize>,
 }
 
@@ -48,14 +51,26 @@ impl Shaped {
             shape,
             ground,
             style,
+            embedded: None,
             group,
+        }
+    }
+
+    /// The room its text and what is under that take.
+    fn contents(&self) -> Size {
+        let text = self.label.size;
+        match &self.embedded {
+            None => text,
+            Some(Embedded { size, .. }) => {
+                Size::new(text.width.max(size.width), text.height + size.height)
+            }
         }
     }
 }
 
 impl Figure for Shaped {
     fn size(&self) -> Size {
-        self.shape.size_around(self.label.size)
+        self.shape.size_around(self.contents())
     }
 
     fn border(&self, size: Size) -> Vec<Point> {
@@ -82,7 +97,15 @@ impl Figure for Shaped {
             svg.path(path, rect.center(), style);
         }
         if !self.shape.is_wordless() {
-            let at = rect.center().moved(0.0, outline.label_shift);
+            let mut at = rect.center().moved(0.0, outline.label_shift);
+            if let Some(Embedded { diagram, size }) = &self.embedded {
+                // one that could be measured can be drawn
+                if let Ok(drawing) = diagram.draw(colors) {
+                    let top = at.y + (self.label.size.height - size.height) / 2.0;
+                    svg.embed(&drawing, Point::new(at.x - size.width / 2.0, top));
+                }
+                at.y -= size.height / 2.0;
+            }
             svg.label(&self.label, at, &self.style.text_color(colors));
         }
     }

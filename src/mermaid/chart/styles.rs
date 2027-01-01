@@ -54,6 +54,12 @@ impl Styles {
         }
     }
 
+    /// Gives `id` a style of its own, over what it has.
+    pub fn dress(&mut self, id: &str, style: Style) {
+        let own = self.own.entry(id.to_string());
+        own.or_default().push(Rc::new(style));
+    }
+
     /// All that is said of `id`: the default class, its classes, and its own style over them.
     pub fn of(&self, id: &str) -> Style {
         let given = self.given.get(id).into_iter().flatten();

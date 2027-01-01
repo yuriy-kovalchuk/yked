@@ -4,6 +4,7 @@ mod parse;
 
 pub use parse::read;
 
+use super::chart::embedded::Embedded;
 use super::chart::shape::Shape;
 use super::chart::{Draft, Ground, Shaped};
 use super::label::Label;
@@ -15,6 +16,7 @@ struct State {
     /// What it says, when that is not its name.
     label: Option<Label>,
     kind: Kind,
+    embedded: Option<Embedded>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -46,7 +48,10 @@ impl Draft for State {
         };
         let label = self.label.unwrap_or_else(|| Label::plain(id));
         let shape = Shape::named(shape).expect("a shape there is");
-        Shaped::new(label, shape, ground, style, group)
+        Shaped {
+            embedded: self.embedded,
+            ..Shaped::new(label, shape, ground, style, group)
+        }
     }
 
     fn title(&self) -> Option<Label> {

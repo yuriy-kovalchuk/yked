@@ -75,6 +75,7 @@ pub fn read(source: &Source) -> Result<Sequence, Error> {
         return Err(parser.cursor.error("'end' without a block"));
     }
     parser.diagram.events = events;
+    parser.diagram.has_no_feet = !source.config.is("sequence.mirrorActors", true);
     Ok(parser.diagram)
 }
 

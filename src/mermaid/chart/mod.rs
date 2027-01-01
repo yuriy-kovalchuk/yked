@@ -5,6 +5,8 @@
 mod arrange;
 mod build;
 mod draw;
+pub mod embedded;
+pub mod grid;
 pub mod line;
 pub mod shape;
 mod shaped;
@@ -13,6 +15,7 @@ pub mod table;
 pub mod written;
 
 pub use build::{Builder, Draft};
+pub use grid::Grid;
 pub use shaped::{Ground, Shaped};
 
 use super::geometry::{Point, Rect, Size};
@@ -70,6 +73,8 @@ pub struct Chart<N> {
     pub links: Vec<Link>,
     /// A group's parent comes before it.
     pub groups: Vec<Group>,
+    /// Where its parts are, when it asks for that layout.
+    pub grid: Option<Grid>,
 }
 
 impl<N> Default for Chart<N> {
@@ -80,6 +85,7 @@ impl<N> Default for Chart<N> {
             nodes: Vec::new(),
             links: Vec::new(),
             groups: Vec::new(),
+            grid: None,
         }
     }
 }
@@ -95,6 +101,7 @@ impl<N: Figure> Diagram for Chart<N> {
             nodes: self.nodes.iter().map(|node| node as &dyn Figure).collect(),
             links: &self.links,
             groups: &self.groups,
+            grid: self.grid.as_ref(),
         };
         draw::draw(&plan, colors)
     }
@@ -106,6 +113,7 @@ struct Plan<'a> {
     nodes: Vec<&'a dyn Figure>,
     links: &'a [Link],
     groups: &'a [Group],
+    grid: Option<&'a Grid>,
 }
 
 impl Plan<'_> {

@@ -1366,8 +1366,8 @@ pub const SECTIONS: &[Section] = &[
             "class, state, ER, use case, requirement, C4, architecture, block and Gantt diagrams,",
             "swimlanes, git graphs, mindmaps, timelines, journeys, kanban boards, tree views, and",
             "the charts (pie, XY, quadrant, radar, Sankey, treemap, packet, Venn), Wardley maps,",
-            "event models, Cynefin, Ishikawa, railroad and ZenUML diagrams.",
-            "y on the drawing copies its text. Other diagrams stay code.",
+            "event models, Cynefin, Ishikawa, railroad, ZenUML and agentflow diagrams, and JSON and",
+            "YAML documents. y on the drawing copies its text.",
         ],
         entries: &[
             entry(&["<Tab>"], "show the rendered page / the text again")

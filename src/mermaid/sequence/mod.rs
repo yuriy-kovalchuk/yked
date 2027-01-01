@@ -19,6 +19,8 @@ pub struct Sequence {
     participants: Vec<Participant>,
     boxes: Vec<Group>,
     events: Vec<Event>,
+    /// Whether the names are left out under the lifelines.
+    has_no_feet: bool,
 }
 
 impl Diagram for Sequence {

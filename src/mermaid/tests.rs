@@ -1016,3 +1016,241 @@ fn the_names_under_a_sequence_diagram_can_be_left_out() {
     assert_eq!(count(&svg(&text(true))), 2);
     assert_eq!(count(&svg(&text(false))), 1);
 }
+
+#[test]
+fn json_characters_outside_the_first_plane_are_read() {
+    for text in [
+        r#"json {"status":"\uD83D\uDE80 \u0041"}"#,
+        "usecase\njson P@{ \"status\": \"\\uD83D\\uDE80 \\u0041\" }",
+    ] {
+        // the two are in different fonts
+        let drawn = svg(text);
+        assert!(drawn.contains("🚀") && drawn.contains(" A<"), "{text}");
+    }
+    // half of one stands for nothing, and takes nothing with it
+    let drawn = svg(r#"json {"a":"\uD83D\u0041x"}"#);
+    assert!(drawn.contains("\u{fffd}") && drawn.contains("Ax"));
+}
+
+#[test]
+fn documents_can_be_named_as_beta() {
+    for kind in ["json", "json-beta"] {
+        let config = "---\nconfig:\n  json:\n    collapseDepth: 0\n---\n";
+        let drawn = words(&svg(&format!("{config}{kind}\n{{\"a\": {{\"b\": 1}}}}")));
+        assert!(drawn.contains(&"{1}".to_string()) && !drawn.contains(&"b".to_string()));
+    }
+    assert!(svg("yaml-beta\na: 1").contains('1'));
+}
+
+#[test]
+fn a_style_that_is_no_number_is_left_out() {
+    let drawn = svg(
+        "flowchart\nA\nstyle A stroke-width:NaN,opacity:Infinity,stroke-dasharray:5 inf\nB\n\
+         style B stroke-width:3px,opacity:0.5,stroke-dasharray:5 2",
+    );
+    assert!(!drawn.contains("NaN") && !drawn.contains("inf") && !drawn.contains("Infinity"));
+    for kept in [
+        r#"stroke-width="3""#,
+        r#"opacity="0.5""#,
+        r#"stroke-dasharray="5 2""#,
+    ] {
+        assert!(drawn.contains(kept), "{kept}");
+    }
+    let drawn = svg("quadrantChart\nA: [0.5, 0.5] radius: NaN, stroke-width: NaN");
+    assert!(!drawn.contains("NaN"));
+}
+
+#[test]
+fn a_mistake_in_the_settings_of_a_grid_is_on_its_line() {
+    let line = |text: &str| match draw(text, &COLORS) {
+        Err(Error::Invalid { line, .. }) => line,
+        other => panic!("{other:?}"),
+    };
+    let config = |placements: &str| {
+        format!(
+            "---\nconfig:\n  layout: grid\n  grid:\n    placements:\n{placements}\n---\nflowchart\nA"
+        )
+    };
+    assert_eq!(line(&config("      A:\n        row: 1.5")), 7);
+    assert_eq!(line(&config("      A: { row: x }")), 6);
+    assert_eq!(
+        line(&config(
+            "      A:\n        - { row: 1 }\n\n        - { row: x }"
+        )),
+        9
+    );
+    let directive =
+        "\n%%{init: {\"layout\": \"grid\",\n\"grid\": {\"verticalAlign\": \"up\"}}}%%\ngraph\nA";
+    assert_eq!(line(directive), 3);
+    let inner = config("      A:\n        row: 1.5");
+    assert_eq!(line(&format!("graph\nmermaid m {{\n{inner}\n}}")), 9);
+}
+
+#[test]
+fn a_grid_has_far_rows() {
+    svg(
+        "---\nconfig:\n  layout: grid\n---\nflowchart\nA@{ row: 1000000000, column: -9007199254740991 }",
+    );
+}
+
+#[test]
+fn a_drawing_that_would_be_endless_is_too_large() {
+    let blocks = |deep: usize| {
+        let (open, close) = ("columns 200\nblock\n".repeat(deep), "end\n".repeat(deep));
+        format!("block\n{open}x\n{close}")
+    };
+    let inner = |name: &str| format!("mermaid {name} {{\n{}}}\n", blocks(4));
+    let grid = format!(
+        "---\nconfig:\n  layout: grid\n---\nswimlane\n{}{}{}A@{{ row: 1, column: 1 }}\n\
+         B@{{ row: 1, column: 3 }}\nC@{{ row: 2, column: 2 }}\nA --> B",
+        inner("A"),
+        inner("B"),
+        inner("C")
+    );
+    for text in [blocks(18), grid] {
+        assert!(matches!(draw(&text, &COLORS), Err(Error::TooLarge)));
+    }
+}
+
+#[test]
+fn what_is_small_as_a_text_takes_little_memory() {
+    let many = |text: &str, times: usize| text.repeat(times);
+    let frames: String = (100..700)
+        .map(|n| format!("tf {n} evt E [[D]]\n"))
+        .collect();
+    let keys: Vec<String> = (0..3300).map(|n| format!("k{n}:1")).collect();
+    let members: String = (0..8000).map(|n| format!("P{n}\n")).collect();
+    let texts = [
+        format!("yaml\n{}x", many("&a ", 16_000)),
+        format!(
+            "yaml\n- &a {}\n- &b\n{}- &c\n{}- &d\n{}{}",
+            many("x", 47_000),
+            many("  - *a\n", 10),
+            many("  - *b\n", 10),
+            many("  - *c\n", 10),
+            many("- *d\n", 14)
+        ),
+        format!(
+            "eventmodeling\ndata D {{\n{}}}\n{frames}",
+            many("x\n", 18_000)
+        ),
+        format!(
+            "json\n{{\"{}\":[{}0]}}",
+            many("k", 25_000),
+            many("0,", 11_999)
+        ),
+        format!(
+            "flowchart TD\nA\nclass {}A {}",
+            many("A,", 11_999),
+            many("x", 25_000)
+        ),
+        format!(
+            "%%{{init: {{{}:{{{}}}}}}}%%\ntimeline\na : b",
+            many("p", 24_000),
+            keys.join(",")
+        ),
+        format!("packet\n+32000: \"{}\"", many("_", 49_000)),
+        format!("flowchart TD\nA & B -->|{}| C & D", many("_", 49_000)),
+        format!(
+            "---\nconfig:\n  layout: grid\n  grid:\n    columns: 1\n---\nmindmap\nR\n{}",
+            many(" x\n", 16_000)
+        ),
+        format!("zenuml\ngroup G {{\n{members}}}"),
+    ];
+    for text in texts {
+        let name: String = text.chars().take(40).collect();
+        let start = std::time::Instant::now();
+        let _ = draw(&text, &COLORS);
+        let took = start.elapsed();
+        assert!(took.as_secs() < 4, "{took:?}: {name}");
+    }
+}
+
+#[test]
+fn an_answer_goes_to_who_called() {
+    let drawn = words(&svg(
+        "zenuml\nClient->Service.request() {\n  return result\n}",
+    ));
+    assert!(drawn.contains(&"result".to_string()));
+    let source = Source::read("zenuml\nClient->Service.request() {\n  return result\n}");
+    let diagram = format!("{:?}", sequence::zenuml::read(&source).unwrap());
+    assert!(!diagram.contains("starter"), "{diagram}");
+}
+
+#[test]
+fn a_brace_in_a_text_does_not_end_the_data_of_a_frame() {
+    let drawn =
+        svg("eventmodeling\ntf 01 evt A `json`{ \"value\": \"}\" }\ntf 02 evt B { size: 5\" }");
+    assert!(drawn.contains("size"), "{drawn}");
+}
+
+#[test]
+fn close_parts_of_a_wardley_map_are_joined() {
+    let text = "wardley\ncomponent A [0.5, 0.50]\ncomponent B [0.5, 0.52]\nA +'data'> B";
+    assert!(words(&svg(text)).contains(&"data".to_string()));
+}
+
+#[test]
+fn a_mistake_in_a_radar_curve_is_on_its_line() {
+    let text = "radar\naxis A, B, C\ncurve sample{\n  10,\n  broken,\n  30\n}";
+    let error = draw(text, &COLORS).unwrap_err();
+    assert!(matches!(error, Error::Invalid { line: 5, .. }), "{error:?}");
+}
+
+/// Where a text stands, and its colour.
+fn spot(svg: &str, word: &str) -> (f32, f32, String) {
+    let tree = resvg::usvg::roxmltree::Document::parse(svg).unwrap();
+    let mut texts = tree.descendants().filter(|node| node.has_tag_name("text"));
+    let is_word = |node: &resvg::usvg::roxmltree::Node| {
+        let parts = node.descendants().filter(|part| part.is_text());
+        parts.filter_map(|part| part.text()).collect::<String>() == word
+    };
+    let node = texts.find(is_word).unwrap_or_else(|| panic!("no {word}"));
+    let number = |name| node.attribute(name).unwrap().parse().unwrap();
+    let color = node.attribute("fill").unwrap().to_string();
+    (number("x"), number("y"), color)
+}
+
+#[test]
+fn an_axis_of_numbers_is_as_long_as_the_chart_with_one_value_too() {
+    let drawn = svg("xychart\nx-axis 0 --> 100\ny-axis 0 --> 10\nline [5]");
+    assert!(spot(&drawn, "100").0 - spot(&drawn, "20").0 > 100.0);
+}
+
+#[test]
+fn the_value_of_a_bar_below_0_is_on_its_own_side() {
+    let chart = |outside: bool| {
+        svg(&format!(
+            "---\nconfig:\n  xyChart:\n    showDataLabel: true\n    showDataLabelOutsideBar: {outside}\n\
+             ---\nxychart\nx-axis [Loss, Gain]\ny-axis -10 --> 10\nbar [-8, 8]"
+        ))
+    };
+    let (inside, outside) = (chart(false), chart(true));
+    assert!(spot(&inside, "-8").1 < spot(&outside, "-8").1);
+    assert!(spot(&inside, "8").1 > spot(&outside, "8").1);
+}
+
+#[test]
+fn texts_of_points_are_for_lines_and_beside_them_when_they_go_down() {
+    let chart = |way: &str| {
+        svg(&format!(
+            "---\nconfig:\n  themeVariables:\n    xyChart:\n      plotColorPalette: 'red, blue'\n---\n\
+             xychart {way}\nx-axis [A, B]\ny-axis 0 --> 10\nbar [3 \"Ignored\", 5]\nline [4 \"First\", 4 \"Other\"]"
+        ))
+    };
+    let (down, across) = (chart("horizontal"), chart(""));
+    assert!(!words(&down).contains(&"Ignored".to_string()));
+    // `A` is beside the first point, or under it
+    assert!((spot(&down, "First").1 - spot(&down, "A").1).abs() < 2.0);
+    assert!((spot(&across, "First").0 - spot(&across, "A").0).abs() < 2.0);
+    assert_eq!(spot(&down, "First").2, "blue");
+}
+
+#[test]
+fn wide_nodes_of_a_sankey_diagram_are_apart() {
+    let width = |nodes: usize| {
+        let text = format!("---\nconfig:\n  sankey:\n    nodeWidth: {nodes}\n---\nsankey\nA,B,10");
+        draw(&text, &COLORS).unwrap().width
+    };
+    assert_eq!(width(200) - width(10), 2.0 * 190.0);
+}

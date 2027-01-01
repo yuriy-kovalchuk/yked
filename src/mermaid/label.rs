@@ -255,9 +255,11 @@ fn runs_of(line: &str, is_markdown: bool, look: &mut Run) -> Vec<Run> {
     while let Some(c) = rest.chars().next() {
         let mut taken = c.len_utf8();
         // `one_two` has no emphasis in it
-        let after = rest.trim_start_matches('_').chars().next();
-        let is_in_word =
-            c == '_' && before.is_alphanumeric() && after.is_some_and(char::is_alphanumeric);
+        let goes_on = || {
+            let after = rest.trim_start_matches('_').chars().next();
+            after.is_some_and(char::is_alphanumeric)
+        };
+        let is_in_word = c == '_' && before.is_alphanumeric() && goes_on();
         if let Some((tag, length)) = html_tag(rest).filter(|(tag, _)| is_known(tag)) {
             match tag {
                 "b" | "strong" => look.bold = true,

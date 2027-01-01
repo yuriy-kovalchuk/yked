@@ -28,26 +28,33 @@ impl Source {
         let mut lines = text.lines().enumerate().peekable();
         let mut is_front_matter = false;
         let mut is_directive = false;
-        let (mut yaml, mut directive) = (String::new(), String::new());
+        // a setting is on the line it has in the text
+        let (mut yaml, mut yaml_lines) = (String::new(), 0);
+        let (mut directive, mut directive_line) = (String::new(), 1);
         while let Some((index, line)) = lines.next() {
             let trimmed = line.trim();
             let has_started = !source.kind.is_empty();
             if is_directive || trimmed.starts_with("%%{") {
+                if !is_directive {
+                    directive_line = index + 1;
+                }
                 let end = trimmed.find("}%%");
                 is_directive = end.is_none();
                 let part = &trimmed[..end.unwrap_or(trimmed.len())];
                 directive += part.strip_prefix("%%{").unwrap_or(part);
                 directive.push('\n');
                 if !is_directive {
-                    source.config.read_directive(&directive);
+                    source.config.read_directive(&directive, directive_line);
                     directive.clear();
                 }
             } else if !has_started && trimmed == "---" {
                 is_front_matter = !is_front_matter;
                 continue;
             } else if is_front_matter {
+                yaml.extend(std::iter::repeat_n('\n', index - yaml_lines));
                 yaml += line;
                 yaml.push('\n');
+                yaml_lines = index + 1;
                 continue;
             } else if trimmed.starts_with("%%") {
                 // a comment

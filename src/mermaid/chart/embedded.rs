@@ -49,6 +49,7 @@ pub fn read<'a>(cursor: &mut Cursor<'a>, source: &Source) -> Result<Option<Writt
     }
     let mut inner = Source::read(text);
     inner.line += line - 1;
+    inner.config.lines_before = line - 1;
     inner.now = source.now;
     inner.depth = source.depth + 1;
     let diagram = match mermaid::read(&inner) {
@@ -60,18 +61,21 @@ pub fn read<'a>(cursor: &mut Cursor<'a>, source: &Source) -> Result<Option<Writt
     };
     // the colours make no difference to its size
     let plain = Rgb(0, 0, 0);
-    let drawing = diagram.draw(&Colors {
-        background: plain,
-        text: plain,
-        line: plain,
-        node: plain,
-        node_line: plain,
-        group: plain,
-        group_line: plain,
-        note: plain,
-        note_line: plain,
-        series: [plain; 8],
-    })?;
+    let drawing = mermaid::drawn(
+        &*diagram,
+        &Colors {
+            background: plain,
+            text: plain,
+            line: plain,
+            node: plain,
+            node_line: plain,
+            group: plain,
+            group_line: plain,
+            note: plain,
+            note_line: plain,
+            series: [plain; 8],
+        },
+    )?;
     Ok(Some(Written {
         id,
         title: title.unwrap_or_default(),

@@ -152,8 +152,13 @@ impl XyChart {
                 let scale = Scale::new(start, stop);
                 let ticks = scale.ticks(10).into_iter();
                 // the first value is in the middle of its room, as the last is
-                let length = end - frame.slot;
-                let place = |value| frame.slot / 2.0 + scale.part(value) * length;
+                let before = if frame.count > 1 {
+                    frame.slot / 2.0
+                } else {
+                    0.0
+                };
+                let length = end - 2.0 * before;
+                let place = |value| before + scale.part(value) * length;
                 ticks
                     .map(|(value, text)| (place(value), Label::plain(&text)))
                     .collect()
@@ -205,25 +210,25 @@ impl XyChart {
         let mut room = frame.room();
         let base = frame.scale.part(0.0);
         let width = frame.slot * FULL / side.1 as f32;
-        for (category, (value, label)) in plot.values.iter().enumerate() {
+        for (category, (value, _)) in plot.values.iter().enumerate() {
             let start = frame.middle(category) - frame.slot * FULL / 2.0 + side.0 as f32 * width;
             let end = frame.scale.part(*value);
             let bar = Rect::between(frame.point(start, base), frame.point(start + width, end));
             svg.rect(bar, 0.0, style);
-            let text = match self.values_on_bars {
-                _ if !label.is_empty() => label.clone(),
-                Some(_) => value.to_string(),
-                None => continue,
+            // a text beside the value is only for lines
+            let Some(values_at) = self.values_on_bars else {
+                continue;
             };
-            let text = Label::plain(&text);
-            let is_inside = self.values_on_bars == Some(ValuesAt::Inside) && label.is_empty();
+            let text = Label::plain(&value.to_string());
+            let is_inside = values_at == ValuesAt::Inside;
             let (along, out) = match frame.is_sideways {
                 true => (text.size.width, bar.width),
                 false => (text.size.height, bar.height),
             };
             // one that is too short for its value has it outside
             let is_inside = is_inside && along + 4.0 <= out;
-            let away = (along / 2.0 + 4.0) * if is_inside { -1.0 } else { 1.0 };
+            let is_below = end < base;
+            let away = (along / 2.0 + 4.0) * if is_inside == is_below { 1.0 } else { -1.0 };
             let top = frame.point(start + width / 2.0, end);
             let at = match frame.is_sideways {
                 true => top.moved(away, 0.0),
@@ -259,8 +264,11 @@ fn draw_line(svg: &mut Svg, plot: &Plot, color: &str, frame: &Frame, colors: &Co
         }
         svg.circle(*point, 4.0, &Style::in_color(color, colors));
         let label = Label::new(label, 200.0);
-        let at = point.moved(0.0, -8.0 - label.size.height / 2.0);
-        svg.label(&label, at, &colors.text.to_string());
+        let at = match frame.is_sideways {
+            true => point.moved(8.0 + label.size.width / 2.0, 0.0),
+            false => point.moved(0.0, -8.0 - label.size.height / 2.0),
+        };
+        svg.label(&label, at, color);
         room = room.with(Rect::around(at, label.size));
     }
     room

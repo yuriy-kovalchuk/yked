@@ -136,13 +136,16 @@ impl Painter<'_> {
         let [from, to] = [link.from, link.to].map(|end| self.of(&self.map.components[end]));
         let (dx, dy) = (to.x - from.x, to.y - from.y);
         let length = dx.hypot(dy);
-        if length < 30.0 {
+        // on one place there is nothing to draw a line between
+        if length < 1.0 {
             return;
         }
         // a user is a word, and lines end beside it
         let [before, after] = [link.from, link.to].map(|end| {
             let is_word = self.map.components[end].kind == Kind::Anchor;
-            let room = if is_word { 14.0 } else { DOT };
+            let room: f32 = if is_word { 14.0 } else { DOT };
+            // between two that are close, some of the line has to be left
+            let room = room.min(length / 4.0);
             (dx / length * room, dy / length * room)
         });
         let (from, to) = (from.moved(before.0, before.1), to.moved(-after.0, -after.1));
@@ -160,6 +163,14 @@ impl Painter<'_> {
         }
         if !link.label.is_empty() {
             let middle = Point::new((from.x + to.x) / 2.0, (from.y + to.y) / 2.0);
+            // a short line would be covered
+            let is_short = length < 30.0;
+            let above = if is_short {
+                link.label.size.height / 2.0 + 2.0 * DOT
+            } else {
+                0.0
+            };
+            let middle = middle.moved(0.0, -above);
             let ground = Style {
                 fill: Some(self.colors.background.to_string()),
                 ..Style::default()

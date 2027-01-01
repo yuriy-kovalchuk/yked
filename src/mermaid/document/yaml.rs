@@ -206,6 +206,9 @@ impl<'a> Reader<'a> {
             '&' => {
                 let (name, rest) = text[1..].split_once(' ').unwrap_or((&text[1..], ""));
                 let value = match (rest.trim_start(), around) {
+                    (rest, _) if rest.starts_with('&') => {
+                        return Err(self.wrong("a value has one '&name'"));
+                    }
                     ("", around) => self.under(around.unwrap_or(0), around.is_some())?,
                     (rest, around) => self.value(rest, around)?,
                 };
@@ -278,10 +281,15 @@ impl<'a> Reader<'a> {
     }
 }
 
+/// How many values it takes the room of; a long text is more than one.
 fn size(value: &Value) -> usize {
+    let text = |text: &str| text.len() / 100;
     match value {
-        Value::Scalar(_) => 1,
-        Value::Object(members) => 1 + members.iter().map(|(_, value)| size(value)).sum::<usize>(),
+        Value::Scalar(own) => 1 + text(own),
+        Value::Object(members) => {
+            let members = members.iter().map(|(key, value)| text(key) + size(value));
+            1 + members.sum::<usize>()
+        }
         Value::Array(values) => 1 + values.iter().map(size).sum::<usize>(),
     }
 }

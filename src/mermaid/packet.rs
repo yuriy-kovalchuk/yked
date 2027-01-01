@@ -1,5 +1,8 @@
 //! Packet diagrams: the fields of a packet or a register, bit by bit, in rows.
 
+use std::collections::HashMap;
+use std::rc::Rc;
+
 use super::geometry::{Point, Rect};
 use super::label::Label;
 use super::source::{Source, first_word, unquoted};
@@ -125,13 +128,19 @@ impl Diagram for Packet {
         let mut svg = Svg::default();
         let style = Style::filled(colors.node, colors.node_line);
         let mut y = 0.0;
+        // a field that goes on for many rows has one text in all that are as wide
+        let mut texts: HashMap<(&str, u32), Rc<Label>> = HashMap::new();
         for (row, cells) in self.rows().iter().enumerate() {
             let first = row as u32 * self.row;
-            let labels: Vec<Label> = cells
+            let labels: Vec<Rc<Label>> = cells
                 .iter()
                 .map(|cell| {
-                    let room = (cell.end - cell.start) as f32 * BIT - 2.0 * PADDING;
-                    Label::new(cell.name, room.max(BIT - 4.0))
+                    let bits = cell.end - cell.start;
+                    let text = texts.entry((cell.name, bits)).or_insert_with(|| {
+                        let room = bits as f32 * BIT - 2.0 * PADDING;
+                        Rc::new(Label::new(cell.name, room.max(BIT - 4.0)))
+                    });
+                    text.clone()
                 })
                 .collect();
             let tallest = labels

@@ -2,7 +2,7 @@
 //! leaves one on its right and enters the other on its left puts them side by side. A group is
 //! arranged by itself first, and then takes one cell of the grid around it.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashSet;
 
 use super::{Architecture, Kind};
 use crate::mermaid::geometry::{Point, Rect};
@@ -25,6 +25,8 @@ struct Room {
 }
 
 type Cell = (i32, i32);
+/// For each item, how far those are that have to stand beside it.
+type Steps = Vec<Vec<(usize, Cell)>>;
 
 /// The rectangle of every item, and the point in it that its lines lead to.
 #[derive(Debug)]
@@ -41,8 +43,10 @@ impl Architecture {
 
     pub fn places(&self) -> Places {
         let count = self.items.len();
+        let (aligned, steps) = self.steps();
         let mut placer = Placer {
-            steps: self.steps(),
+            aligned,
+            steps,
             members: vec![Vec::new(); count + 1],
             rooms: vec![Room::default(); count],
             offsets: vec![Point::default(); count],
@@ -84,11 +88,12 @@ impl Architecture {
         places
     }
 
-    /// For each item the steps to those it has to stand beside, the ones that are asked for by
-    /// `align` first. An edge between two groups is between what stands in the same one.
-    fn steps(&self) -> Vec<Vec<(usize, Cell)>> {
-        let mut steps = vec![Vec::new(); self.items.len()];
-        let mut keep = |a: usize, b: usize, (dx, dy): Cell| {
+    /// The steps `align` asks for, and those of edges. An edge between two groups is between what
+    /// stands in the same one.
+    fn steps(&self) -> (Steps, Steps) {
+        let mut aligned_steps = vec![Vec::new(); self.items.len()];
+        let mut steps = aligned_steps.clone();
+        let keep = |steps: &mut Steps, a: usize, b: usize, (dx, dy): Cell| {
             if let Some((a, b)) = self.siblings(a, b) {
                 steps[a].push((b, (dx, dy)));
                 steps[b].push((a, (-dx, -dy)));
@@ -97,6 +102,7 @@ impl Architecture {
         for aligned in &self.aligned {
             for pair in aligned.items.windows(2) {
                 keep(
+                    &mut aligned_steps,
                     pair[0],
                     pair[1],
                     if aligned.is_row { (1, 0) } else { (0, 1) },
@@ -111,9 +117,9 @@ impl Architecture {
                 (0, 0) => (out.1.abs(), out.0.abs()),
                 step => step,
             };
-            keep(a.item, b.item, step);
+            keep(&mut steps, a.item, b.item, step);
         }
-        steps
+        (aligned_steps, steps)
     }
 
     /// The two of the same group that `a` and `b` are or are in; `None` when that is one.
@@ -130,7 +136,8 @@ impl Architecture {
 
 struct Placer<'a> {
     chart: &'a Architecture,
-    steps: Vec<Vec<(usize, Cell)>>,
+    aligned: Steps,
+    steps: Steps,
     /// What is directly in each group, and last what is in none.
     members: Vec<Vec<usize>>,
     rooms: Vec<Room>,
@@ -210,28 +217,55 @@ impl Placer<'_> {
         cells
     }
 
+    /// What edges join to `first`. Those that are aligned are placed together.
     fn part(&self, first: usize, is_placed: &mut [bool]) -> Vec<(usize, Cell)> {
-        let mut cells = vec![(first, (0, 0))];
-        let mut taken: HashMap<Cell, usize> = HashMap::from([((0, 0), first)]);
+        let mut cells = self.aligned_with(first, is_placed);
+        let mut taken: HashSet<Cell> = cells.iter().map(|&(_, cell)| cell).collect();
+        let mut next = 0;
+        while let Some(&(item, (x, y))) = cells.get(next) {
+            next += 1;
+            for &(other, step) in &self.steps[item] {
+                if is_placed[other] {
+                    continue;
+                }
+                let block = self.aligned_with(other, is_placed);
+                // when more of them want this place, the one in the middle gets it
+                let wants = |member: usize| self.steps[item].contains(&(member, step));
+                let wanting = block.iter().filter(|&&(member, _)| wants(member));
+                let mut wanting: Vec<Cell> = wanting.map(|&(_, cell)| cell).collect();
+                wanting.sort_unstable();
+                let middle = wanting[(wanting.len() - 1) / 2];
+                let (dx, dy) = step;
+                let corner = (x + dx - middle.0, y + dy - middle.1);
+                let corner = free(corner, step, |corner| {
+                    let mut all = block.iter().map(|&(_, cell)| moved(cell, corner));
+                    all.all(|cell| !taken.contains(&cell))
+                });
+                for (member, cell) in block {
+                    let cell = moved(cell, corner);
+                    taken.insert(cell);
+                    cells.push((member, cell));
+                }
+            }
+        }
+        cells
+    }
+
+    /// The cells of all that `align` joins to `first`, seen from its own.
+    fn aligned_with(&self, first: usize, is_placed: &mut [bool]) -> Vec<(usize, Cell)> {
         is_placed[first] = true;
-        let mut left = VecDeque::from([(first, (0, 0))]);
-        while let Some((item, (x, y))) = left.pop_front() {
-            for &(other, (dx, dy)) in &self.steps[item] {
+        let mut cells = vec![(first, (0, 0))];
+        let mut taken: HashSet<Cell> = HashSet::from([(0, 0)]);
+        let mut next = 0;
+        while let Some(&(item, cell)) = cells.get(next) {
+            next += 1;
+            for &(other, step) in &self.aligned[item] {
                 if std::mem::replace(&mut is_placed[other], true) {
                     continue;
                 }
-                let wanted = (x + dx, y + dy);
-                // where another stands already, the nearest free cell across the edge
-                let across = if dy == 0 { (0, 1) } else { (1, 0) };
-                let tries = (0..).flat_map(|far: i32| [far, -far]);
-                let mut tries =
-                    tries.map(|far| (wanted.0 + far * across.0, wanted.1 + far * across.1));
-                let cell = tries
-                    .find(|cell| !taken.contains_key(cell))
-                    .unwrap_or(wanted);
-                taken.insert(cell, other);
+                let cell = free(moved(cell, step), step, |cell| !taken.contains(&cell));
+                taken.insert(cell);
                 cells.push((other, cell));
-                left.push_back((other, cell));
             }
         }
         cells
@@ -275,6 +309,18 @@ impl Placer<'_> {
     }
 }
 
+fn moved(cell: Cell, by: Cell) -> Cell {
+    (cell.0 + by.0, cell.1 + by.1)
+}
+
+/// `wanted`, or where others stand already, the nearest cell across the edge that is free.
+fn free(wanted: Cell, step: Cell, is_free: impl Fn(Cell) -> bool) -> Cell {
+    let across = if step.1 == 0 { (0, 1) } else { (1, 0) };
+    let tries = (0..).flat_map(|far: i32| [far, -far]);
+    let mut tries = tries.map(|far| moved(wanted, (far * across.0, far * across.1)));
+    tries.find(|&cell| is_free(cell)).unwrap_or(wanted)
+}
+
 #[cfg(test)]
 mod tests {
     use crate::mermaid::architecture::read;
@@ -301,6 +347,14 @@ mod tests {
         assert!(b.0 < a.0 && b.1 == a.1, "b is left of a");
         assert!(c.0 == b.0 && c.1 > b.1, "c is under b");
         assert!(d.0 > a.0 && d.1 > a.1, "d is down and to the right of a");
+    }
+
+    #[test]
+    fn those_aligned_stand_in_their_order_whoever_is_first() {
+        // `a`, which they all lead to, is placed before them
+        let all = centers("b:R --> L:a\nc:R --> L:a\nd:R --> L:a\nalign column b c d");
+        assert!(all[1].1 < all[2].1 && all[2].1 < all[3].1, "{all:?}");
+        assert!(all[2].1 == all[0].1, "it is beside the one in the middle");
     }
 
     #[test]

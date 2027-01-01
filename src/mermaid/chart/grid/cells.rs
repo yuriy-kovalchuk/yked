@@ -75,7 +75,7 @@ fn inside(
         }
     }
     // those that share a cell, from top to bottom
-    let mut stacks: BTreeMap<(i32, i32), Vec<usize>> = BTreeMap::new();
+    let mut stacks: BTreeMap<(i64, i64), Vec<usize>> = BTreeMap::new();
     for (index, cell) in cells(&places, grid.columns).into_iter().enumerate() {
         stacks.entry(cell).or_default().push(index);
     }
@@ -146,15 +146,15 @@ fn top(grid: &Grid, title: Size) -> f32 {
 
 /// The row and the column of each: those it names, and where it names none, the first that are
 /// free.
-fn cells(places: &[Place], columns: usize) -> Vec<(i32, i32)> {
+fn cells(places: &[Place], columns: usize) -> Vec<(i64, i64)> {
     let columns = match columns {
-        0 => (places.len() as f32).sqrt().ceil().max(1.0) as i32,
-        columns => columns as i32,
+        0 => (places.len() as f32).sqrt().ceil().max(1.0) as i64,
+        columns => columns as i64,
     };
     let named = places
         .iter()
         .filter_map(|place| place.row.zip(place.column));
-    let mut taken: HashSet<(i32, i32)> = named.collect();
+    let mut taken: HashSet<(i64, i64)> = named.collect();
     let mut next = 0;
     let mut cells = Vec::new();
     for place in places {
@@ -176,7 +176,7 @@ fn cells(places: &[Place], columns: usize) -> Vec<(i32, i32)> {
     cells
 }
 
-fn free(mut cells: impl Iterator<Item = (i32, i32)>, taken: &HashSet<(i32, i32)>) -> (i32, i32) {
+fn free(mut cells: impl Iterator<Item = (i64, i64)>, taken: &HashSet<(i64, i64)>) -> (i64, i64) {
     let found = cells.find(|cell| !taken.contains(cell));
     found.expect("there are more cells than boxes")
 }
@@ -184,14 +184,14 @@ fn free(mut cells: impl Iterator<Item = (i32, i32)>, taken: &HashSet<(i32, i32)>
 /// The rows, or the columns, that hold something.
 struct Tracks {
     /// By number: how large it is.
-    sizes: BTreeMap<i32, f32>,
+    sizes: BTreeMap<i64, f32>,
     /// What is free after each but the last.
     gaps: Vec<f32>,
 }
 
 impl Tracks {
-    fn new(boxes: impl Iterator<Item = (i32, f32)>) -> Self {
-        let mut sizes: BTreeMap<i32, f32> = BTreeMap::new();
+    fn new(boxes: impl Iterator<Item = (i64, f32)>) -> Self {
+        let mut sizes: BTreeMap<i64, f32> = BTreeMap::new();
         for (track, size) in boxes {
             let largest = sizes.entry(track).or_default();
             *largest = largest.max(size);
@@ -207,7 +207,7 @@ impl Tracks {
     }
 
     /// The position among those there are, of each number.
-    fn orders(&self) -> HashMap<i32, usize> {
+    fn orders(&self) -> HashMap<i64, usize> {
         self.sizes
             .keys()
             .enumerate()
@@ -216,7 +216,7 @@ impl Tracks {
     }
 
     /// Where a track starts, and how large it is.
-    fn room(&self, track: i32) -> (f32, f32) {
+    fn room(&self, track: i64) -> (f32, f32) {
         let before = self.sizes.range(..track).zip(&self.gaps);
         let start = before.map(|((_, size), gap)| size + gap).sum();
         (start, self.sizes[&track])
@@ -243,7 +243,7 @@ impl Tracks {
 fn make_room_for_texts(
     plan: &Plan,
     targets: &[Target],
-    stacks: &BTreeMap<(i32, i32), Vec<usize>>,
+    stacks: &BTreeMap<(i64, i64), Vec<usize>>,
     rows: &mut Tracks,
     columns: &mut Tracks,
 ) {
@@ -278,7 +278,7 @@ mod tests {
 
     #[test]
     fn what_names_no_cell_gets_the_next_free_one() {
-        let place = |row: i32, column: i32| Place {
+        let place = |row: i64, column: i64| Place {
             row: (row != 0).then_some(row),
             column: (column != 0).then_some(column),
             ..Place::default()

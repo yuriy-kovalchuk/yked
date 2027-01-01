@@ -86,6 +86,8 @@ trait Diagram {
 
 /// Mermaid's own limit on a diagram's text.
 const MAX_TEXT: usize = 50_000;
+/// The longest side of a drawing.
+const MAX_SIDE: f32 = 1e6;
 
 /// Draws the diagram `text` describes, as it is at `now` (milliseconds since 1970): a chart of
 /// dates shows where today is.
@@ -96,7 +98,7 @@ pub fn draw(text: &str, colors: &Colors, now: i64) -> Result<Drawing, Error> {
     let mut source = Source::read(text);
     source.now = now;
     let diagram = read(&source)?;
-    let drawing = diagram.draw(colors)?;
+    let drawing = drawn(&*diagram, colors)?;
     if drawing.svg.len() > svg::MAX_LENGTH {
         return Err(Error::TooLarge);
     }
@@ -104,6 +106,18 @@ pub fn draw(text: &str, colors: &Colors, now: i64) -> Result<Drawing, Error> {
         Some(title) => svg::titled(drawing, title, colors),
         None => drawing,
     })
+}
+
+/// Draws `diagram`, unless that is larger than any picture can be.
+fn drawn(diagram: &dyn Diagram, colors: &Colors) -> Result<Drawing, Error> {
+    let drawing = diagram.draw(colors)?;
+    // a side without an end is no number at all
+    let has_end = |side: f32| side <= MAX_SIDE;
+    if has_end(drawing.width) && has_end(drawing.height) {
+        Ok(drawing)
+    } else {
+        Err(Error::TooLarge)
+    }
 }
 
 /// The diagram `source` holds, of the type its first word names. A new type is added here.
@@ -126,7 +140,7 @@ fn read(source: &Source) -> Result<Box<dyn Diagram>, Error> {
         "gitGraph" => Box::new(git_graph::read(source)?),
         "ishikawa" | "ishikawa-beta" => Box::new(ishikawa::read(source)?),
         "journey" => Box::new(journey::read(source)?),
-        "json" => Box::new(document::read_json(source)?),
+        "json" | "json-beta" => Box::new(document::read_json(source)?),
         "kanban" => Box::new(kanban::read(source)?),
         "mindmap" => Box::new(mindmap::read(source)?),
         "packet" | "packet-beta" => Box::new(packet::read(source)?),
@@ -148,7 +162,7 @@ fn read(source: &Source) -> Result<Box<dyn Diagram>, Error> {
         "venn" | "venn-beta" => Box::new(venn::read(source)?),
         "wardley" | "wardley-beta" => Box::new(wardley::read(source)?),
         "xychart" | "xychart-beta" => Box::new(xy_chart::read(source)?),
-        "yaml" => Box::new(document::read_yaml(source)?),
+        "yaml" | "yaml-beta" => Box::new(document::read_yaml(source)?),
         "zenuml" => Box::new(sequence::zenuml::read(source)?),
         _ => return Err(Error::Unsupported),
     })

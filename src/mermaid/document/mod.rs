@@ -72,29 +72,30 @@ impl Cards<'_> {
         if self.chart.nodes.len() > MAX_NODES {
             return Err(Error::TooLarge);
         }
-        // each member's name, the name its own card has, and its path
-        let members: Vec<(String, String, String, &Value)> = match value {
-            Value::Scalar(_) => vec![(String::new(), String::new(), String::new(), value)],
-            _ if self.view.is_folded(path, depth) => Vec::new(),
-            Value::Object(members) => members
-                .iter()
-                .map(|(key, value)| (key.clone(), key.clone(), in_object(path, key), value))
-                .collect(),
-            Value::Array(values) => values
-                .iter()
-                .enumerate()
-                .map(|(at, value)| {
-                    let own = format!("{name}[{at}]");
-                    (format!("[{at}]"), own, in_list(path, at), value)
-                })
-                .collect(),
+        let count = match value {
+            Value::Scalar(_) => 1,
+            _ if self.view.is_folded(path, depth) => 0,
+            Value::Object(members) => members.len(),
+            Value::Array(values) => values.len(),
         };
+        self.count += count;
+        if self.count > MAX_ROWS {
+            return Err(Error::TooLarge);
+        }
         let mut rows = Vec::new();
-        for (key, own, path, value) in members {
-            self.count += 1;
-            if self.count > MAX_ROWS {
-                return Err(Error::TooLarge);
-            }
+        for at in 0..count {
+            // its name, the name of its own card, and its path
+            let (key, own, path, value) = match value {
+                Value::Scalar(_) => (String::new(), String::new(), String::new(), value),
+                Value::Object(members) => {
+                    let (key, value) = &members[at];
+                    (key.clone(), key.clone(), in_object(path, key), value)
+                }
+                Value::Array(values) => {
+                    let own = format!("{name}[{at}]");
+                    (format!("[{at}]"), own, in_list(path, at), &values[at])
+                }
+            };
             let text = match value {
                 Value::Scalar(text) => text.replace('\n', " "),
                 _ => summary(value),

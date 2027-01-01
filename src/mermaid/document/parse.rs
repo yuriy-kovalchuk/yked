@@ -33,9 +33,8 @@ pub fn read_yaml(source: &Source) -> Result<Chart<Table>, Error> {
 
 impl View {
     fn new(source: &Source) -> Self {
-        let depth = source
-            .config
-            .number(&format!("{}.collapseDepth", source.kind));
+        let kind = source.kind.trim_end_matches("-beta");
+        let depth = source.config.number(&format!("{kind}.collapseDepth"));
         Self {
             depth: depth
                 .filter(|&depth| depth >= 0.0)

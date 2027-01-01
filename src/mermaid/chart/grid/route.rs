@@ -249,13 +249,15 @@ impl Streets {
                 let (a, b) = (place(at), place(to));
                 let length = ((a.x - b.x).abs() + (a.y - b.y).abs()).ceil() as u32;
                 let bend = if is_down == was_down { 0 } else { BEND };
-                let shared = self.used[is_down][street].min(3) * (length + 12);
-                let cost = cost + length + bend + shared;
+                let used = self.used[is_down][street].min(3);
+                let shared = used.saturating_mul(length.saturating_add(12));
+                let steps = [length, bend, shared];
+                let cost = steps.into_iter().fold(cost, u32::saturating_add);
                 let state_there = 2 * to + is_down;
                 if cost < costs[state_there] {
                     costs[state_there] = cost;
                     before[state_there] = state;
-                    next.push(Reverse((cost + left(to), cost, state_there)));
+                    next.push(Reverse((cost.saturating_add(left(to)), cost, state_there)));
                 }
             }
         }

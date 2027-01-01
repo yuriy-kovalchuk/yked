@@ -33,8 +33,8 @@ pub struct Grid {
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct Place {
-    row: Option<i32>,
-    column: Option<i32>,
+    row: Option<i64>,
+    column: Option<i64>,
     across: Option<Side>,
     down: Option<Side>,
 }
@@ -57,6 +57,8 @@ impl Side {
     }
 }
 
+/// The largest number of a row or a column, which is that of JavaScript.
+const MAX_TRACK: f64 = 9_007_199_254_740_991.0;
 const KEYS: [&str; 4] = ["row", "column", "horizontalAlign", "verticalAlign"];
 
 impl Place {
@@ -66,8 +68,8 @@ impl Place {
         match name {
             "row" | "column" => {
                 let number = value.parse().ok();
-                let is_whole = |n: &f64| n.fract() == 0.0 && n.abs() < 1e9;
-                let number = number.filter(is_whole).ok_or_else(wrong)? as i32;
+                let is_whole = |n: &f64| n.fract() == 0.0 && n.abs() <= MAX_TRACK;
+                let number = number.filter(is_whole).ok_or_else(wrong)? as i64;
                 let at = if name == "row" {
                     &mut self.row
                 } else {
@@ -121,7 +123,8 @@ impl Grid {
         if config.get("layout") != Some("grid") {
             return Ok(None);
         }
-        let error = |message| Error::Invalid { line: 1, message };
+        let error =
+            |name: &str, below, message| config.error(&format!("grid.{name}"), below, message);
         let number = |name: &str, default: f32| {
             let number = config.number(&format!("grid.{name}"));
             number.unwrap_or(default).clamp(0.0, 1000.0)
@@ -129,11 +132,13 @@ impl Grid {
         let mut base = Place::default();
         for name in ["horizontalAlign", "verticalAlign"] {
             if let Some(value) = config.get(&format!("grid.{name}")) {
-                base.set(name, value).map_err(error)?;
+                base.set(name, value)
+                    .map_err(|message| error(name, 0, message))?;
             }
         }
         let mut named: HashMap<String, VecDeque<Place>> = HashMap::new();
         for (name, value) in config.under("grid.placements.") {
+            let path = format!("placements.{name}");
             // `A: { row: 1 }`, or `row: 1` on a line under `A:`
             let own = name.rsplit_once('.').filter(|(_, key)| KEYS.contains(key));
             if let (Some((name, key)), false) = (own, value.contains('{')) {
@@ -141,12 +146,17 @@ impl Grid {
                 if places.is_empty() {
                     places.push_back(Place::default());
                 }
-                places[0].set(key, value).map_err(error)?;
+                places[0]
+                    .set(key, value)
+                    .map_err(|message| error(&path, 0, message))?;
                 continue;
             }
-            let places = value.lines().filter(|line| !line.trim().is_empty());
-            let places = places.map(Place::read).collect::<Result<_, _>>();
-            named.insert(name.to_string(), places.map_err(error)?);
+            let places = value.lines().enumerate();
+            let places = places.filter(|(_, line)| !line.trim().is_empty());
+            let places = places.map(|(below, line)| {
+                Place::read(line).map_err(|message| error(&path, below, message))
+            });
+            named.insert(name.to_string(), places.collect::<Result<_, _>>()?);
         }
         let is_rounded = config
             .get("grid.curve")

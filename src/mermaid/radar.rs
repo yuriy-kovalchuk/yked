@@ -86,7 +86,8 @@ pub fn read(source: &Source) -> Result<Radar, Error> {
             "curve" => list(&mut cursor, |cursor| {
                 let (_, name) = named(cursor)?;
                 cursor.skip_spaces();
-                let here = cursor.clone();
+                let mut here = cursor.clone();
+                here.eat("{");
                 let entries = cursor.eat("{").then(|| cursor.until("}")).flatten();
                 let entries =
                     entries.ok_or_else(|| here.error("the values stand in '{' and '}'"))?;
@@ -160,10 +161,15 @@ fn curve(draft: Draft, ids: &HashMap<&str, usize>, count: usize) -> Result<Curve
     let Draft {
         name,
         entries,
-        here,
+        here: mut next,
     } = draft;
+    let start = next.clone();
     let mut values = vec![None; count];
-    for (index, entry) in entries.split(',').map(str::trim).enumerate() {
+    for (index, entry) in entries.split(',').enumerate() {
+        next.take_while(char::is_whitespace);
+        let here = next.clone();
+        next.until(",");
+        let entry = entry.trim();
         let (axis, value) = match entry.split_once(':') {
             Some((id, value)) => (ids.get(id.trim()).copied(), value),
             None => (Some(index), entry),
@@ -174,7 +180,7 @@ fn curve(draft: Draft, ids: &HashMap<&str, usize>, count: usize) -> Result<Curve
         *slot.ok_or_else(|| here.error(format!("there is no axis for '{entry}'")))? = Some(value);
     }
     let values: Option<Vec<f32>> = values.into_iter().collect();
-    let values = values.ok_or_else(|| here.error("a curve has a value for every axis"))?;
+    let values = values.ok_or_else(|| start.error("a curve has a value for every axis"))?;
     Ok(Curve { name, values })
 }
 

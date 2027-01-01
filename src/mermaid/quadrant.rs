@@ -49,6 +49,7 @@ impl Look {
         let mut look = Self::default();
         let number = |value: &str| {
             let value = value.trim_end_matches("px").parse::<f32>().ok();
+            let value = value.filter(|value| value.is_finite());
             value.map(|value| value.clamp(0.0, 100.0))
         };
         for part in text.split(',') {

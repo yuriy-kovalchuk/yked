@@ -1,6 +1,7 @@
 //! Reading an event model's text.
 
 use std::collections::HashMap;
+use std::rc::Rc;
 
 use super::{EventModel, Frame, Kind, Lane};
 use crate::mermaid::Error;
@@ -165,18 +166,10 @@ impl<'a> Reader<'a> {
             self.cursor = here;
             return Ok(None);
         }
-        let mut depth = 1;
-        let text = self.cursor.take_while(|c| {
-            match c {
-                '{' => depth += 1,
-                '}' => depth -= 1,
-                _ => {}
-            }
-            depth > 0
-        });
-        if !self.cursor.eat("}") {
-            return Err(here.error("'{' is not closed"));
-        }
+        let end = closing(self.cursor.rest());
+        let end = end.ok_or_else(|| here.error("'{' is not closed"))?;
+        let text = self.cursor.take(end);
+        self.cursor.eat("}");
         Ok(Some(text))
     }
 
@@ -191,13 +184,18 @@ impl<'a> Reader<'a> {
         // those of one row stay in the order of the text
         lanes.sort_by_key(|lane| lane.row);
         let (mut frames, mut links) = (Vec::new(), Vec::new());
+        let mut texts = HashMap::new();
         for (index, step) in self.steps.iter().enumerate() {
             let data = match &step.data {
-                Data::None => "",
-                Data::Inline(data) => data,
+                Data::None => Rc::default(),
+                Data::Inline(data) => Rc::new(lines(data)),
                 Data::Block(name, here) => {
                     let block = self.blocks.get(name);
-                    block.ok_or_else(|| here.error(format!("there is no data '{name}'")))?
+                    let block =
+                        block.ok_or_else(|| here.error(format!("there is no data '{name}'")))?;
+                    // many frames can have the same one
+                    let data = texts.entry(name).or_insert_with(|| Rc::new(lines(block)));
+                    data.clone()
                 }
             };
             for (number, here) in &step.sources {
@@ -213,7 +211,7 @@ impl<'a> Reader<'a> {
             frames.push(Frame {
                 kind: step.kind,
                 name: Label::new(step.name, WIDTH).bold(),
-                data: lines(data),
+                data,
                 lane: lanes
                     .iter()
                     .position(|other| *other == lane)
@@ -245,6 +243,35 @@ impl<'a> Reader<'a> {
         }
         None
     }
+}
+
+/// Where the `}` is that closes what is open before `text`. Those in quotes are text.
+fn closing(text: &str) -> Option<usize> {
+    let mut depth = 1;
+    let mut chars = text.char_indices();
+    while let Some((at, c)) = chars.next() {
+        match c {
+            '{' => depth += 1,
+            '}' if depth == 1 => return Some(at),
+            '}' => depth -= 1,
+            '"' => {
+                // a quote alone on its line, as in 5", is a char as others are
+                let mut ahead = chars.clone();
+                while let Some((_, c)) = ahead.next().filter(|&(_, c)| c != '\n') {
+                    match c {
+                        '\\' => drop(ahead.next()),
+                        '"' => {
+                            chars = ahead;
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 fn lane_of(step: &Step) -> Lane {

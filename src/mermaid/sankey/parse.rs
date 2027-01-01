@@ -49,7 +49,12 @@ pub fn read(source: &Source) -> Result<Sankey, Error> {
             break;
         }
         let here = cursor.clone();
-        let cells = cells(cursor.line());
+        // in quotes, a line can end
+        let mut is_quoted = false;
+        let cells = cells(cursor.take_while(|c| {
+            is_quoted ^= c == '"';
+            is_quoted || c != '\n'
+        }));
         let [from, to, value] = &cells[..] else {
             return Err(here.error("a line has a source, a target and a value"));
         };
@@ -95,7 +100,7 @@ fn leads(next: &[Vec<usize>], from: usize, to: usize) -> bool {
     false
 }
 
-/// The cells of a line of a table. In quotes, a comma is text and `""` a quote.
+/// The cells of a row of a table. In quotes, a comma is text and `""` a quote.
 fn cells(line: &str) -> Vec<String> {
     let mut cells = vec![String::new()];
     let mut is_quoted = false;
@@ -143,5 +148,13 @@ mod tests {
             let error = read(&Source::read(&text)).unwrap_err();
             assert!(matches!(error, Error::Invalid { line: 3, .. }), "{wrong}");
         }
+    }
+
+    #[test]
+    fn a_name_can_go_over_lines() {
+        let sankey = read(&Source::read("sankey\n\"North\nAmerica\",Europe,10\na,b,1")).unwrap();
+        assert_eq!(sankey.nodes[0].name, "North\nAmerica");
+        let error = read(&Source::read("sankey\n\"a\nb\",c,1\na,b")).unwrap_err();
+        assert!(matches!(error, Error::Invalid { line: 4, .. }));
     }
 }

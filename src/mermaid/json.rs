@@ -103,6 +103,12 @@ fn string(cursor: &mut Cursor) -> Result<String, Error> {
 pub fn unescaped(text: &str) -> String {
     let mut out = String::new();
     let mut chars = text.chars();
+    let hex = |chars: &mut std::str::Chars| {
+        let digits = chars.as_str().get(..4)?;
+        let code = u16::from_str_radix(digits, 16).ok()?;
+        *chars = chars.as_str()[4..].chars();
+        Some(code)
+    };
     while let Some(c) = chars.next() {
         if c != '\\' {
             out.push(c);
@@ -110,9 +116,21 @@ pub fn unescaped(text: &str) -> String {
         }
         match chars.next() {
             Some('u') => {
-                let code = chars.by_ref().take(4).collect::<String>();
-                let code = u32::from_str_radix(&code, 16).ok().and_then(char::from_u32);
-                out.push(code.unwrap_or(char::REPLACEMENT_CHARACTER));
+                let mut codes: Vec<u16> = hex(&mut chars).into_iter().collect();
+                // what is not among the first 65,536 is written as two
+                let mut ahead = chars.clone();
+                if codes
+                    .first()
+                    .is_some_and(|code| (0xd800..0xdc00).contains(code))
+                    && (ahead.next(), ahead.next()) == (Some('\\'), Some('u'))
+                    && let Some(second) = hex(&mut ahead)
+                    && (0xdc00..0xe000).contains(&second)
+                {
+                    codes.push(second);
+                    chars = ahead;
+                }
+                let read = char::decode_utf16(codes).next().and_then(Result::ok);
+                out.push(read.unwrap_or(char::REPLACEMENT_CHARACTER));
             }
             Some('n' | 'r' | 't' | 'b' | 'f') => out.push(' '),
             Some(c) => out.push(c),

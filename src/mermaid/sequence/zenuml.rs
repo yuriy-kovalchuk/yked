@@ -19,6 +19,8 @@ const fn arrow(is_dotted: bool, end: Tip) -> Arrow {
     }
 }
 
+/// How many a group can bring in, with those there are.
+const MAX_PARTICIPANTS: usize = 600;
 /// Who calls when nobody is named.
 const STARTER: &str = "\0starter";
 
@@ -39,7 +41,8 @@ struct Reader<'a> {
     cursor: Cursor<'a>,
     diagram: Sequence,
     /// Those whose methods the text is in, the innermost last.
-    callers: Vec<usize>,
+    /// Each after who called it.
+    callers: Vec<(usize, usize)>,
     /// Whether somebody who is not named calls.
     calls_from_outside: bool,
     /// The comment over what comes next.
@@ -127,7 +130,7 @@ impl<'a> Reader<'a> {
     /// Whose turn it is to call.
     fn caller(&mut self) -> usize {
         match self.callers.last() {
-            Some(&caller) => caller,
+            Some(&(_, caller)) => caller,
             None => {
                 self.calls_from_outside = true;
                 self.named(STARTER)
@@ -231,10 +234,14 @@ impl<'a> Reader<'a> {
             .until("}")
             .ok_or_else(|| here.error("'{' is not closed"))?;
         let members = members.split(['\n', ';', ' ', '\t']).map(str::trim);
-        let members = members
+        let members: Vec<usize> = members
             .filter(|name| !name.is_empty())
+            .take(MAX_PARTICIPANTS + 1)
             .map(|name| self.named(name))
             .collect();
+        if self.diagram.participants.len() > MAX_PARTICIPANTS {
+            return Err(Error::TooLarge);
+        }
         self.diagram.boxes.push(Group {
             title: Label::new(unquoted(title.trim()), WRAP_WIDTH),
             color: None,
@@ -245,7 +252,7 @@ impl<'a> Reader<'a> {
 
     /// `while(x) { ... }`, `if(a) { ... } else { ... }`, after its first word.
     fn fragment(&mut self, kind: &'static str, events: &mut Vec<Event>) -> Result<(), Error> {
-        let over = self.callers.last().copied().unwrap_or(0);
+        let over = self.callers.last().map_or(0, |&(_, caller)| caller);
         self.note(over, over, events);
         let mut sections = vec![self.section("")?];
         let nexts: &[&'static str] = match kind {
@@ -307,12 +314,9 @@ impl<'a> Reader<'a> {
 
     fn answer(&mut self, text: &str, events: &mut Vec<Event>) {
         let from = self.caller();
-        let to = match self.callers.len() {
-            0 | 1 => {
-                self.calls_from_outside = true;
-                self.named(STARTER)
-            }
-            count => self.callers[count - 2],
+        let to = match self.callers.last() {
+            Some(&(caller, _)) => caller,
+            None => from,
         };
         self.send(from, to, text.trim(), REPLY, events);
     }
@@ -361,7 +365,7 @@ impl<'a> Reader<'a> {
         events: &mut Vec<Event>,
     ) -> Result<(), Error> {
         events.push(Event::Activate(to));
-        self.callers.push(to);
+        self.callers.push((from, to));
         let body = self.body()?;
         self.callers.pop();
         events.extend(body.into_iter().flatten());
@@ -552,10 +556,7 @@ mod tests {
         for (text, expected) in [
             ("A->B: hi {x}", "A~>B:hi {x}"),
             ("A.a(1) {\nB.b()\n}", "starter->A:a(1) A->B:b()"),
-            (
-                "A->B.b() {\nc()\nreturn x\n}",
-                "A->B:b() B->B:c() B..>starter:x",
-            ),
+            ("A->B.b() {\nc()\nreturn x\n}", "A->B:b() B->B:c() B..>A:x"),
             ("T r = A.a().b()", "starter->A:a().b() A..>starter:r"),
             ("A.a { B.b {\nreturn y\n} }", "starter->A:a A->B:b B..>A:y"),
             ("new A(1, 2)", "starter->A:«1, 2»"),

@@ -5,6 +5,8 @@ mod parse;
 
 pub use parse::read;
 
+use std::rc::Rc;
+
 use super::label::Label;
 
 #[derive(Debug)]
@@ -23,7 +25,7 @@ struct Frame {
     kind: Kind,
     name: Label,
     /// An example of what is in it.
-    data: Label,
+    data: Rc<Label>,
     lane: usize,
 }
 

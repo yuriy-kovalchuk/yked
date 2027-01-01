@@ -96,7 +96,18 @@ impl Style {
                 "opacity" => &mut style.opacity,
                 _ => continue,
             };
-            *slot = Some(value.trim_end_matches("px").to_string());
+            let value = value.trim_end_matches("px");
+            let is_read = match name.trim() {
+                "stroke-width" | "opacity" => is_number(value),
+                "stroke-dasharray" => {
+                    let mut parts = value.split([' ', ',']).filter(|part| !part.is_empty());
+                    value == "none" || parts.all(is_number)
+                }
+                _ => true,
+            };
+            if is_read {
+                *slot = Some(value.to_string());
+            }
         }
         style
     }
@@ -193,6 +204,14 @@ impl Style {
         }
         out
     }
+}
+
+/// Whether `text` is a number from 0 up, which may have a unit.
+fn is_number(text: &str) -> bool {
+    const UNITS: [&str; 5] = ["px", "%", "em", "rem", "pt"];
+    let unit = UNITS.into_iter().find_map(|unit| text.strip_suffix(unit));
+    let number = unit.unwrap_or(text).parse::<f32>();
+    number.is_ok_and(|number| number.is_finite() && number >= 0.0)
 }
 
 /// `text` cut at its commas and semicolons, but not those in `rgb(1, 2, 3)`.

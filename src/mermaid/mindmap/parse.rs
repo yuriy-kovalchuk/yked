@@ -2,9 +2,9 @@
 
 use super::{Mindmap, Node};
 use crate::mermaid::Error;
-use crate::mermaid::chart::Target;
 use crate::mermaid::chart::grid::{Grid, Place};
 use crate::mermaid::chart::shape::Shape;
+use crate::mermaid::chart::{MAX_NODES, Target};
 use crate::mermaid::label::{Label, WRAP_WIDTH};
 use crate::mermaid::nesting::Nesting;
 use crate::mermaid::source::{Cursor, Source, unquoted};
@@ -45,6 +45,9 @@ pub fn read(source: &Source) -> Result<Mindmap, Error> {
             depth,
             branch: if depth == 0 { 0 } else { branches - 1 },
         });
+    }
+    if map.grid.is_some() && map.nodes.len() > MAX_NODES {
+        return Err(Error::TooLarge);
     }
     if map.nodes.is_empty() {
         return Err(cursor.error("a mindmap needs a root"));

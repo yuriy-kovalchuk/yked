@@ -8,7 +8,7 @@ use crate::mermaid::svg::{Align, Colors, Style, Svg};
 use crate::mermaid::{Diagram, Drawing, Error};
 
 /// The least room between two columns, and between a node and its name.
-const COLUMN: f32 = 150.0;
+const COLUMN: f32 = 140.0;
 const BESIDE: f32 = 6.0;
 
 impl Diagram for Sankey {
@@ -19,7 +19,8 @@ impl Diagram for Sankey {
             .map(|name| name.size.height)
             .fold(0.0, f32::max);
         let widest = names.iter().map(|name| name.size.width).fold(0.0, f32::max);
-        let layout = layout(self, tallest, (widest + 60.0).max(COLUMN));
+        let step = self.node_width + (widest + 50.0).max(COLUMN);
+        let layout = layout(self, tallest, step);
         let color = |node: usize| {
             let named = self.nodes[node].color.clone();
             named.unwrap_or_else(|| self.palette.color(node, colors))
@@ -76,7 +77,8 @@ impl Sankey {
         let named = self.nodes.iter().zip(values(self));
         named
             .map(|(node, value)| {
-                let name = Label::plain(&node.name);
+                let lines = node.name.lines().map(Label::plain);
+                let name = lines.reduce(Label::over).unwrap_or_default();
                 let Some((before, after)) = &self.value else {
                     return name;
                 };

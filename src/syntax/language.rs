@@ -70,6 +70,17 @@ impl Language {
     }
 }
 
+/// HIP's and CUDA's words for where a function or a variable lives. The C++ grammar takes them
+/// for a type, and a built-in type after them for a name.
+#[cfg(feature = "lang-cpp")]
+const GPU_HIGHLIGHTS: &str = r#"
+([(identifier) (type_identifier)] @keyword.modifier
+  (#any-of? @keyword.modifier
+    "__global__" "__device__" "__host__" "__shared__" "__constant__" "__managed__"))
+((identifier) @type.builtin
+  (#any-of? @type.builtin "void" "bool" "char" "int" "float" "double" "size_t"))
+"#;
+
 pub fn all() -> Vec<Language> {
     [
         #[cfg(feature = "lang-rust")]
@@ -338,12 +349,13 @@ pub fn all() -> Vec<Language> {
         Language {
             name: "C++",
             aliases: &["c++", "cxx"],
-            extensions: &["cpp", "cc", "cxx", "hpp", "hh", "hxx", "ino"],
+            extensions: &["cpp", "cc", "cxx", "hpp", "hh", "hxx", "ino", "hip", "cu"],
             names: &[],
             grammar: super::grammars::cpp,
             highlights: &[
                 include_str!("../../grammars/cpp/queries/c/highlights.scm"),
                 include_str!("../../grammars/cpp/queries/cpp/highlights.scm"),
+                GPU_HIGHLIGHTS,
             ],
             injections: "",
             later_rules_win: true,

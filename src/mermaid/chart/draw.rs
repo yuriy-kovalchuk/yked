@@ -1,53 +1,42 @@
-//! Drawing an arranged flowchart.
+//! Drawing an arranged chart.
 
 use super::arrange::{Scene, Way, arrange};
-use super::shape::Paint;
-use super::{Flowchart, Line, Link, Node, Subgraph, Target};
+use super::{Group, Line, Link, Plan, Target};
 use crate::mermaid::geometry::{Point, Rect, Size};
-use crate::mermaid::svg::{Colors, Head, Style, Svg, readable_on};
-use crate::mermaid::{Diagram, Drawing, Error};
+use crate::mermaid::svg::{Colors, Head, Style, Svg};
+use crate::mermaid::{Drawing, Error};
 
-impl Diagram for Flowchart {
-    fn draw(&self, colors: &Colors) -> Result<Drawing, Error> {
-        let mut scene = arrange(self).ok_or(Error::TooLarge)?;
-        // the subgraph around another is drawn before it
-        scene.groups.sort_by_key(|&(group, _)| group);
-        let mut svg = Svg::default();
-        for &(group, rect) in &scene.groups {
-            draw_group(&mut svg, &self.groups[group], rect, colors);
-        }
-        for (link, way) in &scene.links {
-            draw_line(&mut svg, self, &self.links[*link], way, &scene, colors);
-        }
-        for &(group, rect) in &scene.groups {
-            draw_title(&mut svg, &self.groups[group], rect, colors);
-        }
-        for (link, way) in &scene.links {
-            draw_text(&mut svg, &self.links[*link], way, colors);
-        }
-        for &(node, rect) in &scene.nodes {
-            draw_node(&mut svg, &self.nodes[node], rect, colors);
-        }
-        let bounds = Rect::new(0.0, 0.0, scene.size.width, scene.size.height);
-        Ok(svg.finish(bounds, colors))
+pub fn draw(plan: &Plan, colors: &Colors) -> Result<Drawing, Error> {
+    let mut scene = arrange(plan).ok_or(Error::TooLarge)?;
+    // the group around another is drawn before it
+    scene.groups.sort_by_key(|&(group, _)| group);
+    let mut svg = Svg::default();
+    for &(group, rect) in &scene.groups {
+        draw_group(&mut svg, &plan.groups[group], rect, colors);
     }
+    for (link, way) in &scene.links {
+        draw_line(&mut svg, plan, &plan.links[*link], way, &scene, colors);
+    }
+    for &(group, rect) in &scene.groups {
+        draw_title(&mut svg, &plan.groups[group], rect, colors);
+    }
+    for (link, way) in &scene.links {
+        draw_text(&mut svg, &plan.links[*link], way, colors);
+    }
+    for &(node, rect) in &scene.nodes {
+        plan.nodes[node].draw(&mut svg, rect, colors);
+    }
+    let bounds = Rect::new(0.0, 0.0, scene.size.width, scene.size.height);
+    Ok(svg.finish(bounds, colors))
 }
 
-/// The colour of text over `style`: its own, one that can be read on a fill it names, or the
-/// theme's.
-fn text_color(style: &Style, colors: &Colors) -> String {
-    let on_fill = || style.fill.as_deref().and_then(readable_on);
-    let named = style.color.clone().or_else(on_fill);
-    named.unwrap_or_else(|| colors.text.to_string())
-}
-
-fn draw_group(svg: &mut Svg, group: &Subgraph, rect: Rect, colors: &Colors) {
+fn draw_group(svg: &mut Svg, group: &Group, rect: Rect, colors: &Colors) {
     let style = Style::filled(colors.group, colors.group_line).with(&group.style);
     svg.rect(rect, 4.0, &style);
 }
 
-/// A subgraph's title, over the lines that go in through it.
-fn draw_title(svg: &mut Svg, group: &Subgraph, rect: Rect, colors: &Colors) {
+/// A group's title, over the lines that go in through it.
+fn draw_title(svg: &mut Svg, group: &Group, rect: Rect, colors: &Colors) {
     let at = Point::new(
         rect.center().x,
         rect.y + 8.0 + group.title.size.height / 2.0,
@@ -57,49 +46,17 @@ fn draw_title(svg: &mut Svg, group: &Subgraph, rect: Rect, colors: &Colors) {
         ..Style::default()
     };
     svg.rect(Rect::around(at, group.title.size), 0.0, &back);
-    svg.label(&group.title, at, &text_color(&group.style, colors));
+    svg.label(&group.title, at, &group.style.text_color(colors));
 }
 
-fn draw_node(svg: &mut Svg, node: &Node, rect: Rect, colors: &Colors) {
-    let outline = node.shape.outline(Size::new(rect.width, rect.height));
-    let style = Style::filled(colors.node, colors.node_line).with(&node.style);
-    let line = Style {
-        fill: Some("none".to_string()),
-        ..style.clone()
-    };
-    let solid = Style {
-        fill: style.stroke.clone(),
-        ..style.clone()
-    };
-    for (paint, path) in &outline.parts {
-        let style = match paint {
-            Paint::Filled => &style,
-            Paint::Line => &line,
-            Paint::Solid => &solid,
-        };
-        svg.path(path, rect.center(), style);
-    }
-    if !node.shape.is_wordless() {
-        let at = rect.center().moved(0.0, outline.label_shift);
-        svg.label(&node.label, at, &text_color(&node.style, colors));
-    }
-}
-
-fn draw_line(
-    svg: &mut Svg,
-    chart: &Flowchart,
-    link: &Link,
-    way: &Way,
-    scene: &Scene,
-    colors: &Colors,
-) {
+fn draw_line(svg: &mut Svg, plan: &Plan, link: &Link, way: &Way, scene: &Scene, colors: &Colors) {
     if link.line == Line::Hidden {
         return;
     }
     let mut points = way.points.clone();
-    leave(&mut points, &border(chart, scene, link.from));
+    leave(&mut points, &border(plan, scene, link.from));
     points.reverse();
-    leave(&mut points, &border(chart, scene, link.to));
+    leave(&mut points, &border(plan, scene, link.to));
     points.reverse();
     if points.len() < 2 {
         return;
@@ -139,7 +96,7 @@ fn draw_text(svg: &mut Svg, link: &Link, way: &Way, colors: &Colors) {
 }
 
 /// The corners of what a link leads to.
-fn border(chart: &Flowchart, scene: &Scene, target: Target) -> Vec<Point> {
+fn border(plan: &Plan, scene: &Scene, target: Target) -> Vec<Point> {
     let find = |boxes: &[(usize, Rect)], wanted: usize| {
         let found = boxes.iter().find(|(index, _)| *index == wanted);
         found.map_or_else(Rect::default, |&(_, rect)| rect)
@@ -148,7 +105,7 @@ fn border(chart: &Flowchart, scene: &Scene, target: Target) -> Vec<Point> {
         Target::Node(node) => {
             let rect = find(&scene.nodes, node);
             let size = Size::new(rect.width, rect.height);
-            let corners = chart.nodes[node].shape.outline(size).border;
+            let corners = plan.nodes[node].border(size);
             let center = rect.center();
             corners
                 .iter()

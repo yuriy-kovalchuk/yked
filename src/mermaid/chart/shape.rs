@@ -1,4 +1,4 @@
-//! The shapes of a flowchart's nodes. Each is a row of [`SHAPES`]: the names Mermaid has for it,
+//! The shapes Mermaid has for boxes. Each is a row of [`SHAPES`]: the names Mermaid has for it,
 //! how large it is around a label, and its outline at a size.
 
 use std::fmt::Write;

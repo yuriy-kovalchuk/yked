@@ -5,6 +5,7 @@
 //! that has them. What is drawn means what Mermaid's own picture does, without being the same to
 //! the pixel.
 
+mod chart;
 mod flowchart;
 mod geometry;
 mod label;

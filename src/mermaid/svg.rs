@@ -88,6 +88,14 @@ impl Style {
         style
     }
 
+    /// The colour of text over it: its own, one that can be read on a fill it names, or the
+    /// theme's.
+    pub fn text_color(&self, colors: &Colors) -> String {
+        let on_fill = || self.fill.as_deref().and_then(readable_on);
+        let named = self.color.clone().or_else(on_fill);
+        named.unwrap_or_else(|| colors.text.to_string())
+    }
+
     /// This style with what `over` names in its place.
     pub fn with(self, over: &Self) -> Self {
         let pick = |new: &Option<String>, old| new.clone().or(old);

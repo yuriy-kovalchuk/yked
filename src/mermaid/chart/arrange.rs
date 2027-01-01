@@ -1,19 +1,19 @@
-//! Where a flowchart's parts go. A subgraph with a direction of its own is arranged by itself
+//! Where a chart's parts go. A group with a direction of its own is arranged by itself
 //! first, and then is one box in what is around it; all others are laid out with their parent.
 
 use std::collections::HashMap;
 
-use super::{Direction, Flowchart, Target};
+use super::{Direction, Plan, Target};
 use crate::mermaid::geometry::{Point, Rect, Size};
 use crate::mermaid::label::Label;
 use crate::mermaid::layered::{self, Edge, End, Extent, Graph};
 
-/// Between a subgraph's edge and what is in it.
+/// Between a group's edge and what is in it.
 const PADDING: f32 = 16.0;
 /// The room a link from a node to itself takes beside it.
 const LOOP: f32 = 30.0;
 
-/// Where the nodes, subgraphs and links that are shown went.
+/// Where the nodes, groups and links that are shown went.
 #[derive(Debug, Default)]
 pub struct Scene {
     pub nodes: Vec<(usize, Rect)>,
@@ -44,7 +44,7 @@ impl Scene {
 }
 
 /// Arranges all of `chart`; `None` when it is too large.
-pub fn arrange(chart: &Flowchart) -> Option<Scene> {
+pub fn arrange(chart: &Plan) -> Option<Scene> {
     let arranger = Arranger {
         chart,
         is_apart: (0..chart.groups.len())
@@ -54,9 +54,9 @@ pub fn arrange(chart: &Flowchart) -> Option<Scene> {
     arranger.inside(None, chart.direction)
 }
 
-/// Whether a subgraph is arranged by itself: it names a direction, and no link goes in or out of
+/// Whether a group is arranged by itself: it names a direction, and no link goes in or out of
 /// it, or it holds nothing.
-fn is_apart(chart: &Flowchart, group: usize) -> bool {
+fn is_apart(chart: &Plan, group: usize) -> bool {
     let is_in = |target| chart.around(target).any(|around| around == group);
     let is_empty = !(0..chart.nodes.len()).any(|node| is_in(Target::Node(node)))
         && !(0..chart.groups.len()).any(|inner| is_in(Target::Group(inner)));
@@ -67,17 +67,17 @@ fn is_apart(chart: &Flowchart, group: usize) -> bool {
 /// A box of the layout.
 enum Member {
     Node(usize),
-    /// A subgraph arranged by itself.
+    /// A group arranged by itself.
     Group(usize, Scene),
 }
 
 struct Arranger<'a> {
-    chart: &'a Flowchart,
+    chart: &'a Plan<'a>,
     is_apart: Vec<bool>,
 }
 
 impl Arranger<'_> {
-    /// The subgraph that is arranged by itself around `target`.
+    /// The group that is arranged by itself around `target`.
     fn home(&self, target: Target) -> Option<usize> {
         let mut around = self.chart.around(target);
         around.find(|&group| self.is_apart[group])
@@ -88,7 +88,7 @@ impl Arranger<'_> {
         let chart = self.chart;
         let mut graph = Graph::default();
         let mut ends = HashMap::new();
-        // the subgraphs laid out here, by their number in the layout
+        // the groups laid out here, by their number in the layout
         let mut groups = Vec::new();
         let mut members = Vec::new();
         for (index, group) in chart.groups.iter().enumerate() {
@@ -128,7 +128,7 @@ impl Arranger<'_> {
         for (index, node) in chart.nodes.iter().enumerate() {
             let target = Target::Node(index);
             if self.home(target) == root {
-                let size = node.shape.size_around(node.label.size);
+                let size = node.size();
                 add(target, size, Member::Node(index));
             }
         }
@@ -181,7 +181,7 @@ impl Arranger<'_> {
             match member {
                 Member::Node(index) => {
                     let node = &chart.nodes[index];
-                    let size = node.shape.size_around(node.label.size);
+                    let size = node.size();
                     scene.nodes.push((index, Rect::around(center, size)));
                 }
                 Member::Group(index, inner) => {
@@ -197,7 +197,7 @@ impl Arranger<'_> {
         Some(scene)
     }
 
-    /// The room between a subgraph's edge and what is in it, in the layout's directions.
+    /// The room between a group's edge and what is in it, in the layout's directions.
     fn padding(&self, group: usize, direction: Direction) -> Extent {
         let title = self.chart.groups[group].title.size;
         let top = PADDING + title.height;
@@ -207,12 +207,12 @@ impl Arranger<'_> {
             top,
             bottom,
         };
-        // sideways, nothing but its contents makes a subgraph as wide as its title
+        // sideways, nothing but its contents makes a group as wide as its title
         let is_in = |target| self.chart.around(target).any(|around| around == group);
         let widest = (0..self.chart.nodes.len())
             .filter(|&node| is_in(Target::Node(node)))
             .map(|node| &self.chart.nodes[node])
-            .map(|node| node.shape.size_around(node.label.size).width)
+            .map(|node| node.size().width)
             .fold(0.0, f32::max);
         let has_links = self
             .chart
@@ -269,7 +269,7 @@ impl Arranger<'_> {
             return Way::default();
         };
         let node = &self.chart.nodes[node];
-        let size = turned(turn.direction, node.shape.size_around(node.label.size));
+        let size = turned(turn.direction, node.size());
         let center = layout.nodes[at];
         let inner = self.loops(link.from).take_while(|&other| other != index);
         let inner: Vec<f32> = inner
@@ -339,7 +339,7 @@ fn padded(size: Size) -> Size {
     Size::new(size.width + 12.0, size.height + 6.0)
 }
 
-/// The size of a subgraph around `inner`.
+/// The size of a group around `inner`.
 fn framed(title: &Label, inner: Size) -> Size {
     let is_empty = inner.height == 0.0;
     Size::new(

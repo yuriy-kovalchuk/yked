@@ -1,0 +1,64 @@
+//! What a diagram says about looks: `classDef`, `class` and `style`, which may come before or
+//! after the things they name.
+
+use std::collections::HashMap;
+
+use crate::mermaid::source::unquoted;
+use crate::mermaid::svg::Style;
+
+#[derive(Debug, Default)]
+pub struct Styles {
+    classes: HashMap<String, Style>,
+    /// The classes each thing has.
+    given: HashMap<String, Vec<String>>,
+    /// What `style` says of each.
+    own: HashMap<String, Vec<Style>>,
+}
+
+impl Styles {
+    /// `classDef hot,warm fill:#f00`
+    pub fn define(&mut self, text: &str) {
+        let (names, style) = text.split_once([' ', '\t']).unwrap_or((text, ""));
+        let style = Style::read(style);
+        for name in names.split(',') {
+            self.classes.insert(name.trim().to_string(), style.clone());
+        }
+    }
+
+    /// `class A,B hot`
+    pub fn classify(&mut self, text: &str) {
+        let (ids, class) = text.trim().rsplit_once([' ', '\t']).unwrap_or((text, ""));
+        for id in ids.split(',') {
+            self.give(unquoted(id.trim()), class);
+        }
+    }
+
+    /// `A:::hot`
+    pub fn give(&mut self, id: &str, class: &str) {
+        let classes = self.given.entry(id.to_string()).or_default();
+        classes.extend(class.split(',').map(|class| class.trim().to_string()));
+    }
+
+    /// `style A,B fill:#f00`
+    pub fn style(&mut self, text: &str) {
+        let (ids, style) = text.split_once([' ', '\t']).unwrap_or((text, ""));
+        let style = Style::read(style);
+        for id in ids.split(',') {
+            let own = self.own.entry(unquoted(id.trim()).to_string());
+            own.or_default().push(style.clone());
+        }
+    }
+
+    /// All that is said of `id`: the default class, its classes, and its own style over them.
+    pub fn of(&self, id: &str) -> Style {
+        let given = self.given.get(id).into_iter().flatten();
+        let named = given.filter_map(|class| self.classes.get(class));
+        let own = self.own.get(id).into_iter().flatten();
+        self.classes
+            .get("default")
+            .into_iter()
+            .chain(named)
+            .chain(own)
+            .fold(Style::default(), Style::with)
+    }
+}

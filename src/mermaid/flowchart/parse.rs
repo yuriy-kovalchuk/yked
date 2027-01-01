@@ -2,9 +2,11 @@
 
 use std::collections::HashMap;
 
-use super::shape::Shape;
-use super::{Direction, Flowchart, Line, Link, Node, Subgraph, Target};
+use super::Flowchart;
 use crate::mermaid::Error;
+use crate::mermaid::chart::shape::Shape;
+use crate::mermaid::chart::styles::Styles;
+use crate::mermaid::chart::{Direction, Group, Line, Link, Shaped, Target};
 use crate::mermaid::label::{Label, WRAP_WIDTH};
 use crate::mermaid::source::{Cursor, Source, settings, unquoted};
 use crate::mermaid::svg::{Head, Style};
@@ -49,8 +51,7 @@ pub fn read(source: &Source) -> Result<Flowchart, Error> {
         by_id: HashMap::new(),
         open: Vec::new(),
         link_text: 0,
-        classes: HashMap::new(),
-        styles: Vec::new(),
+        styles: Styles::default(),
         link_styles: Vec::new(),
     };
     parser.cursor.skip_spaces();
@@ -71,7 +72,6 @@ struct Written {
     shape: &'static Shape,
     /// Whether it says more than its name.
     is_described: bool,
-    classes: Vec<String>,
     group: Option<usize>,
 }
 
@@ -97,7 +97,6 @@ struct WrittenGroup {
     title: String,
     parent: Option<usize>,
     direction: Option<Direction>,
-    classes: Vec<String>,
     is_collapsed: bool,
 }
 
@@ -112,9 +111,7 @@ struct Parser<'a> {
     open: Vec<(usize, Vec<usize>)>,
     /// How much text is on the links so far.
     link_text: usize,
-    classes: HashMap<String, Style>,
-    /// What `style` says, by id.
-    styles: Vec<(String, Style)>,
+    styles: Styles,
     /// What `linkStyle` says; `None` for all links.
     link_styles: Vec<(Option<usize>, Style)>,
 }
@@ -149,19 +146,9 @@ impl Parser<'_> {
                     self.groups[group].direction = direction;
                 }
             }
-            "classDef" => self.class_def(),
-            "class" => {
-                let line = self.cursor.directive();
-                let (ids, class) = line.rsplit_once([' ', '\t']).unwrap_or((line, ""));
-                for id in ids.split(',') {
-                    self.add_class(unquoted(id.trim()), class);
-                }
-            }
-            "style" => {
-                let line = self.cursor.directive();
-                let (id, style) = line.split_once([' ', '\t']).unwrap_or((line, ""));
-                self.styles.push((id.to_string(), Style::read(style)));
-            }
+            "classDef" => self.styles.define(self.cursor.directive()),
+            "class" => self.styles.classify(self.cursor.directive()),
+            "style" => self.styles.style(self.cursor.directive()),
             "linkStyle" => self.link_style(),
             "click" | "href" | "accTitle" => drop(self.cursor.line()),
             "accDescr" => {
@@ -225,7 +212,6 @@ impl Parser<'_> {
             title: unquoted(title.trim()).to_string(),
             parent,
             direction: None,
-            classes: Vec::new(),
             is_collapsed: false,
         });
     }
@@ -241,15 +227,6 @@ impl Parser<'_> {
         Ok(())
     }
 
-    fn class_def(&mut self) {
-        let line = self.cursor.directive();
-        let (names, style) = line.split_once([' ', '\t']).unwrap_or((line, ""));
-        let style = Style::read(style);
-        for name in names.split(',') {
-            self.classes.insert(name.trim().to_string(), style.clone());
-        }
-    }
-
     fn link_style(&mut self) {
         let line = self.cursor.directive();
         let (links, style) = line.split_once([' ', '\t']).unwrap_or((line, ""));
@@ -260,18 +237,6 @@ impl Parser<'_> {
                 Err(_) if link.trim() == "default" => self.link_styles.push((None, style.clone())),
                 Err(_) => {}
             }
-        }
-    }
-
-    fn add_class(&mut self, id: &str, class: &str) {
-        let class = class.trim().to_string();
-        if let Some(group) = self.groups.iter_mut().find(|group| group.id == id) {
-            group.classes.push(class);
-        } else if let Some(&node) = self.by_id.get(id) {
-            self.nodes[node].classes.push(class);
-        } else if let Some(style) = self.classes.get(&class) {
-            // a link's
-            self.styles.push((id.to_string(), style.clone()));
         }
     }
 
@@ -365,7 +330,6 @@ impl Parser<'_> {
                 id: id.clone(),
                 shape: Shape::named("rect").expect("it is in the table"),
                 is_described: false,
-                classes: Vec::new(),
                 group: None,
             });
             self.nodes.len() - 1
@@ -388,7 +352,7 @@ impl Parser<'_> {
         while self.cursor.eat(":::") || self.cursor.eat(",") {
             // a name as a node's is, which ends where a link starts
             let class = name(&mut self.cursor);
-            self.nodes[node].classes.push(class);
+            self.styles.give(&id, &class);
         }
         Ok(node)
     }
@@ -528,14 +492,6 @@ impl Parser<'_> {
             }
             outermost
         };
-        let style_of = |id: &str, classes: &[String]| {
-            let all = self.classes.get("default").into_iter();
-            let named = classes.iter().filter_map(|class| self.classes.get(class));
-            let own = self.styles.iter().filter(|(name, _)| name == id);
-            all.chain(named)
-                .chain(own.map(|(_, style)| style))
-                .fold(Style::default(), Style::with)
-        };
         let mut targets = Vec::new();
         for node in &self.nodes {
             let named = group_named
@@ -545,10 +501,10 @@ impl Parser<'_> {
                 (Some(&group), _) => Target::Group(hidden_in(Some(group)).unwrap_or(group)),
                 (None, Some(group)) => Target::Group(group),
                 (None, None) => {
-                    self.chart.nodes.push(Node {
+                    self.chart.nodes.push(Shaped {
                         label: Label::new(&node.text, WRAP_WIDTH),
                         shape: node.shape,
-                        style: style_of(&node.id, &node.classes),
+                        style: self.styles.of(&node.id),
                         group: node.group,
                     });
                     Target::Node(self.chart.nodes.len() - 1)
@@ -563,7 +519,7 @@ impl Parser<'_> {
         // one name can be on many links
         let mut own: HashMap<&str, Style> = HashMap::new();
         for id in self.links.iter().filter_map(|link| link.id.as_deref()) {
-            own.entry(id).or_insert_with(|| style_of(id, &[]));
+            own.entry(id).or_insert_with(|| self.styles.of(id));
         }
         for (index, link) in self.links.iter().enumerate() {
             let (from, to) = (targets[link.from], targets[link.to]);
@@ -595,9 +551,9 @@ impl Parser<'_> {
                 continue;
             }
             numbers[index] = Some(self.chart.groups.len());
-            self.chart.groups.push(Subgraph {
+            self.chart.groups.push(Group {
                 title: Label::new(&group.title, WRAP_WIDTH),
-                style: style_of(&group.id, &group.classes),
+                style: self.styles.of(&group.id),
                 parent: group.parent.and_then(|parent| numbers[parent]),
                 direction: group.direction,
             });

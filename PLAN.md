@@ -9,8 +9,9 @@ start the next one until `make check` is green.
 
 ## M4: IDE shell
 
-- Mermaid (`src/mermaid/`): the types not drawn yet (timeline, quadrant, XY chart, journey, C4,
-  block, kanban, Sankey ...). Math in labels is a question of its own (about 1 MB).
+- Mermaid (`src/mermaid/`): the types not drawn yet (requirement, block, C4, architecture, use
+  case, swimlanes; then Venn, Wardley, ZenUML, event modeling, railroad ...). Math in labels is a
+  question of its own (about 1 MB).
 - → verify: a manual pass in Ghostty and one other terminal.
 
 ## M7: Git

@@ -95,6 +95,22 @@ pub fn unquoted(text: &str) -> &str {
     text
 }
 
+/// The word a line starts with, and what follows it.
+pub fn first_word(line: &str) -> (&str, &str) {
+    let (word, rest) = line.split_once([' ', '\t']).unwrap_or((line, ""));
+    (word, rest.trim())
+}
+
+/// `text` cut at each `separator` that is not in quotes.
+pub fn split_outside_quotes(text: &str, separator: char) -> impl Iterator<Item = &str> {
+    let mut is_quoted = false;
+    text.split(move |c| {
+        is_quoted ^= c == '"';
+        c == separator && !is_quoted
+    })
+    .map(str::trim)
+}
+
 /// The settings between the braces of `@{ shape: rect, "label": "a, b" }`.
 pub fn settings(text: &str) -> Vec<(String, String)> {
     let mut quote = None;

@@ -2,8 +2,8 @@
 //!
 //! Each diagram type is a [`Diagram`] with a parser and a drawer of its own, which [`read`] picks
 //! by the word the text starts with; [`chart`] arranges and draws boxes joined by lines, for
-//! every type that is made of them. What is drawn means what Mermaid's own picture does, without being the same to
-//! the pixel.
+//! every type that is made of them. What is drawn means what Mermaid's own picture does, without
+//! being the same to the pixel.
 
 mod chart;
 mod class;
@@ -13,14 +13,27 @@ mod flowchart;
 mod gantt;
 mod geometry;
 mod git_graph;
+mod journey;
+mod kanban;
 mod label;
 mod layered;
+mod legend;
 mod mindmap;
+mod nesting;
+mod packet;
+mod palette;
 mod pie;
+mod quadrant;
+mod radar;
+mod sankey;
 mod sequence;
 mod source;
 mod state;
 mod svg;
+mod timeline;
+mod tree_view;
+mod treemap;
+mod xy_chart;
 
 use source::Source;
 pub use svg::{Colors, Rgb};
@@ -88,9 +101,19 @@ fn read(source: &Source) -> Result<Box<dyn Diagram>, Error> {
         "erDiagram" => Box::new(entity::read(source)?),
         "gantt" => Box::new(gantt::read(source)?),
         "gitGraph" => Box::new(git_graph::read(source)?),
+        "journey" => Box::new(journey::read(source)?),
+        "kanban" => Box::new(kanban::read(source)?),
         "mindmap" => Box::new(mindmap::read(source)?),
+        "packet" | "packet-beta" => Box::new(packet::read(source)?),
         "pie" => Box::new(pie::read(source)?),
+        "quadrantChart" => Box::new(quadrant::read(source)?),
+        "radar" | "radar-beta" => Box::new(radar::read(source)?),
+        "sankey" | "sankey-beta" => Box::new(sankey::read(source)?),
         "sequenceDiagram" => Box::new(sequence::read(source)?),
+        "timeline" => Box::new(timeline::read(source)?),
+        "treeView" | "treeView-beta" => Box::new(tree_view::read(source)?),
+        "treemap" | "treemap-beta" => Box::new(treemap::read(source)?),
+        "xychart" | "xychart-beta" => Box::new(xy_chart::read(source)?),
         _ => return Err(Error::Unsupported),
     })
 }

@@ -78,6 +78,22 @@ fn a_drawing_is_well_formed_and_has_its_words() {
         (GIT, &["main", "dev", "first", "v2", "cherry-pick: x"]),
         (MINDMAP, &["Middle", "Bang", "lines", "Six", "Plain"]),
         (PIE, &["Pets", "Dogs [386]", "82%"]),
+        (
+            TIMELINE,
+            &["Long ago", "It began", "Later", "Three at 10:30"],
+        ),
+        (JOURNEY, &["My day", "Work", "Make tea", "Cat"]),
+        (QUADRANT, &["Reach", "High", "Bad ", "Grow", "A"]),
+        (
+            XY_CHART,
+            &["Sales", "feb, mar", "In $", "Bars", "Peak", "40", "12"],
+        ),
+        (RADAR, &["Grades", "Math", "s", "Alice", "b"]),
+        (PACKET, &["TCP", "Source Port", "URG", "Rest of it", "31"]),
+        (KANBAN, &["Todo", "Write, soon", "X-7", "me", "Done & gone"]),
+        (TREEMAP, &["Budget", "Pay", "700,000", "701,200.5"]),
+        (TREE_VIEW, &["src/", "a.rs", "the start", "b c"]),
+        (SANKEY, &["Homes, all", "56.25", "The \"end\"", "Grid"]),
     ] {
         let drawing = draw(text, &COLORS).unwrap();
         assert!(drawing.width > 50.0 && drawing.height > 50.0);
@@ -96,7 +112,7 @@ fn a_drawing_is_well_formed_and_has_its_words() {
 
 #[test]
 fn a_type_that_is_not_drawn_says_so() {
-    for text in ["", "timeline\n2002 : a", "nonsense"] {
+    for text in ["", "wardley-beta\na", "nonsense"] {
         assert_eq!(draw(text, &COLORS), Err(Error::Unsupported), "{text}");
     }
 }
@@ -105,7 +121,8 @@ fn a_type_that_is_not_drawn_says_so() {
 fn nothing_typed_halfway_breaks_it() {
     // as it is while somebody types, and with any one char missing
     for text in [
-        FLOWCHART, SEQUENCE, CLASS, STATE, ENTITY, GANTT, GIT, MINDMAP, PIE,
+        FLOWCHART, SEQUENCE, CLASS, STATE, ENTITY, GANTT, GIT, MINDMAP, PIE, TIMELINE, JOURNEY,
+        QUADRANT, XY_CHART, RADAR, PACKET, KANBAN, TREEMAP, TREE_VIEW, SANKEY,
     ] {
         for (at, c) in text.char_indices() {
             let _ = draw(&text[..at], &COLORS);
@@ -125,6 +142,28 @@ fn a_huge_diagram_is_refused() {
         Err(Error::TooLarge)
     );
 }
+
+const TIMELINE: &str = "timeline TD\ntitle Long ago\n2000 : It began<br>here\nsection Later\n\
+    2004 : One : Two\n : Three at 10:30";
+const JOURNEY: &str = "journey\ntitle My day\nsection Work\nMake tea: 5: Me\nDo it: 1: Me, Cat\n\
+    section Home\nSit: 3";
+const QUADRANT: &str = "quadrantChart\ntitle Reach\nx-axis Low --> High\ny-axis \"Bad ❤\"\n\
+    quadrant-1 Grow\nquadrant-3 Stop\nA: [0.3, 0.6]\nB:::hot: [0, 1] radius: 9, color: red\n\
+    classDef hot stroke-width: 3px, stroke-color: #0f0";
+const XY_CHART: &str = "---\nconfig:\n  xyChart:\n    showDataLabel: true\n---\n\
+    xychart horizontal\ntitle \"Sales\"\nx-axis Month [jan, \"feb, mar\"]\n\
+    y-axis \"In $\" -10 --> 50\nbar \"Bars\" [12, -3]\nline [20 \"Peak\", 7.5]";
+const RADAR: &str = "radar\ntitle Grades\naxis m[\"Math\"], s, e[\"English\"]\n\
+    curve a[\"Alice\"]{1, 2, 3}, b{ m: 3, e: 1, s: 2 }\nmax 4\nmin 0\nticks 3\ngraticule polygon";
+const PACKET: &str = "packet\ntitle TCP\n0-15: \"Source Port\"\n16: \"URG\"\n+30: \"Rest of it\"";
+const KANBAN: &str = "kanban\n  Todo\n    [Write, soon]\n    a[Ship]@{ ticket: X-7, assigned: 'me', \
+    priority: 'High' }\n  done[Done & gone]";
+const TREEMAP: &str = "treemap\n\"Budget\"\n    \"Pay\": 700000\n    \"Rest\":::hot\n        \
+    \"Tea\": 1200.5\n        \"Nothing\": 0\nclassDef hot fill:#f96,stroke:#333;";
+const TREE_VIEW: &str = "treeView\n├── src/\n│   ├── a.rs :::highlight icon(x:y) ## the start\n\
+    │   └── \"b c\"\n└── README.md";
+const SANKEY: &str = "sankey\n\nGrid,\"Homes, all\",113.7\nGrid,Lost,56.25\nWind,Grid,170\n\
+    Lost,\"The \"\"end\"\"\",3";
 
 fn svg(text: &str) -> String {
     draw(text, &COLORS).unwrap().svg
@@ -466,6 +505,8 @@ fn a_gantt_axis_writes_no_date_twice() {
 #[test]
 fn no_text_takes_long_to_read() {
     let many = |text: &str, times: usize| text.repeat(times);
+    let numbered =
+        |count: usize, line: fn(usize) -> String| (0..count).map(line).collect::<String>();
     let slow = [
         format!(
             "flowchart TD\nA\nclass {}A {}x",
@@ -490,6 +531,34 @@ fn no_text_takes_long_to_read() {
         ),
         format!("gantt\n{}", many("a:1d\n", 9000)),
         format!("gantt\nA:{}1d", many("done,", 9000)),
+        format!("timeline\n{}", many("a : b\n", 8000)),
+        format!("timeline\na{}", many(": b", 16_000)),
+        format!("journey\n{}", numbered(6000, |n| format!("a:1:{n}\n"))),
+        format!("quadrantChart\n{}", many("a:[0,0]\n", 6000)),
+        format!(
+            "xychart\nbar [1{}]\nline [1{}]",
+            many(",1", 12_000),
+            many(",1", 12_000)
+        ),
+        format!("xychart\n{}", many("bar [1]\n", 6000)),
+        format!("radar\naxis {}", numbered(8000, |n| format!("a{n},")) + "z"),
+        format!("radar\naxis a\n{}", many("curve c{1}\n", 4500)),
+        format!("packet\n{}", many("+1:a\n", 9000)),
+        format!("kanban\n{}", many("a\n b\n", 9000)),
+        format!("treemap\n{}", many("a:1\n", 12_000)),
+        format!(
+            "treemap\n{}",
+            numbered(300, |n| format!("{}a\n", " ".repeat(n)))
+        ),
+        format!("treeView\n{}", many("a\n b\n", 9000)),
+        format!(
+            "sankey\n{}",
+            numbered(1200, |n| format!("{},{},1\n", n % 500, n % 500 + 1))
+        ),
+        format!(
+            "sankey\n{}",
+            numbered(1200, |n| format!("{},{},1\n", n % 30, 30 + n % 41))
+        ),
     ];
     let mut late = Vec::new();
     for text in &slow {

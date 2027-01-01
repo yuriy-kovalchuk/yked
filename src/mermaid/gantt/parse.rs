@@ -8,7 +8,7 @@ use super::date::{self, DAY, Duration, Moment, WEEKDAYS};
 use super::ticks::Step;
 use super::{Gantt, Kind, Look, Section, Task};
 use crate::mermaid::Error;
-use crate::mermaid::source::{Cursor, Source, unquoted};
+use crate::mermaid::source::{Cursor, Source, first_word, unquoted};
 use crate::mermaid::svg::Style;
 
 /// The longest format of a date.
@@ -124,8 +124,7 @@ impl<'a> Reader<'a> {
             }
             _ => {}
         }
-        let (word, rest) = line.split_once([' ', '\t']).unwrap_or((line, ""));
-        let rest = rest.trim();
+        let (word, rest) = first_word(line);
         if !KEYWORDS.contains(&word) {
             return self.task(line, &here);
         }

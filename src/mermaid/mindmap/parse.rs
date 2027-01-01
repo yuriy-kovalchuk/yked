@@ -4,6 +4,7 @@ use super::{Mindmap, Node};
 use crate::mermaid::Error;
 use crate::mermaid::chart::shape::Shape;
 use crate::mermaid::label::{Label, WRAP_WIDTH};
+use crate::mermaid::nesting::Nesting;
 use crate::mermaid::source::{Cursor, Source, unquoted};
 
 pub fn read(source: &Source) -> Result<Mindmap, Error> {
@@ -12,8 +13,7 @@ pub fn read(source: &Source) -> Result<Mindmap, Error> {
         nodes: Vec::new(),
         colors_by_depth: source.config.get("mindmap.colorBy") == Some("depth"),
     };
-    // the nodes the text is in, with their indentation
-    let mut open: Vec<(usize, usize)> = Vec::new();
+    let mut nesting = Nesting::default();
     let mut branches = 0;
     while !cursor.is_done() {
         let indent = cursor.take_while(|c| matches!(c, ' ' | '\t' | '\r')).len();
@@ -23,19 +23,15 @@ pub fn read(source: &Source) -> Result<Mindmap, Error> {
             cursor.eat("\n");
             continue;
         }
-        while open.last().is_some_and(|&(other, _)| other >= indent) {
-            open.pop();
-        }
-        let parent = open.last().map(|&(_, node)| node);
+        let parent = nesting.place(indent, map.nodes.len());
         if parent.is_none() && !map.nodes.is_empty() {
             return Err(cursor.error("there can be only one root"));
         }
-        let depth = open.len();
+        let depth = nesting.depth();
         if depth == 1 {
             branches += 1;
         }
         let (text, shape) = node(&mut cursor)?;
-        open.push((indent, map.nodes.len()));
         map.nodes.push(Node {
             label: Label::new(text, WRAP_WIDTH),
             shape: Shape::named(shape).expect("a shape there is"),

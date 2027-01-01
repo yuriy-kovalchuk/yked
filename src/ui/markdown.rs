@@ -1860,7 +1860,7 @@ mod tests {
         // it wraps as other text does
         assert_eq!(shown[2..].join(" "), mistake);
         // a type yked does not know is no mistake
-        let page = with_images("```mermaid\ntimeline\n2002 : a\n```");
+        let page = with_images("```mermaid\nwardley-beta\na\n```");
         assert!(page.images.is_empty());
         assert_eq!(lines(&page).len(), 2);
         // and without images the code is all there is

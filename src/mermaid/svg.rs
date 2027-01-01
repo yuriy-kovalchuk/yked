@@ -153,6 +153,15 @@ impl Style {
         }
     }
 
+    /// Filled with `color`, which the diagram may name, on the theme's background.
+    pub fn in_color(color: &str, colors: &Colors) -> Self {
+        Self {
+            fill: Some(color.to_string()),
+            stroke: Some(colors.background.to_string()),
+            ..Self::default()
+        }
+    }
+
     /// Only a line, `width` pixels wide.
     pub fn line(stroke: Rgb, width: f32) -> Self {
         Self {
@@ -224,6 +233,11 @@ const NAMED_COLORS: &str = "\
 pub fn is_named_color(word: &str) -> bool {
     let mut names = NAMED_COLORS.split(' ');
     names.any(|name| name.eq_ignore_ascii_case(word))
+}
+
+/// `text` as a colour, if it is nothing but one.
+pub fn plain_color(text: &str) -> Option<String> {
+    Style::read(&format!("fill:{}", text.trim())).fill
 }
 
 /// Black or white, whichever can be read on `fill`; `None` for a colour yked can't read.
@@ -352,6 +366,36 @@ impl Svg {
             rect.height,
             style.attributes()
         );
+    }
+
+    /// A box with its text in the middle, which can be read on its fill.
+    pub fn block(&mut self, label: &Label, rect: Rect, style: &Style, colors: &Colors) {
+        self.rect(rect, 4.0, style);
+        self.label(label, rect.center(), &style.text_color(colors));
+    }
+
+    /// A circle of radius `radius` around `center`.
+    pub fn circle(&mut self, center: Point, radius: f32, style: &Style) {
+        let outline = format!(
+            "M-{radius} 0A{radius} {radius} 0 1 0 {radius} 0A{radius} {radius} 0 1 0 -{radius} 0Z"
+        );
+        self.path(&outline, center, style);
+    }
+
+    /// A colour that turns into another from `from` to `to`, and what to paint with to get it.
+    /// `name` is its own in the drawing.
+    pub fn gradient(&mut self, name: usize, ends: [(Point, &str); 2]) -> String {
+        let [(from, start), (to, end)] = ends;
+        let _ = write!(
+            self.body,
+            concat!(
+                r#"<linearGradient id="g{}" gradientUnits="userSpaceOnUse" x1="{:.1}" y1="{:.1}" "#,
+                r#"x2="{:.1}" y2="{:.1}"><stop offset="0" stop-color="{}"/>"#,
+                r#"<stop offset="1" stop-color="{}"/></linearGradient>"#
+            ),
+            name, from.x, from.y, to.x, to.y, start, end
+        );
+        format!("url(#g{name})")
     }
 
     /// An outline in SVG's path language, with its origin moved to `at`.

@@ -92,6 +92,29 @@ impl Label {
         self
     }
 
+    /// Its first line, cut to fit in `room`, with a sign that there is more.
+    pub fn shortened(mut self, room: f32) -> Self {
+        if self.size.width <= room && self.lines.len() < 2 {
+            return self;
+        }
+        self.lines.truncate(1);
+        let mut left = room - text_width("…", false);
+        if left < 0.0 {
+            return Self::default();
+        }
+        for run in self.lines.iter_mut().flatten() {
+            let end = run.text.char_indices().find(|&(at, c)| {
+                left -= text_width(&run.text[at..at + c.len_utf8()], run.bold);
+                left < 0.0
+            });
+            run.text.truncate(end.map_or(run.text.len(), |(at, _)| at));
+        }
+        if let Some(run) = self.lines.iter_mut().flatten().next_back() {
+            run.text.push('…');
+        }
+        Self::of(self.lines)
+    }
+
     pub fn is_empty(&self) -> bool {
         self.lines.is_empty()
     }

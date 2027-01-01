@@ -2,17 +2,17 @@
 
 use std::f32::consts::{PI, TAU};
 
-use super::geometry::{Point, Rect, Size};
-use super::label::{LINE_HEIGHT, Label, text_width};
+use super::geometry::{Point, Rect};
+use super::label::{Label, text_width};
+use super::legend::Legend;
 use super::source::{Source, unquoted};
-use super::svg::{Align, Colors, Style, Svg};
+use super::svg::{Colors, Style, Svg};
 use super::{Diagram, Drawing, Error};
 
 const RADIUS: f32 = 150.0;
 /// How far the highlighted slice stands out.
 const OUT: f32 = 12.0;
-/// The side of a colour's square in the legend, and the room between the legend and the pie.
-const SQUARE: f32 = 16.0;
+/// The room between the legend and the pie.
 const GAP: f32 = 30.0;
 
 #[derive(Debug)]
@@ -23,7 +23,7 @@ pub struct Pie {
     /// Where the shares are written, and where the hole ends, as parts of the radius.
     text_at: f32,
     hole: f32,
-    legend: Legend,
+    legend_side: Side,
     highlighted: Option<String>,
 }
 
@@ -35,7 +35,7 @@ struct Slice {
 
 /// Where the legend is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Legend {
+enum Side {
     Top,
     Bottom,
     Left,
@@ -57,12 +57,12 @@ pub fn read(source: &Source) -> Result<Pie, Error> {
             .number("pie.donutHole")
             .unwrap_or(0.0)
             .clamp(0.0, 0.9),
-        legend: match config.get("pie.legendPosition") {
-            Some("top") => Legend::Top,
-            Some("bottom") => Legend::Bottom,
-            Some("left") => Legend::Left,
-            Some("center") => Legend::Center,
-            _ => Legend::Right,
+        legend_side: match config.get("pie.legendPosition") {
+            Some("top") => Side::Top,
+            Some("bottom") => Side::Bottom,
+            Some("left") => Side::Left,
+            Some("center") => Side::Center,
+            _ => Side::Right,
         },
         highlighted: config.get("pie.highlightSlice").map(str::to_string),
     };
@@ -158,44 +158,31 @@ impl Pie {
 
     /// Draws the legend beside `pie`, and gives the room both take.
     fn draw_legend(&self, svg: &mut Svg, pie: Rect, colors: &Colors) -> Rect {
-        let labels: Vec<Label> = self
-            .slices
-            .iter()
-            .map(|slice| {
-                let value = if self.shows_values {
-                    format!(" [{}]", slice.value)
-                } else {
-                    String::new()
-                };
-                Label::new(&format!("{}{value}", slice.name), 400.0)
-            })
-            .collect();
-        let row = |label: &Label| label.size.height.max(LINE_HEIGHT) + 4.0;
-        let width = labels.iter().map(|l| l.size.width).fold(0.0, f32::max);
-        let size = Size::new(width + SQUARE + 8.0, labels.iter().map(row).sum());
-        if labels.is_empty() {
+        let rows = self.slices.iter().enumerate().map(|(index, slice)| {
+            let value = if self.shows_values {
+                format!(" [{}]", slice.value)
+            } else {
+                String::new()
+            };
+            let name = Label::new(&format!("{}{value}", slice.name), 400.0);
+            (name, color_of(index, colors).to_string())
+        });
+        let legend = Legend::new(rows.collect());
+        if legend.is_empty() {
             return pie;
         }
+        let size = legend.size();
         let beside = GAP + size.width / 2.0 + pie.width / 2.0;
         let under = GAP + size.height / 2.0 + pie.height / 2.0;
-        let center = match self.legend {
-            Legend::Right => Point::new(beside, 0.0),
-            Legend::Left => Point::new(-beside, 0.0),
-            Legend::Top => Point::new(0.0, -under),
-            Legend::Bottom => Point::new(0.0, under),
-            Legend::Center => Point::default(),
+        let center = match self.legend_side {
+            Side::Right => Point::new(beside, 0.0),
+            Side::Left => Point::new(-beside, 0.0),
+            Side::Top => Point::new(0.0, -under),
+            Side::Bottom => Point::new(0.0, under),
+            Side::Center => Point::default(),
         };
         let place = Rect::around(center, size);
-        let mut y = place.y;
-        for (index, label) in labels.iter().enumerate() {
-            let fill = color_of(index, colors);
-            let square = Rect::new(place.x, y + (LINE_HEIGHT - SQUARE) / 2.0, SQUARE, SQUARE);
-            svg.rect(square, 2.0, &Style::filled(fill, colors.background));
-            let at = Point::new(square.right() + 8.0, y);
-            svg.text(label, at, Align::Start, &colors.text.to_string());
-            y += row(label);
-        }
-        pie.with(place)
+        pie.with(legend.draw(svg, Point::new(place.x, place.y), colors))
     }
 }
 
@@ -239,7 +226,7 @@ mod tests {
         let pie = read(&Source::read(text)).unwrap();
         assert_eq!(pie.title.as_deref(), Some("Pets: all"));
         assert!(pie.shows_values);
-        assert_eq!((pie.hole, pie.legend), (0.9, Legend::Left));
+        assert_eq!((pie.hole, pie.legend_side), (0.9, Side::Left));
         let slices: Vec<_> = pie.slices.iter().map(|s| (&*s.name, s.value)).collect();
         assert_eq!(slices, [("Dogs: big", 3.5), ("Cats", 1.0)]);
     }

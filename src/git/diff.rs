@@ -292,6 +292,22 @@ pub fn change_texts(root: &Path, change: &Change) -> Result<(String, String), St
     }
 }
 
+/// Whether `change` is of a link: one on disk, or one in the last commit. Its one line is where
+/// it points, so part of its change is no link at all.
+pub fn is_link_change(root: &Path, change: &Change) -> bool {
+    let is_link_now = std::fs::symlink_metadata(&change.path).is_ok_and(|it| it.is_symlink());
+    let was_link = || {
+        let path = change.old_path.as_ref().unwrap_or(&change.path);
+        let name = path.strip_prefix(root).ok().map(super::git_path)?.ok()?;
+        let listed = run(root, &["ls-tree", "HEAD", "--", name]).ok()?;
+        Some(listed.starts_with(LINK_MODE))
+    };
+    is_link_now || was_link() == Some(true)
+}
+
+/// How `git ls-tree` starts the line of a link.
+const LINK_MODE: &[u8] = b"120000 ";
+
 /// What git keeps of the file at `path`: its bytes, and for a link where it points, not what is
 /// there.
 fn content(path: &Path) -> io::Result<Vec<u8>> {

@@ -33,6 +33,10 @@ refuses a tag with no section or an empty one rather than publishing notes nobod
   - A paste answers no question and goes into no text under one.
   - `make uninstall PURGE=0` keeps `~/.yked`, and paths with a space in them are whole.
   - Settings of a project are not written through a link it came with.
+  - Replace in Files leaves a file alone that another program changes at that moment, and in a
+    line with more matches than are listed it replaces, and counts, the listed ones.
+  - A new, renamed or pasted file that a linked folder would take out of the project asks first,
+    naming where it would really be.
 - **Git**
   - Accepting a side of a conflicted link restores the link, instead of writing into the file it
     points to. The Commit dialog shows where a link points, not that file's text.
@@ -52,6 +56,9 @@ refuses a tag with no section or an empty one rather than publishing notes nobod
   - Merged files and rolled back lines keep their Windows line endings, and a merged file ends
     as the side that was taken does.
   - Blame works in SHA-256 repositories.
+  - A commit made by another yked or another program while this one is being made is no longer
+    undone by it: this one is refused, to be made again.
+  - A changed link is committed whole: with only some of its lines ticked it was no link.
 - **Crashes and freezes**
   - `:s///gc` answered with `a` where the replacement matches again (`:s/$/x/gc`).
   - Huge counts (`999999999u`, `p`, `n`, `rx` or `@a`), and macros that start themselves.
@@ -59,6 +66,8 @@ refuses a tag with no section or an empty one rather than publishing notes nobod
   - `p` after a `gp` at the end of a line, and `:d` with a register name that is no single letter.
   - Rolling back a line in a diff whose file changed underneath, and a damaged undo file.
   - Opening a device or a pipe.
+  - Search Everywhere opens at once in a huge project, and lists its files while you type.
+  - The preview of a Markdown file of more than 2 MB says so instead of laying it out.
 - **As in Neovim**
   - `:g//d` uses the last search; it deleted every line.
   - `\<` only matches where a word starts, and `\>` where one ends.
@@ -76,6 +85,7 @@ refuses a tag with no section or an empty one rather than publishing notes nobod
 - Marks stay in place on lines with accents or emoji, and folds open in every window when a file
   is read again.
 - Closing the Commit dialog after a question in it gives the keys back to the editor.
+- Undo history kept between runs is not mixed up between `a%/b` and `a/%b`.
 - Search Everywhere opens files with a backslash in their name, and the preview in Replace in
   Files follows what was replaced.
 

@@ -393,15 +393,16 @@ impl Buffer {
         }
     }
 
-    /// The undo file for this buffer's file: its full path with `%` as `%%` and `/` as `%`,
-    /// as Neovim names them; escaping `%` keeps two paths from sharing one file.
+    /// The undo file for this buffer's file: its full path with `/` as `%`, as Neovim names
+    /// them, and a `%` of its own as `%%_`, which keeps two paths from sharing one file: no
+    /// path has two `/` in a row, and the `_` ends the pair where a `/` comes next to it.
     fn undo_file(&self) -> Option<PathBuf> {
         let folder = self.undo_folder.as_ref()?;
         // `src/main.rs` is another file in every folder yked is started in
         let name = std::path::absolute(self.path.as_ref()?)
             .ok()?
             .to_string_lossy()
-            .replace('%', "%%")
+            .replace('%', "%%_")
             .replace('/', "%");
         Some(folder.join(name))
     }
@@ -721,6 +722,41 @@ mod tests {
         let mut second = reopened(slash);
         assert_eq!(second.text(), "two y");
         assert_eq!(second.undo(), Some(Position::new(0, 1)));
+    }
+
+    #[test]
+    fn a_percent_beside_a_slash_keeps_undo_files_apart_and_plain_names_as_they_were() {
+        let dir = crate::testing::TempDir::new("undofile-beside");
+        let undo = dir.join("undo");
+        // `%` as `%%` alone would name both %...a%%%b.txt
+        let paths = [dir.join("a%").join("b.txt"), dir.join("a").join("%b.txt")];
+        let opened = |path: &Path| {
+            let mut buffer = Buffer::open(path).unwrap();
+            buffer.keep_undo_in(&undo);
+            buffer
+        };
+        for (path, text) in paths.iter().zip(["one\n", "two\n"]) {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+            let mut buffer = opened(path);
+            buffer.insert(Position::new(0, 3), " x");
+            buffer.commit_change(Position::new(0, 1));
+            buffer.save().unwrap();
+        }
+        assert_eq!(std::fs::read_dir(&undo).unwrap().count(), 2);
+        for path in &paths {
+            assert_eq!(opened(path).undo(), Some(Position::new(0, 1)), "{path:?}");
+        }
+
+        // a path with no `%` is named as before, so the history it has is still found
+        let plain = dir.join("plain.txt");
+        std::fs::write(&plain, "one\n").unwrap();
+        let mut buffer = opened(&plain);
+        buffer.insert(Position::new(0, 3), " x");
+        buffer.commit_change(Position::new(0, 1));
+        buffer.save().unwrap();
+        let name = plain.to_string_lossy().replace('/', "%");
+        assert!(undo.join(name).is_file());
     }
 
     #[test]

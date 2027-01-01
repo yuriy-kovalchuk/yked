@@ -32,6 +32,9 @@ impl Session {
         if let Some(Popup::Branches(branches)) = &self.popup {
             return branches.is_comparing();
         }
+        if matches!(&self.popup, Some(Popup::Everywhere(it)) if it.files.is_listing()) {
+            return true;
+        }
         let find = self.popup.as_ref().and_then(Popup::text_search);
         find.is_some_and(FindInFiles::is_searching)
     }
@@ -45,7 +48,8 @@ impl Session {
             || !self.annotations.reads.is_empty()
             || (self.is_commit_shown && self.commit.is_counting())
             || self.git_panel.as_ref().is_some_and(GitPanel::is_loading)
-            || matches!(&self.popup, Some(Popup::Branches(it)) if it.is_comparing()))
+            || matches!(&self.popup, Some(Popup::Branches(it)) if it.is_comparing())
+            || matches!(&self.popup, Some(Popup::Everywhere(it)) if it.files.is_listing()))
             && Instant::now() < deadline
         {
             self.tick();

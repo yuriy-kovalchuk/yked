@@ -1181,6 +1181,7 @@ fn search_everywhere_draws_over_everything() {
     std::fs::write(root.join("src/main.rs"), "").unwrap();
     std::fs::write(root.join("notes.txt"), "").unwrap();
     let mut search = FileSearch::open(&root, FileFilter::default());
+    search.wait();
     for c in "main".chars() {
         search.type_char(c);
     }
@@ -1416,11 +1417,30 @@ fn the_find_popups_stay_empty_until_there_is_something_to_list() {
 }
 
 #[test]
+fn search_everywhere_says_that_its_files_are_being_listed() {
+    let root = crate::testing::TempDir::new("ui-everywhere-listing");
+    std::fs::write(root.join("a.rs"), "").unwrap();
+    let everywhere = crate::popup::Everywhere::new(&root, None, FileFilter::default());
+    let mut popup = Popup::Everywhere(Box::new(everywhere));
+    let has = |rows: &[String], text: &str| rows.iter().any(|row| row.contains(text));
+    let rows = popup_screen(&popup, 120, 30);
+    assert!(has(&rows, "Listing the files…"), "{rows:#?}");
+    assert!(!has(&rows, "Nothing found"), "{rows:#?}");
+    let Popup::Everywhere(everywhere) = &mut popup else {
+        unreachable!()
+    };
+    everywhere.files.wait();
+    let rows = popup_screen(&popup, 120, 30);
+    assert!(has(&rows, "a.rs") && has(&rows, "1 file"), "{rows:#?}");
+}
+
+#[test]
 fn search_everywhere_shows_sections_a_preview_and_its_keys() {
     let root = crate::testing::TempDir::new("ui-everywhere");
     std::fs::write(root.join("a.rs"), "fn alpha() {}\n").unwrap();
     std::fs::write(root.join("b.rs"), "fn beta() {}\n").unwrap();
     let mut everywhere = crate::popup::Everywhere::new(&root, None, FileFilter::default());
+    everywhere.files.wait();
     everywhere
         .files
         .set_recent([root.join("b.rs").as_path()].into_iter());

@@ -1,7 +1,11 @@
-//! Search Everywhere (files): the project's files, fuzzy-matched against what is typed.
+//! Search Everywhere (files): the project's files, fuzzy-matched against what is typed. They
+//! are listed on a background thread, so the popup opens at once in a project of any size.
 
 use std::cell::{Cell, Ref, RefCell};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
 
 use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Config, Matcher, Utf32Str};
@@ -26,6 +30,8 @@ pub struct SearchResult {
 
 pub struct FileSearch {
     root: PathBuf,
+    /// None once there are any to search.
+    listing: Option<Listing>,
     files: Vec<String>,
     /// The files shown lately, the last one first; listed apart until something is typed.
     recent: Vec<String>,
@@ -42,6 +48,44 @@ pub struct FileSearch {
     preview: RefCell<Option<(PathBuf, Result<Preview, &'static str>)>>,
 }
 
+/// The thread listing a project's files, until `FileSearch::poll` takes its list in.
+struct Listing {
+    receiver: Receiver<Vec<String>>,
+    /// Tells the thread to stop: nobody waits for its list any more.
+    cancel: Arc<AtomicBool>,
+}
+
+impl Listing {
+    /// Lists the files under `root` that `filter` lets through, in path order.
+    fn start(root: &Path, filter: FileFilter) -> Self {
+        let (sender, receiver) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (root, walk, stop) = (root.to_path_buf(), filter.walk(root), Arc::clone(&cancel));
+        std::thread::spawn(move || {
+            let mut files: Vec<String> = walk
+                .build()
+                .take_while(|_| !stop.load(Ordering::Relaxed))
+                .flatten()
+                .filter(|entry| entry.file_type().is_some_and(|kind| kind.is_file()))
+                .filter_map(|entry| {
+                    let relative = entry.path().strip_prefix(&root).ok()?;
+                    Some(relative.to_string_lossy().into_owned())
+                })
+                .collect();
+            files.sort();
+            // the popup may be gone; then nobody is listening, which is fine
+            let _ = sender.send(files);
+        });
+        Self { receiver, cancel }
+    }
+}
+
+impl Drop for Listing {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+}
+
 /// A row of the drawn list.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Row {
@@ -52,20 +96,47 @@ pub enum Row {
 }
 
 impl FileSearch {
-    /// Lists the files under `root` that `filter` lets through.
+    /// Searches the files under `root` that `filter` lets through, once they are listed:
+    /// `poll` takes the list in, and keys work meanwhile.
     pub fn open(root: &Path, filter: FileFilter) -> Self {
-        let mut files: Vec<String> = filter
-            .walk(root)
-            .build()
-            .flatten()
-            .filter(|entry| entry.file_type().is_some_and(|kind| kind.is_file()))
-            .filter_map(|entry| {
-                let relative = entry.path().strip_prefix(root).ok()?;
-                Some(relative.to_string_lossy().into_owned())
-            })
-            .collect();
-        files.sort();
-        Self::listed(root, files)
+        let mut search = Self::listed(root, Vec::new());
+        search.listing = Some(Listing::start(root, filter));
+        search
+    }
+
+    pub fn is_listing(&self) -> bool {
+        self.listing.is_some()
+    }
+
+    /// Takes the list of files in once its thread has it, matched against what was typed
+    /// meanwhile; true when it came.
+    pub fn poll(&mut self) -> bool {
+        let Some(listing) = &self.listing else {
+            return false;
+        };
+        match listing.receiver.try_recv() {
+            Ok(files) => self.take_in(files),
+            Err(TryRecvError::Empty) => return false,
+            // a thread that ended without a list found nothing
+            Err(TryRecvError::Disconnected) => self.take_in(Vec::new()),
+        }
+        true
+    }
+
+    /// Waits for the list of files: a key that picks one of them (Enter, an arrow) means the
+    /// files, also when typed ahead or played from a macro. Typing does not wait.
+    pub fn wait(&mut self) {
+        if let Some(listing) = &self.listing {
+            let files = listing.receiver.recv().unwrap_or_default();
+            self.take_in(files);
+        }
+    }
+
+    fn take_in(&mut self, files: Vec<String>) {
+        self.listing = None;
+        self.files = files;
+        self.keep_listed_recent();
+        self.refresh();
     }
 
     /// Searches `files` (relative to `root`, or full paths), shown in the order given until
@@ -73,6 +144,7 @@ impl FileSearch {
     pub fn listed(root: &Path, files: Vec<String>) -> Self {
         let mut search = Self {
             root: root.to_path_buf(),
+            listing: None,
             files,
             recent: Vec::new(),
             query: String::new(),
@@ -94,10 +166,21 @@ impl FileSearch {
         self.recent = recent
             .filter_map(|path| path.strip_prefix(&self.root).ok())
             .map(|path| path.to_string_lossy().into_owned())
-            .filter(|path| self.files.contains(path))
-            .take(MAX_RECENT)
             .collect();
+        if !self.is_listing() {
+            self.keep_listed_recent();
+        }
         self.refresh();
+    }
+
+    /// Leaves out the recent files that are not listed, and those past the first few.
+    fn keep_listed_recent(&mut self) {
+        let mut kept = 0;
+        self.recent.retain(|path| {
+            let is_kept = kept < MAX_RECENT && self.files.contains(path);
+            kept += usize::from(is_kept);
+            is_kept
+        });
     }
 
     /// The unsaved text of open files, previewed instead of what is on disk.
@@ -204,6 +287,11 @@ impl FileSearch {
     fn refresh(&mut self) {
         self.selected = 0;
         self.scroll.set(0);
+        if self.is_listing() {
+            // the recent files are not known to be listed yet
+            self.results.clear();
+            return;
+        }
         if self.query.is_empty() {
             let others = self.files.iter().filter(|file| !self.recent.contains(file));
             self.results = self
@@ -296,10 +384,41 @@ mod tests {
             .collect()
     }
 
+    /// The search once its files are listed.
+    fn opened(root: &Path, filter: FileFilter) -> FileSearch {
+        let mut search = FileSearch::open(root, filter);
+        search.wait();
+        search
+    }
+
+    #[test]
+    fn it_opens_before_the_files_are_listed_and_takes_keys_meanwhile() {
+        let root = project("background");
+        let mut search = FileSearch::open(&root, FileFilter::default());
+        assert!(search.is_listing());
+        assert!(search.results().is_empty());
+        let recent = [root.join("src/main.rs"), root.join("gone.rs")];
+        search.set_recent(recent.iter().map(PathBuf::as_path));
+        for c in "guide".chars() {
+            search.type_char(c);
+        }
+        assert!(search.results().is_empty());
+        search.wait();
+        assert!(!search.is_listing());
+        assert_eq!(search.file_count(), 4);
+        assert_eq!(
+            paths(&search),
+            ["docs/guide.md"],
+            "what was typed meanwhile"
+        );
+        search.clear();
+        assert_eq!(paths(&search)[..2], ["src/main.rs", "docs/guide.md"]);
+    }
+
     #[test]
     fn recent_files_come_first_in_their_own_section_until_something_is_typed() {
         let root = project("recent");
-        let mut search = FileSearch::open(&root, FileFilter::default());
+        let mut search = opened(&root, FileFilter::default());
         assert_eq!(search.rows()[0], Row::Result(0), "one section has no title");
         let recent = ["src/main.rs", "gone.rs", "docs/guide.md"].map(|name| root.join(name));
         search.set_recent(recent.iter().map(PathBuf::as_path));
@@ -341,7 +460,7 @@ mod tests {
         std::fs::write(root.join("c.txt"), vec![b'x'; 600 * 1024]).unwrap();
         std::fs::write(root.join("d.png"), "").unwrap();
         std::fs::write(root.join("dd.txt"), "old\n").unwrap();
-        let mut search = FileSearch::open(&root, FileFilter::default());
+        let mut search = opened(&root, FileFilter::default());
         search.set_open_texts(OpenTexts::from([(root.join("dd.txt"), "unsaved".into())]));
         let mut shown = Vec::new();
         for _ in 0..5 {
@@ -368,7 +487,7 @@ mod tests {
     #[test]
     fn hidden_and_ignored_files_and_git_are_left_out() {
         let root = project("ignore");
-        let search = FileSearch::open(&root, FileFilter::default());
+        let search = opened(&root, FileFilter::default());
         assert_eq!(
             paths(&search),
             [
@@ -387,18 +506,18 @@ mod tests {
             shows_hidden: true,
             ..FileFilter::default()
         };
-        let search = FileSearch::open(&root, hidden);
+        let search = opened(&root, hidden);
         assert_eq!(paths(&search)[..2], [".env", ".gitignore"]);
         assert_eq!(search.file_count(), 6);
         let ignored = FileFilter {
             shows_ignored: true,
             ..FileFilter::default()
         };
-        let search = FileSearch::open(&root, ignored);
+        let search = opened(&root, ignored);
         assert!(paths(&search).contains(&"target/debug/yked"));
         assert!(paths(&search).contains(&"debug.log"));
         assert!(!paths(&search).contains(&".env"));
-        let everything = FileSearch::open(
+        let everything = opened(
             &root,
             FileFilter {
                 shows_hidden: true,
@@ -417,7 +536,7 @@ mod tests {
     #[test]
     fn typing_narrows_and_ranks_the_files() {
         let root = project("rank");
-        let mut search = FileSearch::open(&root, FileFilter::default());
+        let mut search = opened(&root, FileFilter::default());
         for c in "edmod".chars() {
             search.type_char(c);
         }
@@ -431,7 +550,7 @@ mod tests {
     #[test]
     fn matched_chars_are_marked() {
         let root = project("marks");
-        let mut search = FileSearch::open(&root, FileFilter::default());
+        let mut search = opened(&root, FileFilter::default());
         for c in "guide".chars() {
             search.type_char(c);
         }
@@ -443,7 +562,7 @@ mod tests {
     #[test]
     fn ctrl_w_deletes_the_last_word() {
         let root = project("word");
-        let mut search = FileSearch::open(&root, FileFilter::default());
+        let mut search = opened(&root, FileFilter::default());
         for c in "src main ".chars() {
             search.type_char(c);
         }
@@ -454,7 +573,7 @@ mod tests {
     #[test]
     fn the_selection_names_a_full_path() {
         let root = project("select");
-        let mut search = FileSearch::open(&root, FileFilter::default());
+        let mut search = opened(&root, FileFilter::default());
         search.move_by(1);
         assert_eq!(search.selected_path(), Some(root.join("src/editor/mod.rs")));
         search.move_by(100);
@@ -469,7 +588,7 @@ mod tests {
     fn a_backslash_in_a_name_stays_one() {
         let dir = crate::testing::TempDir::new("search-backslash");
         std::fs::write(dir.join("a\\b.txt"), "x").unwrap();
-        let search = FileSearch::open(&dir, FileFilter::default());
+        let search = opened(&dir, FileFilter::default());
         assert_eq!(search.selected_path(), Some(dir.join("a\\b.txt")));
     }
 }

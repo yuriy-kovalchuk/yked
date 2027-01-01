@@ -332,6 +332,11 @@ impl Session {
         {
             return true;
         }
+        if let Some(Popup::Everywhere(everywhere)) = &mut self.popup
+            && everywhere.files.poll()
+        {
+            return true;
+        }
         if let Some(find) = self.popup.as_mut().and_then(Popup::text_search_mut) {
             find.poll();
             return true;

@@ -97,22 +97,11 @@ impl Session {
             }
             // a cut is a move: an open tab of the file follows it, as with `r`
             let request = if is_cut {
-                FileRequest::Rename {
-                    from: source,
-                    to: to.clone(),
-                }
+                FileRequest::Rename { from: source, to }
             } else {
-                FileRequest::Copy {
-                    from: source,
-                    to: to.clone(),
-                }
+                FileRequest::Copy { from: source, to }
             };
-            if self.run_file_request(&request)
-                && let Some(tree) = self.project_mut()
-            {
-                // pasted once: the item is not waiting to be pasted anymore
-                tree.set_clipboard(None);
-            }
+            self.run_file_request(&request);
             return;
         }
         let dialog = match action {

@@ -1,11 +1,12 @@
 //! Search Everywhere and Replace in Files.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use super::{Session, canonical};
 use crate::action::Action;
-use crate::find_in_files::{self, FindInFiles};
+use crate::find_in_files::{self, FindInFiles, Wanted};
 use crate::popup::{Everywhere, EverywhereTab, Popup};
 use crate::text::counted;
 use crate::vim::{Mode, Range};
@@ -25,69 +26,47 @@ impl Session {
         } else {
             find.selected_match().cloned().into_iter().collect()
         };
-        // which lines of which files, and on each, every match or just one
-        let mut by_file: BTreeMap<PathBuf, BTreeMap<usize, Option<usize>>> = BTreeMap::new();
+        let mut by_file: BTreeMap<PathBuf, Wanted> = BTreeMap::new();
         for found in &targets {
-            let only_at = (!all).then_some(found.start);
-            by_file
-                .entry(found.path.clone())
-                .or_default()
-                .insert(found.line, only_at);
+            let lines = by_file.entry(found.path.clone()).or_default();
+            lines.entry(found.line).or_default().push(found.start);
         }
         // the search read files without unsaved changes from the disk: their tabs must have
         // the same text
         self.editor.reload_changed_files();
         let (mut count, mut files, mut failures) = (0, 0, Vec::new());
-        for (path, lines) in by_file {
-            let current: Vec<String> = match self.editor.open_document(&path) {
-                Some(doc) => lines
-                    .keys()
-                    .map(|&line| {
-                        let buffer = doc.buffer();
-                        // a line that went since the search has no match any more
-                        if line < buffer.line_count() {
-                            buffer.line(line).to_string()
-                        } else {
-                            String::new()
-                        }
-                    })
-                    .collect(),
-                None => match std::fs::read_to_string(&path) {
-                    Ok(text) => {
-                        let all_lines: Vec<&str> = text.lines().collect();
-                        lines
-                            .keys()
-                            .map(|&line| all_lines.get(line).copied().unwrap_or("").to_string())
-                            .collect()
+        for (path, wanted) in by_file {
+            let mut replaced = 0;
+            let written = match self.editor.open_document(&path) {
+                Some(doc) => {
+                    let buffer = doc.buffer();
+                    let line_at = |line| {
+                        (line < buffer.line_count())
+                            .then(|| Cow::Owned(buffer.line(line).to_string()))
+                    };
+                    let (changes, matches) = find.replace_lines(&wanted, line_at);
+                    replaced = matches;
+                    if !changes.is_empty() {
+                        self.editor.replace_lines(&path, &changes);
                     }
-                    Err(error) => {
-                        failures.push(format!("{}: {error}", path.display()));
-                        continue;
-                    }
-                },
+                    Ok(())
+                }
+                None => find_in_files::rewrite_lines(&path, |text| {
+                    let lines: Vec<&str> = text.lines().collect();
+                    let line_at = |line: usize| lines.get(line).map(|&text| Cow::Borrowed(text));
+                    let (changes, matches) = find.replace_lines(&wanted, line_at);
+                    replaced = matches;
+                    changes
+                }),
             };
-            let changes: Vec<(usize, String)> = lines
-                .iter()
-                .zip(current.iter())
-                .filter_map(|((&line, &only_at), text)| {
-                    find.replace_line(text, only_at).map(|new| (line, new))
-                })
-                .collect();
-            if changes.is_empty() {
-                continue;
+            match written {
+                Ok(()) if replaced > 0 => {
+                    files += 1;
+                    count += replaced;
+                }
+                Ok(()) => {}
+                Err(error) => failures.push(format!("{}: {error}", path.display())),
             }
-            if !self.editor.replace_lines(&path, &changes)
-                && let Err(error) = find_in_files::rewrite_lines(&path, &changes)
-            {
-                failures.push(format!("{}: {error}", path.display()));
-                continue;
-            }
-            files += 1;
-            let is_changed = |line| changes.iter().any(|(changed, _)| *changed == line);
-            count += targets
-                .iter()
-                .filter(|found| found.path == path && is_changed(found.line))
-                .count();
         }
         self.editor.show_message(if failures.is_empty() {
             format!(

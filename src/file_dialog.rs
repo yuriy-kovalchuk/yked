@@ -1,6 +1,7 @@
 //! The file dialogs: the Project tool window's, as LazyVim's explorer has them (a name typed
 //! for a new file or folder (`a`), a new name (`r`), a question before deleting (`d`)), and the
-//! Commit dialog's question before rolling a file back (`d`). They only ask: the session
+//! Commit dialog's question before rolling a file back (`d`), and the question before a linked
+//! folder takes a new file out of the project. They only ask: the session
 //! carries out the request handed back and updates the tree, the dialog and the tabs.
 
 use std::fs;
@@ -52,6 +53,9 @@ pub enum FileDialog {
         change: Change,
         shown: String,
     },
+    /// Carry out `request`, though a linked folder on its way takes what it makes to `real`,
+    /// outside the project? Enter says yes.
+    Outside { request: Request, real: PathBuf },
 }
 
 /// What the dialog asks the session to do.
@@ -155,7 +159,9 @@ impl FileDialog {
             FileDialog::New { text, .. }
             | FileDialog::Rename { text, .. }
             | FileDialog::Paste { text, .. } => Some(text),
-            FileDialog::Delete { .. } | FileDialog::RollBack { .. } => None,
+            FileDialog::Delete { .. }
+            | FileDialog::RollBack { .. }
+            | FileDialog::Outside { .. } => None,
         }
     }
 
@@ -164,7 +170,9 @@ impl FileDialog {
             FileDialog::New { text, .. }
             | FileDialog::Rename { text, .. }
             | FileDialog::Paste { text, .. } => Some(text),
-            FileDialog::Delete { .. } | FileDialog::RollBack { .. } => None,
+            FileDialog::Delete { .. }
+            | FileDialog::RollBack { .. }
+            | FileDialog::Outside { .. } => None,
         }
     }
 
@@ -214,11 +222,26 @@ impl FileDialog {
                 root: root.clone(),
                 change: change.clone(),
             }),
+            FileDialog::Outside { request, .. } => Some(request.clone()),
         }
     }
 }
 
 impl Request {
+    /// Where what it makes would really be, when a link on the way there leads out of the
+    /// project at `root`: the name typed is inside, the file or folder would not be.
+    pub fn lands_outside(&self, root: &Path) -> Option<PathBuf> {
+        let target = match self {
+            Request::Create { path, .. }
+            | Request::Rename { to: path, .. }
+            | Request::Copy { to: path, .. } => path,
+            Request::Delete(_) | Request::RollBack { .. } => return None,
+        };
+        let real = real_path(target);
+        let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+        (!real.starts_with(root)).then_some(real)
+    }
+
     /// Carries it out on disk. Nothing is ever replaced: a name already taken is an error.
     pub fn run(&self) -> io::Result<()> {
         match self {
@@ -286,6 +309,27 @@ fn copy_path(from: &Path, to: &Path) -> io::Result<()> {
         fs::copy(from, to)?;
     }
     Ok(())
+}
+
+/// `path` with the links on the way to it followed; its last parts may not be there yet.
+fn real_path(path: &Path) -> PathBuf {
+    let mut missing = Vec::new();
+    let mut there = path;
+    loop {
+        if let Ok(real) = there.canonicalize() {
+            return missing
+                .iter()
+                .rev()
+                .fold(real, |real, part| real.join(part));
+        }
+        match (there.parent(), there.file_name()) {
+            (Some(parent), Some(name)) => {
+                missing.push(name);
+                there = parent;
+            }
+            _ => return path.to_path_buf(),
+        }
+    }
 }
 
 /// Whether `path` is a folder itself, not a link to one.
@@ -361,7 +405,9 @@ impl QueryInput for FileDialog {
             FileDialog::New { text, .. }
             | FileDialog::Rename { text, .. }
             | FileDialog::Paste { text, .. } => text,
-            FileDialog::Delete { .. } | FileDialog::RollBack { .. } => "",
+            FileDialog::Delete { .. }
+            | FileDialog::RollBack { .. }
+            | FileDialog::Outside { .. } => "",
         }
     }
 
@@ -376,7 +422,9 @@ impl QueryInput for FileDialog {
             FileDialog::New { text, cursor, .. }
             | FileDialog::Rename { text, cursor, .. }
             | FileDialog::Paste { text, cursor, .. } => (*cursor).min(text.chars().count()),
-            FileDialog::Delete { .. } | FileDialog::RollBack { .. } => 0,
+            FileDialog::Delete { .. }
+            | FileDialog::RollBack { .. }
+            | FileDialog::Outside { .. } => 0,
         }
     }
 
@@ -387,7 +435,9 @@ impl QueryInput for FileDialog {
                 FileDialog::New { cursor, .. }
                 | FileDialog::Rename { cursor, .. }
                 | FileDialog::Paste { cursor, .. } => *cursor = at,
-                FileDialog::Delete { .. } | FileDialog::RollBack { .. } => {}
+                FileDialog::Delete { .. }
+                | FileDialog::RollBack { .. }
+                | FileDialog::Outside { .. } => {}
             }
         }
     }

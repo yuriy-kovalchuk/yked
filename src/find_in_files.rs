@@ -4,9 +4,9 @@
 
 use std::borrow::Cow;
 use std::cell::{Cell, Ref, RefCell};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
-use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -139,6 +139,9 @@ pub struct FindInFiles {
     open_texts: Arc<HashMap<PathBuf, String>>,
 }
 
+/// The matches to replace in one file: by line, the char columns they start at, rising.
+pub type Wanted = BTreeMap<usize, Vec<usize>>;
+
 /// Unsaved text of open files, by full path.
 pub type OpenTexts = HashMap<PathBuf, String>;
 
@@ -244,12 +247,34 @@ impl FindInFiles {
             return None;
         }
         let found = self.selected_match()?;
-        self.replace_line(&found.text, Some(found.start))
+        let (replaced, _) = self.replace_line(&found.text, &[found.start])?;
+        Some(replaced)
     }
 
-    /// `line` with the query's matches replaced: all of them, or only the one starting at char
-    /// column `only_at`. `None` when nothing would change (or not in Replace in Files).
-    pub fn replace_line(&self, line: &str, only_at: Option<usize>) -> Option<String> {
+    /// The `wanted` lines as they become, given what each holds now (`line_at`; a line that
+    /// went since the search has no match any more), and how many matches that replaces.
+    pub fn replace_lines<'a>(
+        &self,
+        wanted: &Wanted,
+        line_at: impl Fn(usize) -> Option<Cow<'a, str>>,
+    ) -> (Vec<(usize, String)>, usize) {
+        let mut count = 0;
+        let changes = wanted
+            .iter()
+            .filter_map(|(&line, at)| {
+                let (replaced, matches) = self.replace_line(&line_at(line)?, at)?;
+                count += matches;
+                Some((line, replaced))
+            })
+            .collect();
+        (changes, count)
+    }
+
+    /// `line` with the query's matches that start at the char columns `at` (in rising order)
+    /// replaced, and how many those were: only listed matches change, so a line with more of
+    /// them than are listed keeps the rest. `None` when nothing would change (or not in Replace
+    /// in Files).
+    fn replace_line(&self, line: &str, at: &[usize]) -> Option<(String, usize)> {
         let (regex, replacement) = (self.regex.as_ref()?, self.replacement.as_deref()?);
         let expand = |captures: &regex::Captures, into: &mut String| {
             if self.options.regex {
@@ -258,23 +283,32 @@ impl FindInFiles {
                 into.push_str(replacement);
             }
         };
+        let mut wanted = at.iter().copied().peekable();
         let mut replaced = String::new();
-        let mut copied = 0;
+        let (mut copied, mut count) = (0, 0);
+        // the char column of the byte `counted_to`
+        let (mut column, mut counted_to) = (0, 0);
         for captures in regex.captures_iter(line) {
+            if wanted.peek().is_none() {
+                break;
+            }
             let found = captures.get(0).expect("a match has a whole");
-            let start = line[..found.start()].chars().count();
-            if found.is_empty() || only_at.is_some_and(|at| at != start) {
+            column += line[counted_to..found.start()].chars().count();
+            counted_to = found.start();
+            while wanted.next_if(|&start| start < column).is_some() {}
+            if found.is_empty() || wanted.next_if_eq(&column).is_none() {
                 continue;
             }
             replaced.push_str(&line[copied..found.start()]);
             expand(&captures, &mut replaced);
             copied = found.end();
+            count += 1;
         }
-        if copied == 0 {
+        if count == 0 {
             return None;
         }
         replaced.push_str(&line[copied..]);
-        Some(replaced)
+        Some((replaced, count))
     }
 
     /// Searches again (after replacing, so the results show what is left).
@@ -549,13 +583,64 @@ fn search(
     });
 }
 
-/// Writes `changes` (line, new text) into the file at `path`, keeping each line's ending.
-pub fn rewrite_lines(path: &Path, changes: &[(usize, String)]) -> std::io::Result<()> {
-    let text = std::fs::read_to_string(path)?;
+/// Rewrites the file at `path` with the lines that `changes` (line, new text) makes of its
+/// text, keeping each line's ending. The file is read and written through one handle, and not
+/// written when another program changed or replaced it meanwhile: the new lines were made from
+/// what it held before.
+pub fn rewrite_lines(
+    path: &Path,
+    changes: impl FnOnce(&str) -> Vec<(usize, String)>,
+) -> io::Result<()> {
+    let mut file = File::options().read(true).write(true).open(path)?;
+    let text = whole_text(&mut file)?;
+    let changes = changes(&text);
+    if changes.is_empty() {
+        return Ok(());
+    }
+    let rewritten = with_lines(&text, &changes);
+    if whole_text(&mut file)? != text || !is_at(&file, path) {
+        return Err(io::Error::other("changed while replacing"));
+    }
+    let written = write_whole(&mut file, &rewritten);
+    if written.is_err() {
+        // half a file (a full disk) is worse than the old one; the error is the first one
+        let _ = write_whole(&mut file, &text);
+    }
+    written
+}
+
+/// All that the open `file` holds.
+fn whole_text(file: &mut File) -> io::Result<String> {
+    let mut text = String::new();
+    file.rewind()?;
+    file.read_to_string(&mut text)?;
+    Ok(text)
+}
+
+/// Makes `text` all that the open `file` holds.
+fn write_whole(file: &mut File, text: &str) -> io::Result<()> {
+    file.set_len(0)?;
+    file.rewind()?;
+    io::Write::write_all(file, text.as_bytes())
+}
+
+/// Whether the open `file` is still the one at `path`, not one saved into its place.
+fn is_at(file: &File, path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let id = |metadata: std::fs::Metadata| (metadata.dev(), metadata.ino());
+    match (file.metadata(), std::fs::metadata(path)) {
+        (Ok(open), Ok(there)) => id(open) == id(there),
+        _ => false,
+    }
+}
+
+/// `text` with the lines of `changes` (line, new text, by rising line), each keeping its ending.
+fn with_lines(text: &str, changes: &[(usize, String)]) -> String {
+    let mut changes = changes.iter().peekable();
     let mut rewritten = String::with_capacity(text.len());
     for (index, line) in text.split_inclusive('\n').enumerate() {
         let content = line.trim_end_matches(['\n', '\r']);
-        match changes.iter().find(|(changed, _)| *changed == index) {
+        match changes.next_if(|(changed, _)| *changed == index) {
             Some((_, new)) => {
                 rewritten.push_str(new);
                 rewritten.push_str(&line[content.len()..]);
@@ -563,7 +648,7 @@ pub fn rewrite_lines(path: &Path, changes: &[(usize, String)]) -> std::io::Resul
             None => rewritten.push_str(line),
         }
     }
-    std::fs::write(path, rewritten)
+    rewritten
 }
 
 /// The matches in one text file (its unsaved text if it is open); none for binary or
@@ -826,20 +911,25 @@ mod tests {
         find
     }
 
+    /// `line` with the matches starting at the char columns `at` replaced.
+    fn replaced_at(find: &FindInFiles, line: &str, at: &[usize]) -> Option<String> {
+        find.replace_line(line, at).map(|(replaced, _)| replaced)
+    }
+
     #[test]
     fn replacements_are_literal_unless_in_regex_mode() {
         let literal = replacer("a.b", "$1x", Options::default());
         assert_eq!(literal.query(), "a.b");
         assert_eq!(literal.replacement(), Some("$1x"));
         assert_eq!(
-            literal.replace_line("a.b axb a.b", None).as_deref(),
+            replaced_at(&literal, "a.b axb a.b", &[0, 8]).as_deref(),
             Some("$1x axb $1x")
         );
         assert_eq!(
-            literal.replace_line("a.b axb a.b", Some(8)).as_deref(),
+            replaced_at(&literal, "a.b axb a.b", &[8]).as_deref(),
             Some("a.b axb $1x")
         );
-        assert_eq!(literal.replace_line("nothing", None), None);
+        assert_eq!(replaced_at(&literal, "nothing", &[0]), None);
 
         let regex = Options {
             regex: true,
@@ -847,11 +937,11 @@ mod tests {
         };
         let groups = replacer(r"(\w+)=(\w+)", "$2=$1", regex);
         assert_eq!(
-            groups.replace_line("a=b, c=d", None).as_deref(),
+            replaced_at(&groups, "a=b, c=d", &[0, 5]).as_deref(),
             Some("b=a, d=c")
         );
         let finder = FindInFiles::open(Path::new("."), None, FileFilter::default());
-        assert_eq!(finder.replace_line("anything", None), None);
+        assert_eq!(replaced_at(&finder, "anything", &[0]), None);
     }
 
     /// The examples `:help` gives for Find and Replace in Files.
@@ -893,7 +983,7 @@ mod tests {
         assert!(pattern(r"a(?=b)", regex).is_err(), "no lookarounds");
         // replacement groups: ${1}x when a letter follows, $$ for a dollar
         let replaced = |query: &str, replacement: &str, line: &str| {
-            replacer(query, replacement, regex).replace_line(line, None)
+            replaced_at(&replacer(query, replacement, regex), line, &[0])
         };
         assert_eq!(
             replaced(r"(\w+)=(\w+)", "$2=$1", "a=b").as_deref(),
@@ -913,11 +1003,61 @@ mod tests {
         let root = crate::testing::TempDir::new("find-rewrite");
         let path = root.join("crlf.txt");
         std::fs::write(&path, "one\r\ntwo\r\nthree").unwrap();
-        rewrite_lines(&path, &[(1, "TWO".to_string()), (2, "THREE".to_string())]).unwrap();
+        rewrite_lines(&path, |_| {
+            vec![(1, "TWO".to_string()), (2, "THREE".to_string())]
+        })
+        .unwrap();
         assert_eq!(
             std::fs::read_to_string(&path).unwrap(),
             "one\r\nTWO\r\nTHREE"
         );
+    }
+
+    #[test]
+    fn only_the_listed_matches_of_a_line_are_replaced_and_counted() {
+        let find = replacer("a", "b", Options::default());
+        assert_eq!(
+            find.replace_line("a a ä a a", &[2, 6]),
+            Some(("a b ä b a".to_string(), 2))
+        );
+        // a match that is no longer at its column is left
+        assert_eq!(
+            find.replace_line("xa a", &[0, 3]),
+            Some(("xa b".to_string(), 1))
+        );
+        assert_eq!(find.replace_line("xa", &[0]), None);
+    }
+
+    #[test]
+    fn a_file_changed_while_its_lines_are_replaced_keeps_the_change() {
+        let root = crate::testing::TempDir::new("find-rewrite-race");
+        let path = root.join("notes.txt");
+        std::fs::write(&path, "one\nnote\n").unwrap();
+        let written = rewrite_lines(&path, |_| {
+            // another program saves the file just now
+            std::fs::write(&path, "note\none\nmore\n").unwrap();
+            vec![(1, "memo".to_string())]
+        });
+        assert!(written.is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "note\none\nmore\n");
+    }
+
+    #[test]
+    fn a_file_swapped_while_its_lines_are_replaced_is_left_alone() {
+        let root = crate::testing::TempDir::new("find-rewrite-swap");
+        let (path, other) = (root.join("notes.txt"), root.join("other.txt"));
+        std::fs::write(&path, "one\nnote\n").unwrap();
+        std::fs::write(&other, "one\nnote\n").unwrap();
+        let written = rewrite_lines(&path, |_| {
+            // another program saves by putting a new file in its place
+            std::fs::rename(&other, &path).unwrap();
+            vec![(1, "memo".to_string())]
+        });
+        assert!(
+            written.is_err(),
+            "nothing was replaced in the file that is there"
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "one\nnote\n");
     }
 
     #[test]

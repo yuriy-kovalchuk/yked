@@ -157,6 +157,7 @@ fn h_and_i_in_the_tree_take_hidden_and_ignored_files_into_the_tree_and_searches(
     };
     let files_found = |session: &mut Session| {
         session.press("  ");
+        session.wait_for_background();
         let Some(Popup::Everywhere(everywhere)) = session.popup() else {
             panic!("Search Everywhere is open");
         };
@@ -547,6 +548,84 @@ fn a_cut_item_is_moved_and_not_left_behind() {
         session.editor().status(),
         Some("project: nothing copied or cut yet")
     );
+}
+
+/// The question a file dialog asks before it goes through a link out of the project: where
+/// the new file or folder would really be.
+fn asked_about(session: &Session) -> Option<std::path::PathBuf> {
+    match session.popup() {
+        Some(Popup::File(crate::file_dialog::FileDialog::Outside { real, .. })) => {
+            Some(real.clone())
+        }
+        _ => None,
+    }
+}
+
+#[test]
+fn a_new_file_through_a_linked_folder_asks_before_it_lands_outside() {
+    let (mut session, root) = on_folder("link-escape", "");
+    let outside = crate::testing::TempDir::new("session-link-escape-outside");
+    std::os::unix::fs::symlink(&*outside, root.join("docs/shared")).unwrap();
+    // `a` on docs/: the link there leads out of the project
+    session.press("ashared/new.txt<CR>");
+    assert!(!outside.join("new.txt").exists(), "made without asking");
+    assert_eq!(asked_about(&session), Some(outside.join("new.txt")));
+    session.press("<Esc>");
+    assert!(session.popup().is_none());
+    assert!(!outside.join("new.txt").exists(), "made after a no");
+
+    session.press("ashared/new.txt<CR><CR>");
+    assert!(outside.join("new.txt").is_file());
+    assert!(session.popup().is_none());
+    assert_eq!(session.focus(), Focus::Project);
+    assert_eq!(
+        session.editor().status(),
+        Some("Created docs/shared/new.txt")
+    );
+}
+
+#[test]
+fn a_rename_and_a_paste_through_a_linked_folder_ask_too() {
+    let (mut session, root) = on_folder("link-move", "");
+    let outside = crate::testing::TempDir::new("session-link-move-outside");
+    std::os::unix::fs::symlink(&*outside, root.join("shared")).unwrap();
+    // a link to a folder of the project is no way out
+    std::os::unix::fs::symlink(root.join("docs"), root.join("inside")).unwrap();
+    session.project_mut().unwrap().reload().unwrap();
+    session
+        .project_mut()
+        .unwrap()
+        .reveal(&root.join("notes.txt"));
+    session.press("r<C-u>inside/kept.txt<CR>");
+    assert!(root.join("docs/kept.txt").is_file(), "asked for nothing");
+
+    // `y` on the guide, `p` on the linked folder
+    session
+        .project_mut()
+        .unwrap()
+        .reveal(&root.join("docs/guide.md"));
+    session.press("y");
+    session.project_mut().unwrap().reveal(&root.join("shared"));
+    session.press("p");
+    assert!(!outside.join("guide.md").exists(), "copied without asking");
+    assert_eq!(asked_about(&session), Some(outside.join("guide.md")));
+    session.press("<CR>");
+    assert!(outside.join("guide.md").is_file());
+    assert!(
+        session.project().unwrap().clipboard().is_none(),
+        "pasted once"
+    );
+
+    session
+        .project_mut()
+        .unwrap()
+        .reveal(&root.join("docs/guide.md"));
+    session.press("r<C-u>../shared/moved.md<CR>");
+    assert!(root.join("docs/guide.md").exists(), "moved without asking");
+    assert_eq!(asked_about(&session), Some(outside.join("moved.md")));
+    session.press("<CR>");
+    assert!(outside.join("moved.md").is_file());
+    assert!(!root.join("docs/guide.md").exists());
 }
 
 #[test]
@@ -3131,7 +3210,7 @@ fn leader_fr_lists_the_files_opened_lately_and_keeps_them_between_runs() {
 #[test]
 fn search_everywhere_starts_with_the_files_shown_lately() {
     let (mut session, _root) = on_folder("everywhere-recent", "<Esc>  guide<CR>  notes<CR>");
-    session.press("  ");
+    find_then(&mut session, "  ", "");
     // not the one shown now, which stays with the rest
     assert_eq!(listed(&session), ["docs/guide.md", "notes.txt"]);
     assert_eq!(
@@ -3161,7 +3240,8 @@ fn leader_space_finds_and_opens_a_file() {
     assert_eq!(open_file(&session).as_deref(), Some("guide.md"));
     assert_eq!(session.focus(), Focus::Editor);
 
-    let (session, _root) = on_folder("search", " ff");
+    let (mut session, _root) = on_folder("search", " ff");
+    session.wait_for_background();
     assert_eq!(session.focus(), Focus::Popup);
     assert_eq!(session.input_mode(), Mode::Popup);
     assert_eq!(files_popup(&session).results().len(), 2);
@@ -3231,6 +3311,7 @@ fn closing_the_popup_returns_focus_where_it_was() {
 #[test]
 fn the_mouse_picks_results_and_a_click_outside_closes_the_popup() {
     let (mut session, _root) = on_folder("search-mouse", "  ");
+    session.wait_for_background();
     let start = Instant::now();
     session.handle_mouse(MouseKind::Press, MouseTarget::PopupRow(1), start, 10);
     assert_eq!(files_popup(&session).selected(), 1);
@@ -3686,6 +3767,25 @@ fn a_match_that_went_since_the_search_is_not_counted_as_replaced() {
 }
 
 #[test]
+fn replace_all_in_a_line_with_more_matches_than_are_listed_replaces_the_listed_ones() {
+    let (mut session, root) = on_folder("replace-many", "<Esc>");
+    std::fs::write(root.join("docs/guide.md"), "a ".repeat(1500)).unwrap();
+    find_then(&mut session, " sra<Tab>b", "");
+    assert_eq!(text_popup(&session).matches().len(), 1000);
+    session.press("<C-a><CR>");
+    session.wait_for_background();
+    assert_eq!(
+        std::fs::read_to_string(root.join("docs/guide.md")).unwrap(),
+        "b ".repeat(1000) + &"a ".repeat(500)
+    );
+    assert_eq!(
+        session.editor().status(),
+        Some("Replaced 1000 occurrences in 1 file")
+    );
+    assert_eq!(text_popup(&session).matches().len(), 500);
+}
+
+#[test]
 fn replace_changes_only_the_selected_match() {
     let (mut session, root) = on_folder("replace-one", "<Esc>");
     std::fs::write(root.join("notes.txt"), "a a a\n").unwrap();
@@ -3696,6 +3796,57 @@ fn replace_changes_only_the_selected_match() {
         "a b a\n"
     );
     assert_eq!(text_popup(&session).matches().len(), 2);
+}
+
+#[test]
+fn enter_before_search_everywhere_has_its_files_opens_the_match_once_listed() {
+    let (mut session, _root) = on_folder("everywhere-early", "<Esc>");
+    let is_listing = |session: &Session| match session.popup() {
+        Some(Popup::Everywhere(everywhere)) => everywhere.files.is_listing(),
+        _ => panic!("Search Everywhere is not open"),
+    };
+    // open at once, and typing does not wait for the files
+    session.press("  gui");
+    assert!(is_listing(&session));
+    assert!(session.is_busy(), "the list is asked for often");
+    session.press("de<CR>");
+    assert!(session.popup().is_none());
+    assert_eq!(open_file(&session).as_deref(), Some("guide.md"));
+
+    // the list comes in by itself, keeping what was typed, and an arrow means its files
+    session.press("  t");
+    session.wait_for_background();
+    assert!(!is_listing(&session));
+    assert_eq!(listed(&session), ["notes.txt"]);
+    session.press("<Esc>  <C-n><CR>");
+    assert_eq!(open_file(&session).as_deref(), Some("notes.txt"));
+}
+
+#[test]
+fn files_listed_late_stay_out_of_another_popup() {
+    let (mut session, root) = on_folder("everywhere-late", "<Esc>");
+    let listed = |session: &Session| match session.popup() {
+        Some(Popup::Everywhere(everywhere)) => everywhere.files.file_count(),
+        _ => panic!("no list of files"),
+    };
+    // closed while its files are listed, and a list of other files opened
+    let (notes, guide) = (root.join("notes.txt"), root.join("docs/guide.md"));
+    session.press(&format!(
+        "  <Esc>:e {}<CR>:e {}<CR> fr",
+        notes.display(),
+        guide.display()
+    ));
+    session.wait_for_background();
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    session.tick();
+    assert_eq!(listed(&session), 1, "only the recent file");
+    // a search closed while listing has its files when it is back
+    session.press("<Esc>  <Esc>");
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    session.tick();
+    session.press(" sR");
+    session.wait_for_background();
+    assert_eq!(listed(&session), 2);
 }
 
 #[test]

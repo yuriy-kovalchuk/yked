@@ -1,6 +1,6 @@
 //! Popups: opening, closing and the keys they all take.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use ratatui::crossterm::event::KeyCode;
 
@@ -11,7 +11,7 @@ use crate::file_dialog::{FileDialog, Request as FileRequest};
 use crate::git;
 use crate::help::Help;
 use crate::input::Key;
-use crate::popup::{Popup, QueryInput};
+use crate::popup::{EverywhereTab, Popup, QueryInput};
 use crate::ui::theme;
 use crate::vim::Mode;
 
@@ -74,19 +74,32 @@ impl Session {
     }
 
     pub(super) fn popup_action(&mut self, action: PopupAction) {
+        // a key that picks a file of Search Everywhere needs its files; typing does not
+        if let Some(Popup::Everywhere(everywhere)) = &mut self.popup
+            && everywhere.tab == EverywhereTab::Files
+            && matches!(
+                action,
+                PopupAction::Open | PopupAction::Down | PopupAction::Up
+            )
+        {
+            everywhere.files.wait();
+        }
         if let Some(Popup::File(dialog)) = &self.popup {
             let is_paste = matches!(dialog, FileDialog::Paste { .. });
             match action {
                 PopupAction::Open => {
+                    // a yes to going out of the project through a link: asked once
+                    if let FileDialog::Outside { request, .. } = dialog {
+                        let request = request.clone();
+                        self.close_popup();
+                        self.carry_out_file_request(&request);
+                        return;
+                    }
                     // a name already taken keeps the dialog open, to type another
                     if let Some(request) = dialog.open()
                         && self.run_file_request(&request)
                     {
                         self.close_popup();
-                        // pasted once: the item is not waiting anymore
-                        if is_paste && let Some(tree) = self.project_mut() {
-                            tree.set_clipboard(None);
-                        }
                     }
                     return;
                 }
@@ -221,13 +234,41 @@ impl Session {
         }
     }
 
-    /// Creates, renames or deletes a file or folder from the Project tool window; open tabs
-    /// of a moved file follow it, those of a deleted one close. The tree shows what is new.
-    /// Returns whether it worked; if not, the message line says why.
+    /// Creates, renames or deletes a file or folder from the Project tool window, when it may:
+    /// what it makes must be in the project, and where a linked folder takes it out, a dialog
+    /// asks first. Returns whether it was done; if not, the message line or that dialog says
+    /// why.
     pub(super) fn run_file_request(&mut self, request: &FileRequest) -> bool {
         if matches!(request, FileRequest::RollBack { .. }) && self.says_busy() {
             return false;
         }
+        let root = self.project_root();
+        // a typed name can climb out (`../../x`) or be absolute: it must land in the project
+        let target = match request {
+            FileRequest::Create { path, .. }
+            | FileRequest::Rename { to: path, .. }
+            | FileRequest::Copy { to: path, .. } => Some(path),
+            FileRequest::Delete(_) | FileRequest::RollBack { .. } => None,
+        };
+        if let Some(target) = target.filter(|target| !is_inside(&root, target)) {
+            let name = target.display();
+            self.editor
+                .show_message(format!("project: {name} is outside the project"));
+            return false;
+        }
+        // the folder may be linked on purpose, but not every name through it is meant to be
+        if let Some(real) = request.lands_outside(&root) {
+            let request = request.clone();
+            self.open_popup(Popup::File(FileDialog::Outside { request, real }));
+            return false;
+        }
+        self.carry_out_file_request(request)
+    }
+
+    /// Carries `request` out on disk; open tabs of a moved file follow it, those of a deleted
+    /// one close, and an item pasted is not waiting anymore. The tree shows what is new.
+    /// Returns whether it worked; if not, the message line says why.
+    fn carry_out_file_request(&mut self, request: &FileRequest) -> bool {
         let root = self.project_root();
         // the open files it moves or deletes, found while they are still there
         let affected = match request {
@@ -248,19 +289,6 @@ impl Session {
                 Vec::new()
             }
         };
-        // a typed name can climb out (`../../x`) or be absolute: it must land in the project
-        let target = match request {
-            FileRequest::Create { path, .. }
-            | FileRequest::Rename { to: path, .. }
-            | FileRequest::Copy { to: path, .. } => Some(path),
-            FileRequest::Delete(_) | FileRequest::RollBack { .. } => None,
-        };
-        if let Some(target) = target.filter(|target| !is_inside(&root, target)) {
-            let name = target.display();
-            self.editor
-                .show_message(format!("project: {name} is outside the project"));
-            return false;
-        }
         if let Err(error) = request.run() {
             self.editor.show_message(format!("project: {error}"));
             return false;
@@ -303,6 +331,14 @@ impl Session {
             }
         };
         if let Some(tree) = &mut self.project {
+            // pasted once: the item is not waiting anymore
+            let pasted = match request {
+                FileRequest::Rename { from, .. } | FileRequest::Copy { from, .. } => Some(from),
+                _ => None,
+            };
+            if tree.clipboard().map(|(item, _)| item) == pasted.map(PathBuf::as_path) {
+                tree.set_clipboard(None);
+            }
             // the watcher would catch up too, but the new name is to be selected now
             let _ = tree.reload();
             if let Some(path) = selected {

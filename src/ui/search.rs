@@ -173,6 +173,7 @@ fn render_input(frame: &mut Frame, everywhere: &Everywhere, area: Rect) {
         EverywhereTab::Text => "Type text to find",
     };
     let status = match everywhere.tab {
+        EverywhereTab::Files if everywhere.files.is_listing() => Span::raw(""),
         EverywhereTab::Files => {
             let files = &everywhere.files;
             let is_narrowed = !files.typed().is_empty();
@@ -327,7 +328,12 @@ fn render_files(
     area: Rect,
 ) -> (Rect, usize) {
     if search.results().is_empty() {
-        render_nothing(frame, NOTHING, "Tab searches the files' text", area);
+        let what = if search.is_listing() {
+            "Listing the files…"
+        } else {
+            NOTHING
+        };
+        render_nothing(frame, what, "Tab searches the files' text", area);
         return (area, 0);
     }
     if area.width < PREVIEW_MIN_WIDTH {

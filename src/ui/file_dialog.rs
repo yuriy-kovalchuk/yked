@@ -13,7 +13,7 @@ use super::help::{fitted, wrapped};
 use super::icons;
 use super::search::{render_clickable_keys, render_field, render_rule, tab_style};
 use super::theme::dim_hint_style;
-use crate::file_dialog::{FileDialog, MOST_COUNTED};
+use crate::file_dialog::{FileDialog, MOST_COUNTED, Request};
 use crate::input::Key;
 use crate::popup::QueryInput;
 use crate::text::counted;
@@ -38,6 +38,10 @@ pub fn render(frame: &mut Frame, dialog: &FileDialog, screen: Rect) -> Drawn {
         }
         FileDialog::Delete { .. } => ("Delete", String::new(), "delete", "keep it"),
         FileDialog::RollBack { .. } => ("Roll back", String::new(), "roll back", "keep it"),
+        FileDialog::Outside { request, .. } => {
+            let (_, yes) = outside_words(request);
+            ("Outside the project", String::new(), yes, "cancel")
+        }
     };
     let question = question(dialog);
     let (text, style) = match (&question, dialog.problem()) {
@@ -111,7 +115,23 @@ fn question(dialog: &FileDialog) -> Option<String> {
         FileDialog::RollBack { shown, .. } => Some(format!(
             "Roll {shown} back to the last commit? Its changes are lost."
         )),
+        FileDialog::Outside { request, real } => {
+            let (what, _) = outside_words(request);
+            let real = real.display();
+            Some(format!(
+                "{what} {real}? A linked folder leads there, outside the project."
+            ))
+        }
         _ => None,
+    }
+}
+
+/// How the question about a request that lands outside the project starts, and its yes.
+fn outside_words(request: &Request) -> (&'static str, &'static str) {
+    match request {
+        Request::Rename { .. } => ("Move it to", "move"),
+        Request::Copy { .. } => ("Copy it to", "copy"),
+        _ => ("Create", "create"),
     }
 }
 
@@ -196,6 +216,19 @@ mod tests {
                 })
                 .unwrap();
         }
+    }
+
+    #[test]
+    fn the_question_about_a_linked_folder_names_the_real_place() {
+        let request = Request::Create {
+            path: Path::new("/p/shared/new.txt").to_path_buf(),
+            is_folder: false,
+        };
+        let real = Path::new("/mnt/elsewhere/new.txt").to_path_buf();
+        let rows = drawn(&FileDialog::Outside { request, real }).join("\n");
+        assert!(rows.contains("Create /mnt/elsewhere/new.txt?"), "{rows}");
+        assert!(rows.contains("outside the project"), "{rows}");
+        assert!(rows.contains("Enter create"), "{rows}");
     }
 
     #[test]

@@ -128,6 +128,10 @@ thread_local! {
 /// used one, so the cache cannot grow through a whole session.
 const MAX_CACHED_PAGES: usize = 8;
 
+/// A longer text is not laid out: every edit lays the whole page out again, which takes about
+/// a second for this much and the memory of many times the text.
+const MAX_PAGE_BYTES: usize = 2 * 1024 * 1024;
+
 #[derive(Default)]
 struct PageCache {
     /// By file and width: two windows can show one file.
@@ -173,7 +177,11 @@ fn page_with(buffer: &Buffer, width: usize, root: Option<&Path>, images: bool) -
         let base = buffer.path().map(crate::graphics::folder_of);
         cache.stamp += 1;
         let id = cache.stamp;
-        let rendered = render_with(root, base, images, &buffer.text(), width);
+        let rendered = if buffer.len_bytes() > MAX_PAGE_BYTES {
+            too_large(buffer.len_bytes())
+        } else {
+            render_with(root, base, images, &buffer.text(), width)
+        };
         let page = Rc::new(Rendered { id, ..rendered });
         cache.stamp += 1;
         cache.pages.insert(
@@ -197,6 +205,22 @@ fn page_with(buffer: &Buffer, width: usize, root: Option<&Path>, images: bool) -
         }
         page
     })
+}
+
+/// What stands in for the page of a text of `bytes` bytes, which is too long to lay out.
+fn too_large(bytes: usize) -> Rendered {
+    const MB: f64 = 1024.0 * 1024.0;
+    let size = format!("{:.1} MB", bytes as f64 / MB);
+    let limit = MAX_PAGE_BYTES as f64 / MB;
+    let lines = [
+        format!("Too large to preview: {size} (more than {limit} MB)."),
+        "Tab shows the text.".to_string(),
+    ];
+    Rendered {
+        lines: lines.map(|line| Line::styled(line, quiet_style())).into(),
+        sources: vec![0; 2],
+        ..Rendered::default()
+    }
 }
 
 /// `text` rendered to `width` columns, without images; for tests.
@@ -2231,5 +2255,22 @@ mod tests {
         let (wide, narrow) = (page(&buffer, 40, None), page(&buffer, 20, None));
         assert!(Rc::ptr_eq(&wide, &page(&buffer, 40, None)));
         assert!(Rc::ptr_eq(&narrow, &page(&buffer, 20, None)));
+    }
+
+    #[test]
+    fn a_very_large_file_gets_a_message_instead_of_a_page() {
+        let paragraph = "words that go on\n\n";
+        let shown = |bytes: usize| {
+            let text = paragraph.repeat(bytes / paragraph.len());
+            let page = page_with(&Buffer::from_text(&text), 80, None, false);
+            assert_eq!(page.lines.len(), page.sources.len());
+            page.lines.iter().map(Line::to_string).collect::<Vec<_>>()
+        };
+        let lines = shown(MAX_PAGE_BYTES + 2 * paragraph.len());
+        assert_eq!(lines.len(), 2, "no line of the text is laid out");
+        assert!(lines[0].contains("Too large to preview"), "{lines:?}");
+        assert!(lines[0].contains("2.0 MB"), "{lines:?}");
+        // a file of an ordinary size is a page as ever
+        assert_eq!(shown(10 * paragraph.len()).len(), 19);
     }
 }

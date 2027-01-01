@@ -782,9 +782,15 @@ impl CommitPanel {
         else {
             return Ok(None);
         };
+        let name = change.path.strip_prefix(root).unwrap_or(&change.path);
+        if git::is_link_change(root, change) {
+            return Err(format!(
+                "Commit: {} is a link, and a link goes in whole; tick all of it",
+                name.display()
+            ));
+        }
         let texts = git::change_texts(root, change);
         if texts_id(&texts) != left.of {
-            let name = change.path.strip_prefix(root).unwrap_or(&change.path);
             return Err(format!(
                 "Commit: {} changed since its lines were ticked; look at it again",
                 name.display()
@@ -1449,6 +1455,41 @@ mod tests {
                 assert!(panel.prepare(&dir).unwrap_err().contains("a.txt changed"));
             }
             std::fs::write(&a, text).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_link_is_not_committed_by_line() {
+        // a link that points elsewhere now, and one that became a file
+        for becomes_file in [false, true] {
+            let dir = git_repository("partial-link", &[("a.txt", "a\n")]);
+            let link = dir.join("link");
+            std::os::unix::fs::symlink("a.txt", &link).unwrap();
+            git::run(&dir, &["add", "."]).unwrap();
+            crate::testing::commit_all(&dir, "a link");
+            std::fs::remove_file(&link).unwrap();
+            if becomes_file {
+                std::fs::write(&link, "a.txt\nmore\n").unwrap();
+            } else {
+                std::os::unix::fs::symlink("b.txt", &link).unwrap();
+            }
+            let mut panel = CommitPanel::default();
+            panel.update(&dir, &git::status(&dir).unwrap());
+            panel.message.set_text("m");
+            panel.refresh_preview(&dir, true);
+            // one of its changed lines is left out
+            panel.focus(Pane::Diff);
+            panel.toggle_by_line();
+            panel.toggle();
+            assert_eq!(panel.file_tick(&link), Tick::Some);
+            let refused = panel.prepare(&dir).unwrap_err();
+            assert!(refused.contains("link goes in whole"), "{refused}");
+            // ticked whole, it goes in
+            panel.focus(Pane::Files);
+            panel.toggle();
+            panel.toggle();
+            assert_eq!(panel.file_tick(&link), Tick::All);
+            assert!(panel.prepare(&dir).is_ok());
         }
     }
 

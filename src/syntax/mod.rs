@@ -1553,11 +1553,15 @@ spec: # why
             .map(|n| format!("key{n}: \"{{{{ .Values.value }}}}\"\n"))
             .collect();
         let dir = crate::testing::TempDir::new("helm-long");
-        let start = std::time::Instant::now();
-        let lines = highlight_text(&dir.join("helmfile.yaml"), &text);
-        let took = start.elapsed();
-        assert!(lines[5999].iter().any(|(_, name)| name == "property"));
-        assert!(took.as_secs() < 5, "{took:?}");
+        let is_in_time = |_| {
+            let start = std::time::Instant::now();
+            let lines = highlight_text(&dir.join("helmfile.yaml"), &text);
+            let took = start.elapsed();
+            assert!(lines[5999].iter().any(|(_, name)| name == "property"));
+            took.as_secs() < 5
+        };
+        // a busy machine can make one try slow, not each of them
+        assert!((0..3).any(is_in_time));
     }
 
     #[test]

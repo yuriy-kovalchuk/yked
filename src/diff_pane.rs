@@ -21,11 +21,14 @@ pub struct Preview {
     pub highlights: Vec<LineHighlights>,
     /// How many changed blocks the diff has.
     pub block_count: usize,
+    /// Tells the two texts from any others.
+    pub id: u64,
 }
 
 impl Preview {
     /// The diff between a file's two texts, or why there are none.
     pub fn new(path: &Path, texts: Result<(String, String), String>) -> Self {
+        let id = texts_id(&texts);
         let (lines, highlights) = match texts {
             Ok((base, current)) => {
                 let lines = git::unified(&base, &current);
@@ -41,6 +44,7 @@ impl Preview {
             block_count: last.map_or(0, |last| last + 1),
             lines,
             highlights,
+            id,
         }
     }
 
@@ -48,6 +52,14 @@ impl Preview {
         let lines = self.lines.as_deref().unwrap_or_default();
         lines.iter().filter_map(DiffLine::id).collect()
     }
+}
+
+/// Tells a file's two texts from any others: a line of their diff is that line only there.
+pub fn texts_id(texts: &Result<(String, String), String>) -> u64 {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut hasher = DefaultHasher::new();
+    texts.hash(&mut hasher);
+    hasher.finish()
 }
 
 #[derive(Debug, Default)]
@@ -68,9 +80,8 @@ impl DiffPane {
         self.preview.as_ref()
     }
 
-    /// Shows `preview`: another file from its top, the same one where it was. True when it is
-    /// the same file with other changes.
-    pub fn show(&mut self, preview: Preview) -> bool {
+    /// Shows `preview`: another file from its top, the same one where it was.
+    pub fn show(&mut self, preview: Preview) {
         let before = self.preview.as_ref().filter(|it| it.path == preview.path);
         let is_same_file = before.is_some();
         let is_changed = before.is_some_and(|it| it.changed() != preview.changed());
@@ -82,7 +93,6 @@ impl DiffPane {
             self.cursor = None;
         }
         self.preview = Some(preview);
-        is_changed
     }
 
     pub fn clear(&mut self) {

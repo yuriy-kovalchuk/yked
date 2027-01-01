@@ -79,7 +79,9 @@ fn main() {
             continue;
         }
         let folder = std::path::Path::new("grammars").join(path);
-        println!("cargo:rerun-if-changed={}", folder.display());
+        // all of the grammar: a scanner can include files beside `src` too
+        let grammar = path.split('/').next().unwrap();
+        println!("cargo:rerun-if-changed=grammars/{grammar}");
         let mut build = cc::Build::new();
         build
             .std("c11")

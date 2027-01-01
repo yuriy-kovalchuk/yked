@@ -17,8 +17,8 @@ use super::search::{
     ClickableKey, SELECTED_BAR, accent_style, render_clickable_keys, render_nothing, render_rule,
     tab_style, title_style,
 };
+use super::text_line::{scrolled_to, selection_style};
 use super::theme::{self, dim_hint_style};
-use super::{scrolled_to, selection_style};
 use crate::branches::Row;
 use crate::change_tree::DisplayRow;
 use crate::git::graph::Cell as GraphCell;
@@ -88,7 +88,7 @@ pub fn render(frame: &mut Frame, panel: &GitPanel, screen: Rect) -> Drawn {
         screen.width,
         screen.height.saturating_sub(2),
     );
-    let inner = super::popup_frame(frame, area, "");
+    let inner = super::popup_frame::popup_frame(frame, area, "");
     let gap = u16::from(inner.height >= super::search::ROOMY_HEIGHT);
     let [title, _, body, _, keys] = Layout::vertical([
         Constraint::Length(1),
@@ -170,7 +170,8 @@ fn render_title(frame: &mut Frame, panel: &GitPanel, area: Rect) {
         let start = line.width();
         let room = width.saturating_sub(start + right_width + 2);
         let cursor = if is_filtering { panel.cursor() } else { 0 };
-        let (slash, text, column) = super::input_window(room, "/ ", panel.filter(), cursor);
+        let (slash, text, column) =
+            super::popup_frame::input_window(room, "/ ", panel.filter(), cursor);
         line.push_span(Span::styled(slash, accent_style()));
         line.push_span(text);
         if is_filtering {
@@ -213,7 +214,7 @@ fn render_branches(frame: &mut Frame, panel: &GitPanel, area: Rect) -> Rows {
             0
         };
         let (slash, text, column) =
-            super::input_window(usize::from(area.width), " / ", query, cursor);
+            super::popup_frame::input_window(usize::from(area.width), " / ", query, cursor);
         let line = Line::from(vec![Span::styled(slash, accent_style()), Span::raw(text)]);
         frame.render_widget(Paragraph::new(line), title);
         if is_filtering {

@@ -14,7 +14,7 @@ use unicode_width::UnicodeWidthStr;
 use super::conflicts::Drawn;
 use super::palettes;
 use super::search::{SELECTED_BAR, accent_style, render_clickable_keys, tab_style, title_style};
-use super::selection_style;
+use super::text_line::selection_style;
 use super::theme::{self, hint_style};
 use crate::input::Key;
 use crate::settings::Setting;
@@ -34,8 +34,8 @@ pub fn render(frame: &mut Frame, panel: &SettingsPanel, screen: Rect) -> Drawn {
     // the frame, the title and the keys; an empty row under the title and over the keys
     let needed = LINES.len() as u16 + 4;
     let gap = u16::from(screen.height >= needed + 2);
-    let area = super::popup_area(screen, width(), needed + 2 * gap, |room| room / 3);
-    let inner = super::popup_frame(frame, area, "");
+    let area = super::popup_frame::popup_area(screen, width(), needed + 2 * gap, |room| room / 3);
+    let inner = super::popup_frame::popup_frame(frame, area, "");
     let [title, _, rows, _, keys] = Layout::vertical([
         Constraint::Length(1),
         Constraint::Length(gap),
@@ -48,7 +48,7 @@ pub fn render(frame: &mut Frame, panel: &SettingsPanel, screen: Rect) -> Drawn {
     frame.render_widget(Paragraph::new(Line::from(vec![Span::raw(" "), tab])), title);
     let height = usize::from(rows.height);
     let selected = LINES.iter().position(|&line| panel.is_selected(line));
-    let top = super::scrolled_to(0, selected.unwrap_or(0), height);
+    let top = super::text_line::scrolled_to(0, selected.unwrap_or(0), height);
     let width = usize::from(rows.width);
     let lines: Vec<Line> = LINES
         .iter()

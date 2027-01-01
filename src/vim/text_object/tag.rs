@@ -89,14 +89,42 @@ fn tag_at(chars: &[char], start: usize) -> Option<Tag> {
     if name.is_empty() {
         return None;
     }
-    let close = chars[name_start..].iter().position(|&c| c == '>')? + name_start;
-    if chars[name_start..close].contains(&'<') {
-        return None;
-    }
+    let close = name_start + tag_length(&chars[name_start..])?;
     Some(Tag {
         name,
         is_closing,
         is_self_closing: chars[close - 1] == '/',
         end: close + 1,
     })
+}
+
+/// Where the `>` ending a tag is in the `chars` after its `<`: not one in a quoted attribute.
+/// None when another tag begins first.
+fn tag_length(chars: &[char]) -> Option<usize> {
+    let mut quote = None;
+    let mut before = ' ';
+    for (index, &c) in chars.iter().enumerate() {
+        match (quote, c) {
+            (Some(open), _) if c == open => quote = None,
+            (Some(_), _) => {}
+            (None, '"' | '\'') if before == '=' => quote = Some(c),
+            (None, '>') => return Some(index),
+            (None, '<') => return None,
+            _ => {}
+        }
+        if !c.is_whitespace() {
+            before = c;
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::testing::assert_normal;
+
+    #[test]
+    fn a_bracket_in_a_quoted_attribute_does_not_end_the_tag() {
+        assert_normal(&[("<a t=\"x > y\">o|ne</a>", "dit", "<a t=\"x > y\">|</a>")]);
+    }
 }

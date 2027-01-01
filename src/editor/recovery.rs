@@ -13,6 +13,13 @@ use crate::text::{Cursor, Position};
 pub(super) const OFFER: &str =
     "Unsaved changes from a previous session: y loads them, n or Esc drops them";
 
+/// A file whose unsaved text this session keeps, and the revision last written.
+#[derive(Debug, Clone)]
+pub(super) struct Kept {
+    path: PathBuf,
+    revision: usize,
+}
+
 impl Editor {
     /// Keeps the text of changed buffers under `folder` between runs (crash recovery).
     pub fn with_recovery_folder(mut self, folder: PathBuf) -> Self {
@@ -86,30 +93,49 @@ impl Editor {
     /// Keeps the changed buffer's text, and drops the kept text of files this editor changed
     /// that have no unsaved changes any more: saved, undone back, closed, or dropped by
     /// quitting. A file kept by an earlier session is left alone until this one changes it.
-    /// Called at the end of every `apply`.
-    pub(super) fn note_recovery(&mut self) {
-        let is_unsaved = |path: &PathBuf| {
+    /// Called at the end of every `apply`, and now and then while nothing is typed, for what
+    /// was typed since the last time it was due.
+    pub fn note_recovery(&mut self) {
+        let is_unsaved = |kept: &Kept| {
             !self.should_quit
                 && self
                     .documents()
-                    .any(|(_, doc)| doc.buffer.path() == Some(path) && doc.buffer.is_dirty())
+                    .any(|(_, doc)| doc.buffer.path() == Some(&kept.path) && doc.buffer.is_dirty())
         };
         let (kept, done) = self.kept.iter().cloned().partition(is_unsaved);
         self.kept = kept;
         let Some(recovery) = &mut self.recovery else {
             return;
         };
-        let done: Vec<PathBuf> = done;
-        for path in &done {
-            recovery.clear(path);
+        let done: Vec<Kept> = done;
+        for kept in &done {
+            recovery.clear(&kept.path);
         }
-        if self.should_quit || !self.doc.buffer.is_dirty() {
+        if self.should_quit {
             return;
         }
-        if let Some(path) = self.doc.buffer.path() {
-            recovery.store(path, &self.doc.buffer.text());
-            if !self.kept.iter().any(|kept| kept == path) {
-                self.kept.push(path.to_path_buf());
+        let documents = std::iter::once(&self.doc).chain(self.docs.values());
+        for buffer in documents.map(|doc| &doc.buffer).filter(|it| it.is_dirty()) {
+            let Some(path) = buffer.path() else {
+                continue;
+            };
+            let revision = buffer.revision();
+            let kept = self.kept.iter_mut().find(|kept| kept.path == path);
+            let is_kept = kept.as_ref().is_some_and(|kept| kept.revision == revision);
+            // the text is only put together when it is written
+            if is_kept || !recovery.is_due(path) {
+                continue;
+            }
+            if !recovery.store(path, &buffer.text()) {
+                // tried again when it is due again
+                continue;
+            }
+            match kept {
+                Some(kept) => kept.revision = revision,
+                None => self.kept.push(Kept {
+                    path: path.to_path_buf(),
+                    revision,
+                }),
             }
         }
     }
@@ -275,5 +301,41 @@ mod tests {
             editor = crate::testing::typed_into(editor, keys);
             assert!(!kept.has(&file), "{keys}");
         }
+    }
+
+    #[test]
+    fn the_last_typing_is_kept_without_another_key() {
+        let dir = TempDir::new("recovery-idle");
+        let file = dir.path().join("a.txt");
+        std::fs::write(&file, "a\n").unwrap();
+        let mut editor = Editor::for_test(Buffer::open(&file).unwrap())
+            .with_recovery_folder(dir.path().join("kept"));
+        editor.apply(&Action::SetMode(Mode::Insert));
+        editor.apply(&Action::InsertChar('x'));
+        editor.apply(&Action::InsertChar('y'));
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        // what the session does while nothing is typed
+        editor.note_recovery();
+        let kept = Recovery::new(dir.path().join("kept"));
+        assert_eq!(kept.load(&file).as_deref(), Some("xya"));
+    }
+
+    #[test]
+    fn text_that_could_not_be_kept_is_tried_again_without_another_key() {
+        let dir = TempDir::new("recovery-again");
+        let file = dir.join("a.txt");
+        std::fs::write(&file, "a\n").unwrap();
+        let mut editor =
+            Editor::for_test(Buffer::open(&file).unwrap()).with_recovery_folder(dir.join("kept"));
+        // the folder can't be made: a file is in its place
+        let folder = dir.join("kept");
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::write(&folder, "").unwrap();
+        editor.apply(&Action::SetMode(Mode::Insert));
+        editor.apply(&Action::InsertChar('x'));
+        std::fs::remove_file(&folder).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        editor.note_recovery();
+        assert!(Recovery::new(folder).has(&file));
     }
 }

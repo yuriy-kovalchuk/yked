@@ -7,6 +7,100 @@ refuses a tag with no section or an empty one rather than publishing notes nobod
 
 ## [Unreleased]
 
+### Added
+
+- **Mermaid diagrams in the Markdown preview**: flowcharts, sequence, class, state, ER,
+  use case, requirement, C4, architecture, block, Gantt, Cynefin, Ishikawa, railroad, ZenUML and
+  agentflow diagrams, event models, Wardley maps, swimlanes, git graphs, mindmaps, timelines,
+  user journeys, kanban boards, tree views, JSON and YAML documents, and pie, XY, quadrant,
+  radar, Sankey, treemap, packet and Venn charts are drawn in the theme's colours, by yked
+  itself, where the terminal shows images. Diagrams in diagrams and the grid layout work too.
+  `y` on one copies its text; a mistake is named with its line under the code. The `mermaid`
+  Cargo feature, on by default.
+
+- **More in the command palette**:
+  - Copy the file's full path, relative path, name, or path and line; show it in the tree; rename
+    or delete it from its tab.
+  - Change language: for a file whose name tells the wrong one. It lasts until the file is closed.
+  - Trim trailing spaces, toggle comment, undo and redo.
+  - Going back, forward and to the last edit or change; blame, show and roll back of one change;
+    saving and closing a tab, and more of the tab, window and search commands.
+
+### Changed
+
+- The command palette (`Ctrl+P`) is among the keys an empty window shows.
+
+### Fixed
+
+- **Lost work**
+  - A save that fails half way (a full disk) puts the file's old text back, or says where it is
+    kept when that fails too. Text is not written over a picture (`:w! photo.png`).
+  - `:w` and `:sav` with the file's own name refuse to write over another program's change, as a
+    plain `:w` does. A `:sav` that can't be written keeps the old name.
+  - Clicking another tab while typing, or while `:s///c` asks, ends that change first; undo in
+    the first tab no longer garbles its text.
+  - Renaming a file to a name with `..` in it never replaces another file.
+  - Unsaved text kept for a crash covers every tab and the last second of typing, and files with
+    very long paths. Only you can read it. When it can't be written it is tried again.
+  - A paste answers no question and goes into no text under one.
+  - `make uninstall PURGE=0` keeps `~/.yked`, and paths with a space in them are whole.
+  - Settings of a project are not written through a link it came with.
+  - Replace in Files leaves a file alone that another program changes at that moment, and in a
+    line with more matches than are listed it replaces, and counts, the listed ones.
+  - A new, renamed or pasted file that a linked folder would take out of the project asks first,
+    naming where it would really be.
+- **Git**
+  - Accepting a side of a conflicted link restores the link, instead of writing into the file it
+    points to. The Commit dialog shows where a link points, not that file's text.
+  - A conflict resolved in another program is left as it is.
+  - A partly ticked file that changed since is not committed until you look at it again.
+  - A commit of a renamed file takes the old file away, also when there is a new one by its name,
+    and a partial one keeps its mode.
+  - Push and Force Push send only the current branch, whatever `push.default` and the remote's
+    `push` setting say. One that follows a branch of another name is not sent over it, unless
+    `push.default` is `upstream`.
+  - Branches are not switched, merged or aborted, and files and lines not rolled back, while
+    Update Project or another git operation runs.
+  - A merge is not committed while a file it changed is not ticked: that file went in all the same.
+  - A merge window left open can't be saved into another conflict of the same file.
+  - Rolling back a link leaves the file it points to alone.
+  - A merge that ends as your side was can be committed.
+  - Merged files and rolled back lines keep their Windows line endings, and a merged file ends
+    as the side that was taken does.
+  - Blame works in SHA-256 repositories.
+  - A commit made by another yked or another program while this one is being made is no longer
+    undone by it: this one is refused, to be made again.
+  - A changed link is committed whole: with only some of its lines ticked it was no link.
+- **Crashes and freezes**
+  - `:s///gc` answered with `a` where the replacement matches again (`:s/$/x/gc`).
+  - Huge counts (`999999999u`, `p`, `n`, `rx` or `@a`), and macros that start themselves.
+  - Images that claim to be millions of rows tall, code with very deep nesting, and `daf` in it.
+  - `p` after a `gp` at the end of a line, and `:d` with a register name that is no single letter.
+  - Rolling back a line in a diff whose file changed underneath, and a damaged undo file.
+  - Opening a device or a pipe.
+  - Search Everywhere opens at once in a huge project, and lists its files while you type.
+  - The preview of a Markdown file of more than 2 MB says so instead of laying it out.
+- **As in Neovim**
+  - `:g//d` uses the last search; it deleted every line.
+  - `\<` only matches where a word starts, and `\>` where one ends.
+  - `dit` with a `>` in a quoted attribute, `"Ayiw` onto lines, a count before `p` of a block, and
+    `<BS>` in Replace mode after moving.
+  - `dac` in a constructor or an enum's constant takes the whole class or enum.
+- **Markdown preview**
+  - An image that changes, or is there only later, shows without an edit, and images outside the
+    file's folder show while the Project tree is hidden.
+  - Attributes of HTML tags are read as browsers do (`data-src` is no `src`).
+  - The cursor and the selection stay on the page when it gets shorter.
+- Code in another language inside a file (scripts in HTML, Helm templates) is read once, not for
+  every frame.
+- A tab or wide character cut at the left edge keeps what follows in its column.
+- Marks stay in place on lines with accents or emoji, and folds open in every window when a file
+  is read again.
+- Closing the Commit dialog after a question in it gives the keys back to the editor.
+- Undo history kept between runs is not mixed up between `a%/b` and `a/%b`.
+- Search Everywhere opens files with a backslash in their name, and the preview in Replace in
+  Files follows what was replaced.
+
 ## [0.1.0-alpha.6] - 2027-01-01
 
 ### Added

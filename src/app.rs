@@ -120,6 +120,7 @@ fn event_loop(terminal: &mut DefaultTerminal, mut session: Session) -> io::Resul
                 tree,
                 has_focus: session.focus() == Focus::Project,
             }),
+            root: session.project_folder(),
             git_panel: session.git_panel(),
             diff: session.diff_view(),
             merge: session.merge_view(),

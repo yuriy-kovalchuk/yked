@@ -9,9 +9,7 @@ start the next one until `make check` is green.
 
 ## M4: IDE shell
 
-- Markdown preview: Mermaid blocks drawn as text behind a `mermaid` feature (a new dependency
-  such as `mermansi` or `meraid`: ask first; not the AGPL `graphs-tui`), or our own renderer,
-  sequence diagrams first.
+- Mermaid (`src/mermaid/`): math in labels is a question of its own (about 1 MB).
 - → verify: a manual pass in Ghostty and one other terminal.
 
 ## M7: Git

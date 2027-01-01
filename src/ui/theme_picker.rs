@@ -2,93 +2,45 @@
 //! above them.
 
 use ratatui::Frame;
-use ratatui::crossterm::event::KeyCode;
-use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::layout::Rect;
 use ratatui::style::Style;
-use ratatui::text::{Line, Span};
-use ratatui::widgets::Paragraph;
+use ratatui::text::Span;
 
 use super::conflicts::Drawn;
-use super::search::{
-    NOTHING, ROOMY_HEIGHT, SELECTED_BAR, accent_style, found_of, render_clickable_keys,
-    render_nothing, render_query, render_rule, tab_style,
-};
-use super::selection_style;
-use crate::input::Key;
-use crate::popup::QueryInput;
+use super::name_picker::{self, Words};
 use crate::theme_picker::ThemePicker;
-use crate::ui::palettes::{self, Palette};
+use crate::ui::palettes::Palette;
 
-const WIDTH: u16 = 52;
 /// The column a theme's name takes before its colour chips.
 const NAME_COLUMN: usize = 24;
 
+const WORDS: Words = Words {
+    title: " Themes ",
+    noun: "theme",
+    hint: "Type a theme's name",
+    nothing: "No theme has that in its name",
+};
+
 /// Draws the popup over `screen`; returns where its rows and its keys are.
 pub fn render(frame: &mut Frame, picker: &ThemePicker, screen: Rect) -> Drawn {
-    let height = (screen.height / 2).clamp(10, 22);
-    let area = super::popup_area(screen, WIDTH, height, |room| room / 3);
-    let inner = super::popup_frame(frame, area, "");
-    let gap = u16::from(inner.height >= ROOMY_HEIGHT);
-    let [title, _, input, rule, rows, _, keys] = Layout::vertical([
-        Constraint::Length(1),
-        Constraint::Length(gap),
-        Constraint::Length(1),
-        Constraint::Length(1),
-        Constraint::Fill(1),
-        Constraint::Length(gap),
-        Constraint::Length(1),
-    ])
-    .areas(inner);
-    let tab = Span::styled(" Themes ", tab_style());
-    frame.render_widget(Paragraph::new(Line::from(vec![Span::raw(" "), tab])), title);
-    let (shown, all) = (picker.shown_count(), palettes::all().len());
-    let status = found_of(shown, all, "theme", !picker.typed().is_empty());
-    render_query(frame, picker, "Type a theme's name", status, input);
-    render_rule(frame, rule);
-    let hints = [
-        ("Enter", "take", Key::plain(KeyCode::Enter)),
-        ("↓", "next", Key::plain(KeyCode::Down)),
-        ("↑", "previous", Key::plain(KeyCode::Up)),
-        ("Esc", "back", Key::plain(KeyCode::Esc)),
-    ];
-    let keys = render_clickable_keys(frame, &hints, keys);
-    if shown == 0 {
-        render_nothing(frame, NOTHING, "No theme has that in its name", rows);
-        return ((rows, 0), keys);
-    }
-    let height = usize::from(rows.height);
-    let top = super::scrolled_to(0, picker.selected(), height);
-    let lines: Vec<Line> = picker
-        .shown()
-        .enumerate()
-        .skip(top)
-        .take(height)
-        .map(|(index, theme)| theme_line(index == picker.selected(), theme, rows.width.into()))
-        .collect();
-    frame.render_widget(Paragraph::new(lines), rows);
-    ((rows, top), keys)
+    name_picker::render(frame, picker, &WORDS, theme_row, screen)
 }
 
-/// A theme's row: its name, then a chip of its keyword, string and number colours — the
-/// selected row's highlight goes under them, their own colours stay on top.
-fn theme_line(selected: bool, theme: &Palette, width: usize) -> Line<'static> {
-    let mut line = Line::from(vec![
-        Span::styled(if selected { SELECTED_BAR } else { " " }, accent_style()),
-        Span::raw(format!(" {:<NAME_COLUMN$}", theme.name)),
+/// A theme's name, then a chip of its keyword, string and number colours.
+fn theme_row(theme: &Palette) -> Vec<Span<'static>> {
+    vec![
+        Span::raw(format!("{:<NAME_COLUMN$}", theme.name)),
         Span::styled("██ ", Style::new().fg(theme.keyword)),
         Span::styled("██ ", Style::new().fg(theme.string)),
         Span::styled("██", Style::new().fg(theme.number)),
-    ]);
-    line.push_span(" ".repeat(width.saturating_sub(line.width())));
-    if selected {
-        line = line.patch_style(selection_style());
-    }
-    line
+    ]
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::popup::QueryInput;
+    use crate::ui::text_line::selection_style;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
 

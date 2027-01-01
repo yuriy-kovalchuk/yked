@@ -1,7 +1,9 @@
 //! Which lines of a file differ from its last commit, for the gutter markers and `]h` / `[h`.
 
 use std::collections::HashMap;
+use std::io;
 use std::ops::Range;
+use std::os::unix::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -273,18 +275,50 @@ pub fn change_texts(root: &Path, change: &Change) -> Result<(String, String), St
         _ => {
             let path = change.old_path.as_ref().unwrap_or(&change.path);
             let relative = path.strip_prefix(root).map_err(|error| error.to_string())?;
-            let spec = format!("HEAD:{}", relative.to_string_lossy());
+            let spec = format!(
+                "HEAD:{}",
+                super::git_path(relative).map_err(|it| it.to_string())?
+            );
             run(root, &["show", &spec]).unwrap_or_default()
         }
     };
     let current = match change.status {
         FileStatus::Deleted => Vec::new(),
-        _ => std::fs::read(&change.path).map_err(|error| error.to_string())?,
+        _ => content(&change.path).map_err(|error| error.to_string())?,
     };
     match (String::from_utf8(base), String::from_utf8(current)) {
         (Ok(base), Ok(current)) => Ok((base, current)),
         _ => Err("Binary file: no text to compare".to_string()),
     }
+}
+
+/// Whether `change` is of a link: one on disk, or one in the last commit. Its one line is where
+/// it points, so part of its change is no link at all.
+pub fn is_link_change(root: &Path, change: &Change) -> bool {
+    let is_link_now = std::fs::symlink_metadata(&change.path).is_ok_and(|it| it.is_symlink());
+    let was_link = || {
+        let path = change.old_path.as_ref().unwrap_or(&change.path);
+        let name = path.strip_prefix(root).ok().map(super::git_path)?.ok()?;
+        let listed = run(root, &["ls-tree", "HEAD", "--", name]).ok()?;
+        Some(listed.starts_with(LINK_MODE))
+    };
+    is_link_now || was_link() == Some(true)
+}
+
+/// How `git ls-tree` starts the line of a link.
+const LINK_MODE: &[u8] = b"120000 ";
+
+/// What git keeps of the file at `path`: its bytes, and for a link where it points, not what is
+/// there.
+fn content(path: &Path) -> io::Result<Vec<u8>> {
+    let kind = std::fs::symlink_metadata(path)?.file_type();
+    if kind.is_symlink() {
+        return Ok(std::fs::read_link(path)?.into_os_string().into_vec());
+    }
+    if !kind.is_file() {
+        return Err(io::Error::other("not a regular file"));
+    }
+    std::fs::read(path)
 }
 
 /// The biggest new file whose lines are counted.

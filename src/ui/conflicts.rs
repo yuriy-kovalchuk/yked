@@ -13,8 +13,9 @@ use super::search::{
     ClickableKey, ROOMY_HEIGHT, SELECTED_BAR, accent_style, render_clickable_keys, render_question,
     tab_style,
 };
+use super::text_line::{scrolled_to, selection_style};
 use super::theme::dim_hint_style;
-use super::{icons, scrolled_to, selection_style, theme};
+use super::{icons, theme};
 use crate::conflicts::{ConflictFile, Conflicts};
 use crate::git::FileStatus;
 use crate::git::merge::Operation;
@@ -28,8 +29,8 @@ pub type Drawn = ((Rect, usize), Vec<(Rect, Key)>);
 /// Draws the dialog over `screen`.
 pub fn render(frame: &mut Frame, conflicts: &Conflicts, screen: Rect) -> Drawn {
     let height = (screen.height / 2).clamp(10, 24);
-    let area = super::popup_area(screen, WIDTH, height, |free| free / 3);
-    let inner = super::popup_frame(frame, area, "");
+    let area = super::popup_frame::popup_area(screen, WIDTH, height, |free| free / 3);
+    let inner = super::popup_frame::popup_frame(frame, area, "");
     let gap = u16::from(inner.height >= ROOMY_HEIGHT);
     let [title, _, rows, _, keys] = Layout::vertical([
         Constraint::Length(1),

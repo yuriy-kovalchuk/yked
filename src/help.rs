@@ -1362,6 +1362,12 @@ pub const SECTIONS: &[Section] = &[
             "again goes back to the text, at the part of the page you moved to. The window keys",
             "(Ctrl+H, Ctrl+W ...), H / L and every <Space> key work here too, as in the text.",
             "An .svg file's <Tab> shows the drawing instead of the markup, which stays as it was.",
+            "Where the terminal shows images, a ```mermaid block is drawn: flowcharts, sequence,",
+            "class, state, ER, use case, requirement, C4, architecture, block and Gantt diagrams,",
+            "swimlanes, git graphs, mindmaps, timelines, journeys, kanban boards, tree views, and",
+            "the charts (pie, XY, quadrant, radar, Sankey, treemap, packet, Venn), Wardley maps,",
+            "event models, Cynefin, Ishikawa, railroad, ZenUML and agentflow diagrams, and JSON and",
+            "YAML documents. y on the drawing copies its text.",
         ],
         entries: &[
             entry(&["<Tab>"], "show the rendered page / the text again")
@@ -2325,10 +2331,12 @@ pub const SECTIONS: &[Section] = &[
             Mode::Popup,
         ],
         intro: &[
-            "The toggles, git, files, searches, windows and themes in one list, each found by its",
-            "name or what others call it, with its own keys beside it. What you ran last comes",
+            "The toggles, git, files, edits, searches, windows and themes in one list, each found by",
+            "its name or what others call it, with its own keys beside it. What you ran last comes",
             "first; what can't run now is left out. Many terminals send Ctrl+Shift+P as Ctrl+P, and",
             "some keep it for themselves; Ctrl+P and <Space>sC work in all of them.",
+            "Only here: copying the file's path, showing it in the tree, renaming or deleting it from",
+            "its tab, trimming trailing spaces, and changing the language it is coloured as.",
         ],
         entries: &[
             entry(

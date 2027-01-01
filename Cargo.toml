@@ -40,7 +40,7 @@ default = [
     "lang-protobuf", "lang-gotmpl", "lang-jinja", "lang-ini", "lang-properties", "lang-sshconfig",
     "lang-git", "lang-nginx", "lang-starlark", "lang-just", "lang-hyprlang", "lang-editorconfig",
     "lang-jsonnet", "lang-json5", "lang-requirements",
-    "images", "svg",
+    "images", "svg", "mermaid",
 ]
 # one feature per language: build.rs compiles its grammar from grammars/, whose tables are
 # unpacked with ruzstd; leave some out for a smaller binary
@@ -104,6 +104,8 @@ images = ["dep:image"]
 # SVG, which is vector and so is rendered at the size it is shown; its <image> elements are
 # decoded by image
 svg = ["images", "dep:resvg"]
+# Mermaid diagrams in the Markdown preview, drawn by yked itself (src/mermaid/) as SVG
+mermaid = ["svg"]
 
 [build-dependencies]
 # compiles the grammars in grammars/

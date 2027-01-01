@@ -20,8 +20,12 @@ mod git_panel;
 mod graphics;
 mod help;
 mod input;
+mod language_picker;
 mod merge_view;
+#[cfg(feature = "mermaid")]
+mod mermaid;
 mod message_box;
+mod name_picker;
 mod palette;
 mod popup;
 mod project;

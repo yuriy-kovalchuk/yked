@@ -95,13 +95,13 @@ impl Blame {
     /// Who last changed `line` of the text now; None for a line not committed yet.
     pub fn line(&self, line: usize) -> Option<&BlameCommit> {
         let committed = (*self.origins.get(line)?)?;
-        Some(&self.commits[self.committed[committed]])
+        self.commits.get(self.committed[committed])
     }
 
     /// The same, with the line it was in that commit.
     pub fn origin(&self, line: usize) -> Option<(&BlameCommit, usize)> {
         let committed = (*self.origins.get(line)?)?;
-        let commit = &self.commits[self.committed[committed]];
+        let commit = self.commits.get(self.committed[committed])?;
         Some((commit, self.lines_there[committed]))
     }
 
@@ -157,7 +157,8 @@ fn parse(output: &str) -> Blame {
             continue;
         }
         let (key, value) = line.split_once(' ').unwrap_or((line, ""));
-        if key.len() == 40 && key.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        // SHA-1 or SHA-256, as the repository has them
+        if matches!(key.len(), 40 | 64) && key.bytes().all(|byte| byte.is_ascii_hexdigit()) {
             let number = value.split(' ').next().and_then(|n| n.parse().ok());
             line_there = number.unwrap_or(1_usize).saturating_sub(1);
             current = *known.entry(key.to_string()).or_insert_with(|| {
@@ -389,5 +390,14 @@ mod tests {
             origins("a\rb\nc\n", "a\rb\nx\nc\n"),
             [Some(0), None, Some(1)]
         );
+    }
+
+    #[test]
+    fn long_object_names_are_read_too() {
+        let hash = "ab".repeat(32);
+        let blame = parse(&format!("{hash} 1 1 1\nauthor A\nsummary s\n\tline\n"));
+        assert_eq!(blame.line(0).unwrap().hash, hash);
+        // and output that is none of it holds no commit
+        assert!(parse("nonsense\n\tline\n").line(0).is_none());
     }
 }

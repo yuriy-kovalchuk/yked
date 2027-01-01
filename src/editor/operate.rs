@@ -9,6 +9,9 @@ use crate::vim::{
     Mode, Motion, MotionContext, Operator, Range, TextObject, first_non_blank, indent, last_col,
 };
 
+/// The most bytes one put may add: a mistyped count must not fill the memory.
+const MAX_PUT: usize = 64 << 20;
+
 impl Editor {
     pub(super) fn operate_motion(
         &mut self,
@@ -257,11 +260,21 @@ impl Editor {
         if content.text.is_empty() {
             return;
         }
-        let mut text = content.text.repeat(count.unwrap_or(1));
+        let count = count.unwrap_or(1);
+        let size = if content.block && !self.mode.is_visual() {
+            self.size_of_block(&content.text, count)
+        } else {
+            content.text.len().saturating_mul(count)
+        };
+        if size > MAX_PUT {
+            self.status = Some("E1240: Resulting text too long".to_string());
+            return;
+        }
+        let mut text = content.text.repeat(count);
         if self.mode.is_visual() {
             self.replace_selection(&text, content.linewise, before);
         } else if content.block {
-            self.put_block(&content.text, before);
+            self.put_block(&content.text, before, count);
         } else if content.linewise {
             let cursor_line = self.view.cursor.pos.line;
             if style == PutStyle::MatchIndent {
@@ -285,8 +298,7 @@ impl Editor {
         } else {
             let at = self.put_chars(&text, before);
             if style == PutStyle::CursorAfter {
-                // the cursor may stand just past the line's end, as in vim
-                self.view.cursor = Cursor::at(position_after(at, &text));
+                self.place_cursor(position_after(at, &text));
             }
         }
     }
@@ -607,7 +619,7 @@ impl Editor {
                 if linewise {
                     self.insert_lines(last + 1, text);
                 } else {
-                    self.put_block(text, true);
+                    self.put_block(text, true, 1);
                 }
             }
         }
@@ -922,5 +934,37 @@ mod tests {
         let buffer = Buffer::from_text("        a\nb");
         let editor = editor_after(buffer, "$vj<lt><lt><lt><lt>d");
         assert_eq!(editor.buffer().text(), "");
+    }
+
+    #[test]
+    fn keys_after_gp_at_the_line_end_stay_on_the_text() {
+        assert_normal(&[("|a", "ylgpp", "aa|a"), ("|a", "ylgpP", "a|aa")]);
+        for keys in [
+            "x", "~", "rz", "D", "dw", "gJ", "i<Esc>", "a<Esc>", "s<Esc>", "v<Esc>", "gpp",
+        ] {
+            type_keys("|a", &format!("ylgp{keys}"));
+        }
+    }
+
+    #[test]
+    fn a_put_repeated_too_often_is_refused() {
+        for keys in ["yl999999999999p", "yy999999999999p", "<C-v>ly999999999999p"] {
+            let editor = editor_after(Buffer::from_text("ab"), keys);
+            assert_eq!(editor.buffer().text(), "ab", "{keys}");
+            assert_eq!(
+                editor.status(),
+                Some("E1240: Resulting text too long"),
+                "{keys}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_block_is_put_as_often_as_the_count_says() {
+        assert_normal(&[
+            ("|ab\ncd", "<C-v>jy3P", "|aaaab\nccccd"),
+            ("|abx\ncdy", "<C-v>jlyP", "|ababx\ncdcdy"),
+            ("a|b\nc", "<C-v>y2p", "ab|bb\nc"),
+        ]);
     }
 }

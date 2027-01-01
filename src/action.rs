@@ -434,6 +434,8 @@ pub enum Action {
     MoveLines {
         down: bool,
     },
+    /// The command palette's: the spaces and tabs at the end of every line go.
+    TrimTrailingSpaces,
     /// `gco` / `gcO` (`above`): a new comment line below / above, typing after its marker.
     AddCommentLine {
         above: bool,

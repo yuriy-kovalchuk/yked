@@ -18,8 +18,7 @@ use super::project::separator_style;
 use super::search::{
     ClickableKey, SELECTED_BAR, accent_style, render_clickable_keys, render_question, title_style,
 };
-use super::theme;
-use super::theme::dim_hint_style;
+use super::theme::{self, dim_hint_style};
 use crate::git::FileStatus;
 use crate::git::merge::RegionKind;
 use crate::input::Key;
@@ -51,7 +50,7 @@ pub fn render(frame: &mut Frame, view: &MergeView, screen: Rect) -> Vec<(Rect, K
         screen.width,
         screen.height.saturating_sub(2),
     );
-    let inner = super::popup_frame(frame, area, "");
+    let inner = super::popup_frame::popup_frame(frame, area, "");
     let [title, heads, body, keys] = window_rows(inner);
     let mut right = Vec::new();
     if let Some((number, count)) = view.conflict_number() {
@@ -279,6 +278,7 @@ mod tests {
             base: "a\nold\nc\n".into(),
             ours: "a\nmine\nc\n".into(),
             theirs: "a\nother\nc\n".into(),
+            conflict: String::new(),
         };
         let sides = Sides {
             yours: "main".into(),

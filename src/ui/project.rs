@@ -8,7 +8,8 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
-use super::{icons, scrolled_to, selection_style, theme};
+use super::text_line::{scrolled_to, selection_style};
+use super::{icons, theme};
 use crate::git::{FileStatus, Status as GitStatus};
 use crate::project::{Entry, EntryKind, ProjectTree};
 

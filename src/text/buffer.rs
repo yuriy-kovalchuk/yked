@@ -2,7 +2,7 @@
 //! which records the edit for the syntax tree and the undo history at the same time.
 
 use std::fs::File;
-use std::io::{self, BufReader, BufWriter, Write};
+use std::io::{self, BufReader, BufWriter, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -59,25 +59,25 @@ pub struct TextChange {
     pub start_point: (usize, usize),
     pub old_end_point: (usize, usize),
     pub new_end_point: (usize, usize),
+    /// The same three places in chars, as cursors and marks count.
+    pub start: Position,
+    pub old_end: Position,
+    pub new_end: Position,
 }
 
 impl TextChange {
     /// Where `pos`, a place in the text before this change, is after it: text after the
-    /// change moves with it, text inside it goes to its start. Columns are counted as bytes
-    /// here, exact for ASCII lines; callers keep the result on the text.
+    /// change moves with it, text inside it goes to its start.
     pub fn follow(&self, pos: Position) -> Position {
-        let at = (pos.line, pos.col);
-        let (start_line, start_col) = self.start_point;
-        let (old_line, old_col) = self.old_end_point;
-        let (new_line, new_col) = self.new_end_point;
-        if at < self.start_point {
+        let (old_end, new_end) = (self.old_end, self.new_end);
+        if pos < self.start {
             pos
-        } else if at < self.old_end_point {
-            Position::new(start_line, start_col)
-        } else if pos.line == old_line {
-            Position::new(new_line, new_col + pos.col - old_col)
+        } else if pos < old_end {
+            self.start
+        } else if pos.line == old_end.line {
+            Position::new(new_end.line, new_end.col + pos.col - old_end.col)
         } else {
-            Position::new(pos.line + new_line - old_line, pos.col)
+            Position::new(pos.line + new_end.line - old_end.line, pos.col)
         }
     }
 }
@@ -271,9 +271,11 @@ impl Buffer {
     fn splice(&mut self, at: usize, removed: usize, inserted: &str) {
         let (start_byte, start_point) = self.byte_point(at);
         let (old_end_byte, old_end_point) = self.byte_point(at + removed);
+        let (start, old_end) = (self.position_of(at), self.position_of(at + removed));
         self.text.remove(at..at + removed);
         self.text.insert(at, inserted);
-        let (new_end_byte, new_end_point) = self.byte_point(at + inserted.chars().count());
+        let end = at + inserted.chars().count();
+        let (new_end_byte, new_end_point) = self.byte_point(end);
         self.revision = next_revision();
         self.changes.push(TextChange {
             start_byte,
@@ -282,6 +284,9 @@ impl Buffer {
             start_point,
             old_end_point,
             new_end_point,
+            start,
+            old_end,
+            new_end: self.position_of(end),
         });
     }
 
@@ -350,18 +355,20 @@ impl Buffer {
 
     /// Writes the text to `path`, leaving the buffer as it is (`:w {path}`).
     pub fn write_copy(&self, path: &Path) -> io::Result<()> {
-        // the rope holds no text for an image file: writing it would empty the file
-        if self
-            .path
-            .as_ref()
-            .is_some_and(|from| payload::opens_as_an_image_tab(from))
+        // the rope holds no text for an image file: writing it would empty the file; and text
+        // in the place of a picture could not be opened again
+        let from = self.path.as_deref();
+        if from
+            .into_iter()
+            .chain([path])
+            .any(payload::opens_as_an_image_tab)
         {
             return Err(io::Error::other("an image file is not written as text"));
         }
-        let mut writer = BufWriter::new(File::create(path)?);
-        self.text.write_to(&mut writer)?;
-        writer.write_all(self.ending_to_write().as_bytes())?;
-        writer.flush()
+        overwrite(path, |out| {
+            self.text.write_to(&mut *out)?;
+            out.write_all(self.ending_to_write().as_bytes())
+        })
     }
 
     /// Keeps the undo history in `folder` from now on: it is written on every save, and read
@@ -380,20 +387,22 @@ impl Buffer {
             let (hash, rest) = rest.split_once('\n')?;
             (hash == self.text_hash()).then(|| History::from_text(rest))?
         });
+        let history = history.filter(|history| history.fits(self.text.len_chars()));
         if let Some(history) = history {
             self.history = history;
         }
     }
 
-    /// The undo file for this buffer's file: its full path with `%` as `%%` and `/` as `%`,
-    /// as Neovim names them; escaping `%` keeps two paths from sharing one file.
+    /// The undo file for this buffer's file: its full path with `/` as `%`, as Neovim names
+    /// them, and a `%` of its own as `%%_`, which keeps two paths from sharing one file: no
+    /// path has two `/` in a row, and the `_` ends the pair where a `/` comes next to it.
     fn undo_file(&self) -> Option<PathBuf> {
         let folder = self.undo_folder.as_ref()?;
-        let name = self
-            .path
-            .as_ref()?
+        // `src/main.rs` is another file in every folder yked is started in
+        let name = std::path::absolute(self.path.as_ref()?)
+            .ok()?
             .to_string_lossy()
-            .replace('%', "%%")
+            .replace('%', "%%_")
             .replace('/', "%");
         Some(folder.join(name))
     }
@@ -452,8 +461,77 @@ impl Buffer {
     }
 }
 
+/// Writes the file at `path` anew with `write`. One that can't be written to its end (a full
+/// disk) gets its old bytes back; a new one goes. The file stays the same one, so its
+/// permissions and any links to it stay as well.
+fn overwrite(path: &Path, write: impl FnOnce(&mut dyn Write) -> io::Result<()>) -> io::Result<()> {
+    let old = match std::fs::metadata(path) {
+        Ok(data) if data.is_file() => Some(std::fs::read(path)?),
+        Ok(_) => return Err(not_regular()),
+        Err(_) => None,
+    };
+    let mut file = File::create(path)?;
+    let mut writer = BufWriter::new(&mut file);
+    let written = write(&mut writer).and_then(|()| writer.flush());
+    // whatever is left in its buffer must not follow the old bytes
+    drop(writer.into_parts());
+    if written.is_err() {
+        match old {
+            Some(old) => restore(&mut file, path, &old)?,
+            None => std::fs::remove_file(path)?,
+        }
+    }
+    written
+}
+
+/// Puts the `old` bytes back into `file`, which is at `path`. When not even that works they are
+/// kept in the system's folder for temporary files, and the error says where.
+fn restore(file: &mut File, path: &Path, old: &[u8]) -> io::Result<()> {
+    let put_back = file
+        .set_len(0)
+        .and_then(|()| file.rewind())
+        .and_then(|()| file.write_all(old));
+    let Err(error) = put_back else {
+        return Ok(());
+    };
+    let kept = keep_aside(path, old)?;
+    Err(io::Error::other(format!(
+        "{error}; what the file held is in {}",
+        kept.display()
+    )))
+}
+
+/// Writes `old` to a new file only its owner can read; where that is.
+fn keep_aside(path: &Path, old: &[u8]) -> io::Result<PathBuf> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let mut number = 0;
+    loop {
+        let kept = std::env::temp_dir().join(format!("yked-kept-{number}-{name}"));
+        // never one that is there already, which could be a link somebody else made
+        let new = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&kept);
+        match new {
+            Ok(mut file) => return file.write_all(old).map(|()| kept),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => number += 1,
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+fn not_regular() -> io::Error {
+    io::Error::other("not a regular file")
+}
+
 /// The text of the file at `path` and its final line ending; None when there is no file.
 fn read_text(path: &Path) -> io::Result<Option<(Rope, &'static str)>> {
+    // a device or a pipe may never end
+    if std::fs::metadata(path).is_ok_and(|data| !data.is_file() && !data.is_dir()) {
+        return Err(not_regular());
+    }
     match File::open(path) {
         Ok(file) => Rope::from_reader(BufReader::new(file))
             .map(split_final_newline)
@@ -647,6 +725,41 @@ mod tests {
     }
 
     #[test]
+    fn a_percent_beside_a_slash_keeps_undo_files_apart_and_plain_names_as_they_were() {
+        let dir = crate::testing::TempDir::new("undofile-beside");
+        let undo = dir.join("undo");
+        // `%` as `%%` alone would name both %...a%%%b.txt
+        let paths = [dir.join("a%").join("b.txt"), dir.join("a").join("%b.txt")];
+        let opened = |path: &Path| {
+            let mut buffer = Buffer::open(path).unwrap();
+            buffer.keep_undo_in(&undo);
+            buffer
+        };
+        for (path, text) in paths.iter().zip(["one\n", "two\n"]) {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+            let mut buffer = opened(path);
+            buffer.insert(Position::new(0, 3), " x");
+            buffer.commit_change(Position::new(0, 1));
+            buffer.save().unwrap();
+        }
+        assert_eq!(std::fs::read_dir(&undo).unwrap().count(), 2);
+        for path in &paths {
+            assert_eq!(opened(path).undo(), Some(Position::new(0, 1)), "{path:?}");
+        }
+
+        // a path with no `%` is named as before, so the history it has is still found
+        let plain = dir.join("plain.txt");
+        std::fs::write(&plain, "one\n").unwrap();
+        let mut buffer = opened(&plain);
+        buffer.insert(Position::new(0, 3), " x");
+        buffer.commit_change(Position::new(0, 1));
+        buffer.save().unwrap();
+        let name = plain.to_string_lossy().replace('/', "%");
+        assert!(undo.join(name).is_file());
+    }
+
+    #[test]
     fn an_unreadable_undo_file_is_ignored() {
         let dir = crate::testing::TempDir::new("undofile-bad");
         let (path, undo) = (dir.join("a.txt"), dir.join("undo"));
@@ -683,5 +796,79 @@ mod tests {
         buffer.commit_change(Position::default());
         assert!(buffer.save().is_err());
         assert!(buffer.is_dirty());
+    }
+
+    #[test]
+    fn a_write_that_fails_leaves_the_file_as_it_was() {
+        let dir = crate::testing::TempDir::new("failed-write");
+        let file = dir.join("a.txt");
+        std::fs::write(&file, "precious\n").unwrap();
+        let failed = overwrite(&file, |out| {
+            out.write_all(b"half")?;
+            Err(io::Error::other("disk full"))
+        });
+        assert!(failed.is_err());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "precious\n");
+        // and one that was not there is not left behind half-written
+        let new = dir.join("b.txt");
+        assert!(overwrite(&new, |_| Err(io::Error::other("disk full"))).is_err());
+        assert!(!new.exists());
+    }
+
+    #[test]
+    fn what_cannot_be_put_back_is_kept_aside() {
+        let dir = crate::testing::TempDir::new("kept-aside");
+        let file = dir.join("yked-kept-aside-test.txt");
+        std::fs::write(&file, "half").unwrap();
+        // a file that can't be written stands for a disk that fails again
+        let mut unwritable = File::open(&file).unwrap();
+        let error = restore(&mut unwritable, &file, b"precious").unwrap_err();
+        let told = error.to_string();
+        let kept = Path::new(told.split(" is in ").nth(1).unwrap());
+        assert_eq!(std::fs::read_to_string(kept).unwrap(), "precious");
+        std::fs::remove_file(kept).unwrap();
+    }
+
+    #[test]
+    fn only_regular_files_are_read() {
+        assert!(Buffer::open(Path::new("/dev/zero")).is_err());
+    }
+
+    #[test]
+    fn an_undo_file_that_does_not_fit_the_text_is_ignored() {
+        let dir = crate::testing::TempDir::new("undofile-offsets");
+        let (path, undo) = (dir.join("a.txt"), dir.join("undo"));
+        std::fs::write(&path, "one\n").unwrap();
+        let mut buffer = Buffer::open(&path).unwrap();
+        buffer.keep_undo_in(&undo);
+        buffer.insert(Position::default(), "x");
+        buffer.commit_change(Position::default());
+        buffer.save().unwrap();
+        let file = std::fs::read_dir(&undo)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let written = std::fs::read_to_string(&file).unwrap();
+        let broken = written.replace("\n0 0:1:x\n", "\n900 0:1:x\n");
+        assert_ne!(broken, written);
+        std::fs::write(&file, broken).unwrap();
+        let mut buffer = Buffer::open(&path).unwrap();
+        buffer.keep_undo_in(&undo);
+        assert_eq!(buffer.undo(), None);
+    }
+
+    #[test]
+    fn text_is_not_written_over_an_image() {
+        let dir = crate::testing::TempDir::new("write-over-image");
+        let image = dir.join("photo.png");
+        std::fs::write(&image, "pixels").unwrap();
+        for command in [":w!", ":sav!"] {
+            let keys = format!("{command} {}<CR>", image.display());
+            let editor = crate::testing::editor_after(Buffer::from_text("text"), &keys);
+            assert!(editor.status().unwrap().contains("save failed"));
+            assert_eq!(std::fs::read_to_string(&image).unwrap(), "pixels");
+        }
     }
 }

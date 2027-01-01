@@ -5,19 +5,16 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::rc::Rc;
 use std::time::{Duration, SystemTime};
 
 use super::decode;
+use super::picture::Picture;
 
 /// The pixels an image is decoded and encoded at: the cells it is shown in, times the
 /// terminal's cell size.
 pub type Target = (u32, u32);
-
-/// More than this is not shown: encoding and sending it would cost more than it is worth.
-const MAX_BYTES: u64 = 8 * 1024 * 1024;
 
 /// What a file's first bytes say it is. The extension only decides how a tab opens.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -97,12 +94,15 @@ pub enum Load {
     Failed,
 }
 
-/// A cached image's key: the file, when it changed, and the size it was made at.
-type Key = (PathBuf, Stamp, Target);
+/// A cached image's key: the picture, when it changed, and the size it was made at.
+type Key = (Picture, Stamp, Target);
 
 /// How much encoded image data stays cached: the least recently used goes first. Images
 /// on screen are used every frame, so they stay; one larger than this is kept alone.
 const CACHE_BYTES: usize = 64 * 1024 * 1024;
+
+/// More pictures that cannot be shown than this are not remembered.
+const MAX_REFUSED: usize = 1024;
 
 /// The encoded images, oldest use first, and the keys already refused.
 #[derive(Default)]
@@ -131,18 +131,26 @@ impl Cache {
             .iter()
             .position(|(cached, _)| cached.0 == key.0)
         {
-            self.bytes -= self.entries.remove(at).1.len();
+            self.drop_entry(at);
         }
-        self.bytes += payload.len();
+        self.bytes += key.0.weight() + payload.len();
         self.entries.push((key, payload));
         while self.bytes > budget && self.entries.len() > 1 {
-            self.bytes -= self.entries.remove(0).1.len();
+            self.drop_entry(0);
         }
+    }
+
+    fn drop_entry(&mut self, at: usize) {
+        let (key, payload) = self.entries.remove(at);
+        self.bytes -= key.0.weight() + payload.len();
     }
 
     /// Remembers that `key` cannot be shown.
     fn refuse(&mut self, key: &Key) {
         if !self.refused.contains(key) {
+            if self.refused.len() == MAX_REFUSED {
+                self.refused.remove(0);
+            }
             self.refused.push(key.clone());
         }
     }
@@ -163,12 +171,21 @@ pub struct Info {
     pub stamp: Stamp,
 }
 
-/// The size of the image at `path`, from its header only, without decoding it; `None` for
+/// The size of `picture`, from its header only, without decoding it; `None` for
 /// what [`load`] would refuse. Drawing asks every frame, so the sizes are kept: an SVG's is
 /// read by parsing its markup.
-pub fn info(path: &Path) -> Option<Info> {
-    let stamp = stamp(path)?;
-    let key = (path.to_path_buf(), stamp);
+pub fn info(picture: impl Into<Picture>) -> Option<Info> {
+    let picture = picture.into();
+    let stamp = picture.stamp()?;
+    if let Picture::Drawing(drawing) = &picture {
+        return Some(Info {
+            width: drawing.width,
+            height: drawing.height,
+            sized: true,
+            stamp,
+        });
+    }
+    let key = (picture, stamp);
     if let Some((width, height, sized)) = SIZES.with_borrow(|sizes| sizes.get(&key).copied()) {
         return Some(Info {
             width,
@@ -177,7 +194,7 @@ pub fn info(path: &Path) -> Option<Info> {
             stamp,
         });
     }
-    let (width, height, sized) = size(path)?;
+    let (width, height, sized) = size(&key.0)?;
     SIZES.with_borrow_mut(|sizes| {
         if sizes.len() >= CACHED_SIZES {
             sizes.clear();
@@ -194,48 +211,31 @@ pub fn info(path: &Path) -> Option<Info> {
 
 /// More sizes than this are not kept: drawing reads them again every frame, and an image
 /// that changes leaves its size behind anyway.
-const CACHED_SIZES: usize = 32;
+const CACHED_SIZES: usize = 1024;
 
 thread_local! {
-    static SIZES: RefCell<HashMap<(PathBuf, Stamp), Size>> = RefCell::default();
+    static SIZES: RefCell<HashMap<(Picture, Stamp), Size>> = RefCell::default();
 }
 
 /// An image's width and height in pixels, and whether the file names them ([`Info::sized`]).
 type Size = (u32, u32, bool);
 
-/// The file's stamp, or `None` when it is no file or too large to show.
-fn stamp(path: &Path) -> Option<Stamp> {
-    let meta = std::fs::metadata(path).ok()?;
-    if !meta.is_file() || meta.len() > MAX_BYTES {
-        return None;
-    }
-    Some((meta.modified().ok()?, meta.len()))
-}
-
 /// The image's size in pixels, and whether the file names it ([`Info::sized`]). Only a PNG's
 /// comes from bytes already read; the others need their header, which is all a decoder reads
 /// to say how big they are.
-fn size(path: &Path) -> Option<Size> {
-    let first = head(path)?;
+fn size(picture: &Picture) -> Option<Size> {
+    if let Picture::Drawing(drawing) = picture {
+        return Some((drawing.width, drawing.height, true));
+    }
+    let first = picture.head()?;
     let sized = |(width, height)| (width, height, true);
     match format(&first)? {
         Format::Png => png_size(&first).map(sized),
         #[cfg(feature = "images")]
-        Format::Raster => decode::size(path).map(sized),
+        Format::Raster => decode::size(picture).map(sized),
         #[cfg(feature = "svg")]
-        Format::Svg => decode::svg_size(path),
+        Format::Svg => decode::svg_size(picture),
     }
-}
-
-/// The file's first bytes, which is all a format is read from.
-fn head(path: &Path) -> Option<Vec<u8>> {
-    let mut bytes = vec![0; 64];
-    let read = std::fs::File::open(path)
-        .ok()?
-        .read(&mut bytes)
-        .unwrap_or(0);
-    bytes.truncate(read);
-    (!bytes.is_empty()).then_some(bytes)
 }
 
 /// What the file's first bytes say it is; `None` for a file that is no image yked shows. The
@@ -265,12 +265,13 @@ fn is_svg(bytes: &[u8]) -> bool {
     text.starts_with("<?xml") || text.starts_with("<svg")
 }
 
-/// The image at `path` as PNG for `target` pixels, or what the worker owes for it.
-pub fn load(path: &Path, target: Target) -> Load {
-    let Some(stamp) = stamp(path) else {
+/// `picture` as PNG for `target` pixels, or what the worker owes for it.
+pub fn load(picture: impl Into<Picture>, target: Target) -> Load {
+    let picture = picture.into();
+    let Some(stamp) = picture.stamp() else {
         return Load::Failed;
     };
-    let key = (path.to_path_buf(), stamp, target);
+    let key = (picture, stamp, target);
     take_finished();
     let cached = CACHE.with_borrow_mut(|cache| {
         cache
@@ -286,7 +287,7 @@ pub fn load(path: &Path, target: Target) -> Load {
         return Load::Ready(payload);
     }
     if !decode::queue(decode::Job {
-        path: key.0.clone(),
+        picture: key.0.clone(),
         stamp,
         target,
     }) {
@@ -302,7 +303,7 @@ pub fn take_finished() -> bool {
     let finished = decode::finished();
     let arrived = !finished.is_empty();
     for (job, frames) in finished {
-        let made = (job.path.clone(), job.stamp, job.target);
+        let made = (job.picture.clone(), job.stamp, job.target);
         let payload = frames
             .filter(|frames| !frames.is_empty())
             .map(|frames| Payload {
@@ -332,32 +333,34 @@ pub fn is_decoding() -> bool {
 /// The file as it is when it is a PNG: the terminal decodes that one itself. Only its first
 /// bytes are read to find that out, so a file that is no PNG is not read whole every frame.
 fn png_as_it_is(key: &Key) -> Option<Payload> {
-    let first = head(&key.0)?;
+    let first = key.0.head()?;
     if format(&first)? != Format::Png {
         return None;
     }
-    let bytes = std::fs::read(&key.0).ok()?;
+    let bytes = key.0.bytes()?;
     let (_, height) = png_size(&bytes)?;
     let payload = Payload::still(&bytes, key.1, height);
     CACHE.with_borrow_mut(|cache| cache.insert(key.clone(), payload.clone(), CACHE_BYTES));
     Some(payload)
 }
 
-/// Drops the image at `path` from the cache, as the budget would, for tests.
+/// Drops `picture` from the cache, as the budget would, for tests.
 #[cfg(test)]
-pub(crate) fn forget(path: &Path) {
+pub(crate) fn forget(picture: impl Into<Picture>) {
+    let picture = picture.into();
     CACHE.with_borrow_mut(|cache| {
-        if let Some(at) = cache.entries.iter().position(|(key, _)| key.0 == path) {
+        if let Some(at) = cache.entries.iter().position(|(key, _)| key.0 == picture) {
             cache.bytes -= cache.entries.remove(at).1.len();
         }
-        cache.refused.retain(|key| key.0 != path);
+        cache.refused.retain(|key| key.0 != picture);
     });
 }
 
-/// Whether the image at `path` is encoded and cached, for tests.
+/// Whether `picture` is encoded and cached, for tests.
 #[cfg(test)]
-pub(crate) fn is_encoded(path: &Path) -> bool {
-    CACHE.with_borrow(|cache| cache.entries.iter().any(|(key, _)| key.0 == path))
+pub(crate) fn is_encoded(picture: impl Into<Picture>) -> bool {
+    let picture = picture.into();
+    CACHE.with_borrow(|cache| cache.entries.iter().any(|(key, _)| key.0 == picture))
 }
 
 /// A PNG's size in pixels; `None` for anything else, or a file claiming a zero side.
@@ -420,6 +423,9 @@ impl Load {
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
+    use super::super::picture;
     use super::*;
 
     #[test]
@@ -481,12 +487,12 @@ mod tests {
         // too large to send is too large to lay out: the two agree
         let large = dir.join("large.png");
         let mut bytes = png_bytes(16, 8);
-        bytes.resize(MAX_BYTES as usize + 1, 0);
+        bytes.resize(picture::MAX_BYTES as usize + 1, 0);
         std::fs::write(&large, bytes).unwrap();
         assert!(info(&large).is_none());
         // not an image at all
         std::fs::write(dir.join("text.png"), "not an image").unwrap();
-        assert!(info(&dir.join("text.png")).is_none());
+        assert!(info(dir.join("text.png")).is_none());
     }
 
     #[test]
@@ -500,8 +506,13 @@ mod tests {
             stamp: (SystemTime::UNIX_EPOCH, stamp),
             height: 1,
         };
-        let key =
-            |name: &str, stamp: u64| (PathBuf::from(name), (SystemTime::UNIX_EPOCH, stamp), (1, 1));
+        let key = |name: &str, stamp: u64| {
+            (
+                Picture::from(PathBuf::from(name)),
+                (SystemTime::UNIX_EPOCH, stamp),
+                (1, 1),
+            )
+        };
         let mut cache = Cache::default();
         let (a, b, c) = (key("a", 1), key("b", 2), key("c", 3));
         cache.insert(a.clone(), payload(1), 25);
@@ -538,5 +549,26 @@ mod tests {
         changed.extend_from_slice(b"tail");
         std::fs::write(&path, changed).unwrap();
         assert_ne!(load(&path, (16, 8)).payload().frames[0].base64, first);
+    }
+
+    #[test]
+    fn a_drawing_counts_for_what_is_cached() {
+        let key = |svg: &str| -> Key {
+            let drawing = crate::graphics::picture::Drawing {
+                svg: svg.repeat(1000),
+                width: 8,
+                height: 8,
+            };
+            let picture = Picture::Drawing(drawing.into());
+            let stamp = picture.stamp().unwrap();
+            (picture, stamp, (8, 8))
+        };
+        let payload = || Payload::still(b"png", (SystemTime::UNIX_EPOCH, 0), 8);
+        let mut cache = Cache::default();
+        for svg in ["a", "b", "c", "d"] {
+            cache.insert(key(svg), payload(), 2500);
+        }
+        assert_eq!(cache.entries.len(), 2);
+        assert!(cache.bytes <= 2500);
     }
 }

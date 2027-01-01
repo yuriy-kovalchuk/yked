@@ -19,8 +19,8 @@ use super::search::{
     ClickableKey, ROOMY_HEIGHT, SELECTED_BAR, accent_style, render_clickable_keys, render_question,
     tab_style, title_style,
 };
-use super::theme::dim_hint_style;
-use super::{theme, visible_line};
+use super::text_line::visible_line;
+use super::theme::{self, dim_hint_style};
 use crate::diff_view::{DiffView, Right, Side, ViewLine};
 use crate::git::RowKind;
 use crate::input::Key;
@@ -83,8 +83,9 @@ pub(super) fn code_line(
 
 /// The columns `text` takes.
 pub(super) fn text_width(text: &str) -> usize {
-    text.chars()
-        .fold(0, |column, c| column + super::char_width(c, column))
+    text.chars().fold(0, |column, c| {
+        column + super::text_line::char_width(c, column)
+    })
 }
 
 /// The window's title: the file's name, its folder dimmed after it, and `right` at the end.
@@ -131,7 +132,7 @@ pub fn render(frame: &mut Frame, view: &DiffView, screen: Rect) -> Vec<(Rect, Ke
         screen.width,
         screen.height.saturating_sub(2),
     );
-    let inner = super::popup_frame(frame, area, "");
+    let inner = super::popup_frame::popup_frame(frame, area, "");
     let [title, heads, body, keys] = window_rows(inner);
 
     let changes = view.change_count();

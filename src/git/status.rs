@@ -87,6 +87,7 @@ impl Status {
             let old_path = (kind == b'2')
                 .then(|| records.next())
                 .flatten()
+                .filter(|_| file_status == FileStatus::Renamed)
                 .map(|old| root.join(OsStr::from_bytes(old)));
             status.add(root, path, old_path, file_status);
         }
@@ -168,7 +169,7 @@ fn entry(record: &[u8]) -> Option<(u8, &[u8], FileStatus)> {
             return (!path.is_empty()).then_some((kind, path, status));
         }
         b'1' => (8, None),
-        b'2' => (9, Some(FileStatus::Renamed)),
+        b'2' => (9, None),
         b'u' => (10, Some(FileStatus::Conflict)),
         _ => return None,
     };
@@ -179,6 +180,9 @@ fn entry(record: &[u8]) -> Option<(u8, &[u8], FileStatus)> {
         return None;
     }
     let status = status.unwrap_or(match changes {
+        // the last commit's file is still there when one is a copy of it
+        _ if kind == b'2' && !changes.contains(&b'R') => FileStatus::Added,
+        _ if kind == b'2' => FileStatus::Renamed,
         // what counts is the file on disk against the last commit, so a difference sitting only
         // in git's index is no change: staged as new and then deleted on disk leaves nothing
         [b'A', b'D'] => return None,

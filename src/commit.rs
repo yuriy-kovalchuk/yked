@@ -8,7 +8,8 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
 use crate::change_tree::{self, DisplayRow};
-use crate::diff_pane::{DiffPane, Preview};
+use crate::diff_pane::{DiffPane, Preview, texts_id};
+use crate::git::merge::{Operation, operation};
 use crate::git::{self, Change, CommitFile, DiffLine, FileStatus, LineId, Status};
 use crate::message_box::MessageBox;
 use crate::text::counted;
@@ -39,8 +40,8 @@ pub struct CommitPanel {
     /// Closed folders, per group (the same folder can stand in both).
     collapsed: HashSet<(bool, PathBuf)>,
     checked: HashSet<PathBuf>,
-    /// For a partly ticked file, the changed lines left out of the commit.
-    excluded: HashMap<PathBuf, HashSet<LineId>>,
+    /// What is left out of each partly ticked file.
+    excluded: HashMap<PathBuf, LeftOut>,
     /// `<Space>` in the diff ticks a whole change, or a single line after `v`.
     is_by_line: bool,
     /// Every path seen so far, so only new ones get the default tick.
@@ -91,6 +92,14 @@ pub enum Tick {
     All,
     Some,
     None,
+}
+
+/// The changed lines left out of the commit, and the diff they are lines of.
+#[derive(Debug)]
+struct LeftOut {
+    lines: HashSet<LineId>,
+    /// The [`Preview::id`] of that diff.
+    of: u64,
 }
 
 impl CommitPanel {
@@ -237,7 +246,7 @@ impl CommitPanel {
         let mut total = (0, 0, 0);
         for change in self.rows.iter().filter(|it| self.is_checked(&it.path)) {
             let (added, removed) = self.counts_of(&change.path).unwrap_or_default();
-            let left = self.excluded.get(&change.path);
+            let left = self.excluded.get(&change.path).map(|left| &left.lines);
             let left_new = left.map_or(0, |left| {
                 left.iter()
                     .filter(|id| matches!(id, LineId::New(_)))
@@ -265,7 +274,11 @@ impl CommitPanel {
 
     /// Ticked, but with some of its changes left out.
     pub fn is_partial(&self, path: &Path) -> bool {
-        self.is_checked(path) && self.excluded.get(path).is_some_and(|left| !left.is_empty())
+        self.is_checked(path)
+            && self
+                .excluded
+                .get(path)
+                .is_some_and(|left| !left.lines.is_empty())
     }
 
     /// How much of the file goes into the commit: all its changes, some, or none.
@@ -315,7 +328,7 @@ impl CommitPanel {
         let is_left_out = line.id().is_some_and(|id| {
             self.excluded
                 .get(path)
-                .is_some_and(|left| left.contains(&id))
+                .is_some_and(|left| left.lines.contains(&id))
         });
         self.is_checked(path) && !is_left_out
     }
@@ -419,10 +432,17 @@ impl CommitPanel {
         }
         let texts = git::change_texts(root, &change);
         let path = change.path;
-        if self.diff.show(Preview::new(&path, texts)) {
-            // the file changed so its lines moved: what was left out no longer fits
+        let preview = Preview::new(&path, texts);
+        if self
+            .excluded
+            .get(&path)
+            .is_some_and(|left| left.of != preview.id)
+        {
+            // its lines are others now: what goes in is picked again, rather than all of it
             self.excluded.remove(&path);
+            self.checked.remove(&path);
         }
+        self.diff.show(preview);
     }
 
     pub fn scroll_preview(&mut self, lines: isize) {
@@ -595,15 +615,19 @@ impl CommitPanel {
         let path = preview.path.clone();
         if !self.checked.contains(&path) {
             self.checked.insert(path.clone());
-            let others = all
-                .iter()
-                .filter(|id| !picked.contains(id))
-                .copied()
-                .collect();
-            self.excluded.insert(path, others);
+            let others = all.iter().filter(|id| !picked.contains(id));
+            let left = LeftOut {
+                lines: others.copied().collect(),
+                of: preview.id,
+            };
+            self.excluded.insert(path, left);
             return;
         }
-        let left = self.excluded.entry(path.clone()).or_default();
+        let left = self.excluded.entry(path.clone()).or_insert(LeftOut {
+            lines: HashSet::new(),
+            of: preview.id,
+        });
+        let left = &mut left.lines;
         if picked.iter().all(|id| !left.contains(id)) {
             left.extend(&picked);
         } else {
@@ -661,7 +685,13 @@ impl CommitPanel {
             }
             files.push((change.clone(), self.partial_text(root, change)?));
         }
-        if files.is_empty() && !self.is_amend {
+        let is_merge = operation(root) == Operation::Merge;
+        if is_merge {
+            self.takes_all_of_a_merge(root)?;
+        }
+        // a merge that ends as yours was has nothing to tick, but is still to be committed
+        let has_changes = self.tracked_count() > 0;
+        if files.is_empty() && !self.is_amend && (has_changes || !is_merge) {
             return Err("Commit: no files are ticked".to_string());
         }
         Ok(Request {
@@ -725,6 +755,23 @@ impl Request {
 }
 
 impl CommitPanel {
+    /// A merge is committed with all it brought, which git has staged: an error when one of those
+    /// files is not ticked, as it would go in all the same.
+    fn takes_all_of_a_merge(&self, root: &Path) -> Result<(), String> {
+        let staged = git::staged_files(root);
+        let left_out = staged.iter().find(|path| {
+            let is_listed = self.rows.iter().any(|change| change.path == **path);
+            is_listed && !self.is_checked(path)
+        });
+        match left_out {
+            Some(path) => Err(format!(
+                "Commit: {} is part of the merge, which goes in whole; tick it",
+                path.strip_prefix(root).unwrap_or(path).display()
+            )),
+            None => Ok(()),
+        }
+    }
+
     /// For a partly ticked file, the text to commit: the last commit's with only the ticked
     /// lines changed.
     fn partial_text(&self, root: &Path, change: &Change) -> Result<Option<String>, String> {
@@ -735,9 +782,23 @@ impl CommitPanel {
         else {
             return Ok(None);
         };
-        let (base, current) = git::change_texts(root, change)?;
+        let name = change.path.strip_prefix(root).unwrap_or(&change.path);
+        if git::is_link_change(root, change) {
+            return Err(format!(
+                "Commit: {} is a link, and a link goes in whole; tick all of it",
+                name.display()
+            ));
+        }
+        let texts = git::change_texts(root, change);
+        if texts_id(&texts) != left.of {
+            return Err(format!(
+                "Commit: {} changed since its lines were ticked; look at it again",
+                name.display()
+            ));
+        }
+        let (base, current) = texts?;
         Ok(Some(git::apply_lines(&base, &current, |id| {
-            !left.contains(&id)
+            !left.lines.contains(&id)
         })))
     }
 }
@@ -1358,5 +1419,102 @@ mod tests {
         assert_eq!(shown(&panel).1, "b2", "same file: kept until forced");
         panel.refresh_preview(&dir, true);
         assert_eq!(shown(&panel).1, "b3");
+    }
+
+    #[test]
+    fn a_partly_ticked_file_that_changed_is_not_committed_unseen() {
+        let base = "1\n2\n3\n4\n5\n6\n7\n8\n9\n";
+        let dir = git_repository("partial-stale", &[("a.txt", base), ("b.txt", "b\n")]);
+        let (a, b) = (dir.join("a.txt"), dir.join("b.txt"));
+        std::fs::write(&a, base.replace('1', "one").replace('9', "private")).unwrap();
+        std::fs::write(&b, "b2\n").unwrap();
+        let status = || git::status(&dir).unwrap();
+        for look_again in [false, true] {
+            let mut panel = CommitPanel::default();
+            panel.update(&dir, &status());
+            panel.refresh_preview(&dir, true);
+            panel.focus(Pane::Diff);
+            panel.move_in_pane(true);
+            panel.move_in_pane(true);
+            panel.toggle();
+            assert_eq!(panel.file_tick(&a), Tick::Some);
+            panel.message.set_text("m");
+            assert!(panel.prepare(&dir).is_ok());
+            // another file is looked at while another program adds a line above
+            panel.focus(Pane::Files);
+            panel.move_in_pane(true);
+            panel.refresh_preview(&dir, false);
+            let text = std::fs::read_to_string(&a).unwrap();
+            std::fs::write(&a, format!("new\n{text}")).unwrap();
+            panel.update(&dir, &status());
+            if look_again {
+                panel.move_in_pane(false);
+                panel.refresh_preview(&dir, false);
+                assert_eq!(panel.file_tick(&a), Tick::None, "to be ticked again");
+            } else {
+                assert!(panel.prepare(&dir).unwrap_err().contains("a.txt changed"));
+            }
+            std::fs::write(&a, text).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_link_is_not_committed_by_line() {
+        // a link that points elsewhere now, and one that became a file
+        for becomes_file in [false, true] {
+            let dir = git_repository("partial-link", &[("a.txt", "a\n")]);
+            let link = dir.join("link");
+            std::os::unix::fs::symlink("a.txt", &link).unwrap();
+            git::run(&dir, &["add", "."]).unwrap();
+            crate::testing::commit_all(&dir, "a link");
+            std::fs::remove_file(&link).unwrap();
+            if becomes_file {
+                std::fs::write(&link, "a.txt\nmore\n").unwrap();
+            } else {
+                std::os::unix::fs::symlink("b.txt", &link).unwrap();
+            }
+            let mut panel = CommitPanel::default();
+            panel.update(&dir, &git::status(&dir).unwrap());
+            panel.message.set_text("m");
+            panel.refresh_preview(&dir, true);
+            // one of its changed lines is left out
+            panel.focus(Pane::Diff);
+            panel.toggle_by_line();
+            panel.toggle();
+            assert_eq!(panel.file_tick(&link), Tick::Some);
+            let refused = panel.prepare(&dir).unwrap_err();
+            assert!(refused.contains("link goes in whole"), "{refused}");
+            // ticked whole, it goes in
+            panel.focus(Pane::Files);
+            panel.toggle();
+            panel.toggle();
+            assert_eq!(panel.file_tick(&link), Tick::All);
+            assert!(panel.prepare(&dir).is_ok());
+        }
+    }
+
+    #[test]
+    fn a_merge_is_not_committed_with_a_change_that_is_not_ticked() {
+        let files = [("a.txt", "a\nb\nc\n"), ("b.txt", "b\n"), ("own.txt", "o\n")];
+        let dir = crate::testing::git_repository("merge-unticked", &files);
+        git::branch::new_branch(&dir, "other", "main").unwrap();
+        std::fs::write(dir.join("a.txt"), "a\nTHEIRS\nc\n").unwrap();
+        std::fs::write(dir.join("b.txt"), "theirs\n").unwrap();
+        crate::testing::commit_all(&dir, "theirs");
+        git::run(&dir, &["checkout", "-q", "main"]).unwrap();
+        std::fs::write(dir.join("a.txt"), "a\nYOURS\nc\n").unwrap();
+        crate::testing::commit_all(&dir, "yours");
+        assert!(git::branch::merge(&dir, "other").is_err());
+        git::merge::resolve(&dir, &dir.join("a.txt"), "a\nBOTH\nc\n").unwrap();
+        // a change of one's own, which the merge does not have
+        std::fs::write(dir.join("own.txt"), "mine\n").unwrap();
+        let mut panel = CommitPanel::default();
+        panel.update(&dir, &git::status(&dir).unwrap());
+        panel.message.set_text("Merge");
+        panel.checked.remove(&dir.join("own.txt"));
+        assert!(panel.prepare(&dir).is_ok());
+        panel.checked.remove(&dir.join("b.txt"));
+        let refused = panel.prepare(&dir).unwrap_err();
+        assert!(refused.contains("b.txt"), "{refused}");
     }
 }

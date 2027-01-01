@@ -143,6 +143,19 @@ class Fetching(Folder):
         repo = pack.fetch('x', url, 'abc', digest, os.path.join(self.folder, 'cache'))
         self.assertEqual(pack.read(os.path.join(repo, 'src', 'parser.c')), b'grammar')
 
+    def test_what_another_run_unpacked_is_not_trusted(self):
+        url, path = self.archive('abc')
+        digest = subprocess.run(['sha256sum', path], capture_output=True, text=True,
+                                check=True).stdout.split()[0]
+        cache = os.path.join(self.folder, 'cache')
+        repo = pack.fetch('x', url, 'abc', digest, cache)
+        parser = os.path.join(repo, 'src', 'parser.c')
+        with open(parser, 'w') as out:
+            out.write('changed since')
+        pack.UNPACKED.clear()
+        pack.fetch('x', url, 'abc', digest, cache)
+        self.assertEqual(pack.read(parser), b'grammar')
+
     def test_an_archive_of_another_sha256_is_refused(self):
         url, _ = self.archive('abc')
         with self.assertRaisesRegex(pack.Refused, 'the lock file says 00'):

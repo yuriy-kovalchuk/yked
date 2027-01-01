@@ -7,13 +7,15 @@ use std::path::Path;
 
 use super::Viewport;
 use crate::graphics::Placement;
-use crate::syntax::{HighlightSpan, Language, Syntax};
+use crate::syntax::{HighlightSpan, Language, LanguageChoice, Syntax};
 use crate::text::{Buffer, Cursor, Position, TextChange};
 
 pub struct Document {
     pub(super) buffer: Buffer,
     /// Highlighting for the buffer, when its language is known.
     pub(super) syntax: Option<Syntax>,
+    /// Which language it is taken for.
+    language: LanguageChoice,
     /// Where the text was changed, oldest first, for `g;` and `g,`.
     pub(super) changes: Vec<Position>,
     /// The change `g;` / `g,` last went to; `changes.len()` when none.
@@ -76,15 +78,11 @@ impl View {
 impl Document {
     /// The document, and why highlighting couldn't be set up if it couldn't.
     pub(super) fn new(buffer: Buffer) -> (Self, Option<String>) {
-        let (syntax, error) = load_syntax(&buffer);
-        let document = Self {
+        let mut document = Self {
             buffer,
-            syntax,
-            changes: Vec::new(),
-            change_index: 0,
-            marks: HashMap::new(),
-            context: None,
+            ..Self::empty()
         };
+        let error = document.load_syntax();
         (document, error)
     }
 
@@ -93,6 +91,7 @@ impl Document {
         Self {
             buffer: Buffer::default(),
             syntax: None,
+            language: LanguageChoice::ByName,
             changes: Vec::new(),
             change_index: 0,
             marks: HashMap::new(),
@@ -159,7 +158,47 @@ impl Document {
     /// The file is saved as `path` from now on, highlighted for its new name.
     pub(super) fn rename(&mut self, path: std::path::PathBuf) {
         self.buffer.set_path(path);
-        self.syntax = load_syntax(&self.buffer).0;
+        self.load_syntax();
+    }
+
+    /// Takes `buffer` in place of its own (read again, or moved), as a new document, still in
+    /// the language picked for it; why highlighting couldn't be set up if it couldn't.
+    pub(super) fn replace_buffer(&mut self, buffer: Buffer) -> Option<String> {
+        *self = Self {
+            buffer,
+            language: self.language,
+            ..Self::empty()
+        };
+        self.load_syntax()
+    }
+
+    /// The language it is in, by its name or as picked.
+    pub(super) fn language(&self) -> Option<Language> {
+        self.language.language(self.buffer.path())
+    }
+
+    pub(super) fn language_choice(&self) -> LanguageChoice {
+        self.language
+    }
+
+    /// Takes it for `choice` from now on; why highlighting couldn't be set up if it couldn't.
+    pub(super) fn set_language(&mut self, choice: LanguageChoice) -> Option<String> {
+        self.language = choice;
+        self.load_syntax()
+    }
+
+    /// Sets highlighting up for its language, or says why it couldn't be.
+    fn load_syntax(&mut self) -> Option<String> {
+        let loaded = self
+            .language()
+            .map(|language| Syntax::new(language, &self.buffer))
+            .transpose();
+        let (syntax, error) = match loaded {
+            Ok(syntax) => (syntax, None),
+            Err(error) => (None, Some(error)),
+        };
+        self.syntax = syntax;
+        error
     }
 
     /// Writes the file; one that another program changed since it was read only with `force`.
@@ -214,17 +253,6 @@ impl Document {
     /// An empty, unnamed, untouched buffer, which opening a file may simply replace.
     pub(super) fn is_blank(&self) -> bool {
         self.buffer.path().is_none() && !self.buffer.is_dirty() && self.buffer.len_bytes() == 0
-    }
-}
-
-/// Highlighting for `buffer`'s language, or why it couldn't be set up.
-fn load_syntax(buffer: &Buffer) -> (Option<Syntax>, Option<String>) {
-    let Some(language) = buffer.path().and_then(Language::for_path) else {
-        return (None, None);
-    };
-    match Syntax::new(language, buffer) {
-        Ok(syntax) => (Some(syntax), None),
-        Err(error) => (None, Some(error)),
     }
 }
 

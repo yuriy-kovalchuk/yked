@@ -17,8 +17,10 @@ use regex::Regex;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use super::diff::code_line;
-use super::theme;
-use crate::editor::{CodeBlock, PageLink};
+use super::{diagram, theme};
+use crate::editor::{CodeBlock, PageImage, PageLink};
+use crate::graphics::Picture;
+use crate::graphics::payload::Stamp;
 use crate::syntax;
 use crate::text::Buffer;
 
@@ -68,6 +70,8 @@ const COLUMN_GAP: &str = " │ ";
 /// links and its headings' anchors.
 #[derive(Default)]
 pub struct Rendered {
+    /// Tells it from every other page.
+    pub id: u64,
     pub lines: Vec<Line<'static>>,
     /// For each line, the line of the Markdown text it comes from.
     pub sources: Vec<usize>,
@@ -77,22 +81,32 @@ pub struct Rendered {
     pub anchors: Vec<(String, usize)>,
     /// The images the terminal can show, where on the page they go and how big in cells.
     pub images: Vec<PageImage>,
+    /// The files it asks for as images: when one changes, the page is laid out again.
+    files: Vec<ImageFile>,
 }
 
-/// An image the terminal shows: its file, the page line and column it starts on, and its
-/// cells.
-#[derive(Clone, Debug)]
-pub struct PageImage {
-    pub path: PathBuf,
-    pub line: usize,
-    pub col: usize,
-    pub width: usize,
-    pub height: usize,
-    /// The page lines a cursor move passes over: the rows of its line with no text.
-    pub skip: Range<usize>,
-    /// Shown at its own size in pixels rather than stretched over its cells.
-    pub natural: bool,
+/// A file as it was when a page was laid out; no stamp when it was not there.
+#[derive(PartialEq)]
+struct ImageFile {
+    path: PathBuf,
+    stamp: Option<Stamp>,
 }
+
+impl ImageFile {
+    fn at(path: PathBuf) -> Self {
+        let stamp = Picture::File(path.clone()).stamp();
+        Self { path, stamp }
+    }
+
+    fn is_as_it_was(&self) -> bool {
+        Picture::File(self.path.clone()).stamp() == self.stamp
+    }
+}
+
+/// The most rows an image takes, and all images of a page: what is taller stays text. A file
+/// can claim any height.
+const MAX_IMAGE_ROWS: usize = 2000;
+const MAX_ROWS_OF_ALL: usize = 50_000;
 
 /// The char that stands for an image's cells in the text being laid out.
 const IMAGE: char = '\u{fffc}';
@@ -101,7 +115,7 @@ const IMAGE: char = '\u{fffc}';
 type Page = Rc<Rendered>;
 
 /// Text on its way to the page, with the target of the link it is in, if any.
-type Piece = (Span<'static>, Option<String>);
+type Piece = (Span<'static>, Option<Rc<str>>);
 
 thread_local! {
     /// Each previewed file's page as last rendered, with the buffer revision and width it was
@@ -114,15 +128,19 @@ thread_local! {
 /// used one, so the cache cannot grow through a whole session.
 const MAX_CACHED_PAGES: usize = 8;
 
+/// A longer text is not laid out: every edit lays the whole page out again, which takes about
+/// a second for this much and the memory of many times the text.
+const MAX_PAGE_BYTES: usize = 2 * 1024 * 1024;
+
 #[derive(Default)]
 struct PageCache {
-    pages: HashMap<PathBuf, PageEntry>,
+    /// By file and width: two windows can show one file.
+    pages: HashMap<(PathBuf, usize), PageEntry>,
     stamp: u64,
 }
 
 struct PageEntry {
     revision: usize,
-    width: usize,
     /// The theme its colours are from.
     theme: &'static str,
     /// The cell size its images were measured in.
@@ -135,35 +153,41 @@ struct PageEntry {
 /// `buffer`'s page at `width` columns, rendered again only when the text, width, theme or cell
 /// size changed; images the terminal can show, confined to the project at `root`.
 pub fn page(buffer: &Buffer, width: usize, root: Option<&Path>) -> Page {
+    page_with(buffer, width, root, crate::graphics::enabled())
+}
+
+/// The same, showing `images` or not.
+fn page_with(buffer: &Buffer, width: usize, root: Option<&Path>, images: bool) -> Page {
     let path = buffer.path().map(Path::to_path_buf).unwrap_or_default();
     let revision = buffer.revision();
     let cell = crate::graphics::cell_size::get();
     let theme = theme::active().name;
+    let key = (path, width);
     PAGES.with_borrow_mut(|cache| {
-        if let Some(entry) = cache.pages.get_mut(&path)
+        if let Some(entry) = cache.pages.get_mut(&key)
             && entry.revision == revision
-            && entry.width == width
             && entry.theme == theme
             && entry.cell == cell
+            && entry.page.files.iter().all(ImageFile::is_as_it_was)
         {
             cache.stamp += 1;
             entry.stamp = cache.stamp;
             return Rc::clone(&entry.page);
         }
         let base = buffer.path().map(crate::graphics::folder_of);
-        let page = Rc::new(render_with(
-            root,
-            base,
-            crate::graphics::enabled(),
-            &buffer.text(),
-            width,
-        ));
+        cache.stamp += 1;
+        let id = cache.stamp;
+        let rendered = if buffer.len_bytes() > MAX_PAGE_BYTES {
+            too_large(buffer.len_bytes())
+        } else {
+            render_with(root, base, images, &buffer.text(), width)
+        };
+        let page = Rc::new(Rendered { id, ..rendered });
         cache.stamp += 1;
         cache.pages.insert(
-            path,
+            key,
             PageEntry {
                 revision,
-                width,
                 theme,
                 cell,
                 stamp: cache.stamp,
@@ -175,12 +199,28 @@ pub fn page(buffer: &Buffer, width: usize, root: Option<&Path>) -> Page {
                 .pages
                 .iter()
                 .min_by_key(|(_, entry)| entry.stamp)
-                .map(|(path, _)| path.clone())
+                .map(|(key, _)| key.clone())
         {
             cache.pages.remove(&oldest);
         }
         page
     })
+}
+
+/// What stands in for the page of a text of `bytes` bytes, which is too long to lay out.
+fn too_large(bytes: usize) -> Rendered {
+    const MB: f64 = 1024.0 * 1024.0;
+    let size = format!("{:.1} MB", bytes as f64 / MB);
+    let limit = MAX_PAGE_BYTES as f64 / MB;
+    let lines = [
+        format!("Too large to preview: {size} (more than {limit} MB)."),
+        "Tab shows the text.".to_string(),
+    ];
+    Rendered {
+        lines: lines.map(|line| Line::styled(line, quiet_style())).into(),
+        sources: vec![0; 2],
+        ..Rendered::default()
+    }
 }
 
 /// `text` rendered to `width` columns, without images; for tests.
@@ -349,7 +389,9 @@ struct Renderer<'a> {
     /// The line of the text the lines being put out come from.
     block_source: usize,
     /// The target of the link being read.
-    link: Option<String>,
+    link: Option<Rc<str>>,
+    /// The rows of all images so far.
+    image_rows: usize,
     /// The block being read: its text, still to wrap.
     inline: Vec<Piece>,
     /// Inline styles open (bold, a link ...), innermost last.
@@ -397,7 +439,7 @@ impl Renderer<'_> {
             Event::FootnoteReference(name) => {
                 let number = self.footnote(&name);
                 let mark = superscript(&number.to_string()).unwrap_or_default();
-                self.link = Some(format!("#^{}", name.to_lowercase()));
+                self.link = Some(format!("#^{}", name.to_lowercase()).into());
                 self.push(mark, link_style());
                 self.link = None;
             }
@@ -444,7 +486,7 @@ impl Renderer<'_> {
             _ => None,
         };
         if let Tag::Link { dest_url, .. } = &tag {
-            self.link = Some(dest_url.to_string());
+            self.link = Some(dest_url.to_string().into());
         }
         if let Some(style) = style {
             self.styles.push(style);
@@ -664,7 +706,7 @@ impl Renderer<'_> {
             if found.start() > done {
                 self.push(text[done..found.start()].to_string(), Style::new());
             }
-            self.link = Some(found.as_str().to_string());
+            self.link = Some(found.as_str().into());
             self.push(found.as_str().to_string(), link_style());
             self.link = None;
             done = found.end();
@@ -767,7 +809,7 @@ impl Renderer<'_> {
                 self.html_break();
             }
             ("a", false, Some(style)) => {
-                self.link = attribute(tag, "href");
+                self.link = attribute(tag, "href").map(Rc::from);
                 self.open_html(&name, style);
             }
             ("a", true, _) => {
@@ -828,7 +870,7 @@ impl Renderer<'_> {
     /// project and its size in cells, at its own size or the one HTML's `width` and `height`
     /// give, as a browser shows it. `None` keeps the `[image: alt]` text.
     fn image_slot(
-        &self,
+        &mut self,
         src: &str,
         width: Option<String>,
         height: Option<String>,
@@ -842,8 +884,12 @@ impl Renderer<'_> {
             // remote images are not fetched
             return None;
         }
-        let base = self.base?;
-        let full = base.join(src).canonicalize().ok()?;
+        let path = self.base?.join(src);
+        let file = ImageFile::at(path.clone());
+        if !self.page.files.contains(&file) {
+            self.page.files.push(file);
+        }
+        let full = path.canonicalize().ok()?;
         // like preview links: only the project's files are shown; alone, a file shows only
         // images from its own folder
         let root = self.root.or(self.base)?.canonicalize().ok()?;
@@ -859,8 +905,8 @@ impl Renderer<'_> {
             height.and_then(|value| html_pixels(&value, 0)),
         ) {
             (Some(w), Some(h)) => (w, h),
-            (Some(w), None) => (w, natural_h * w / natural_w),
-            (None, Some(h)) => (natural_w * h / natural_h, h),
+            (Some(w), None) => (w, natural_h.saturating_mul(w) / natural_w),
+            (None, Some(h)) => (natural_w.saturating_mul(h) / natural_h, h),
             // an SVG with a shape but no size fills the room, as a browser shows it
             (None, None) if !payload.sized => (room_px, natural_h * room_px / natural_w),
             (None, None) => (natural_w, natural_h),
@@ -876,8 +922,12 @@ impl Renderer<'_> {
             let (width, height) = crate::graphics::cells(shown_w, shown_h, self.room(), None);
             (width, height, false)
         };
+        if height > MAX_IMAGE_ROWS || self.image_rows + height > MAX_ROWS_OF_ALL {
+            return None;
+        }
+        self.image_rows += height;
         Some(PageImage {
-            path: full,
+            picture: full.into(),
             line: 0,
             col: 0,
             width,
@@ -1058,6 +1108,10 @@ impl Renderer<'_> {
         let Some((language, code)) = self.code.take() else {
             return;
         };
+        let mistake = match self.diagram(&language, &code) {
+            Ok(drawing) => return self.push_diagram(drawing, code),
+            Err(mistake) => mistake,
+        };
         let highlights = syntax::highlight_code(&language, &code);
         let width = self.room().saturating_sub(1).max(1);
         let more = code_block_style().patch(quiet_style());
@@ -1103,6 +1157,54 @@ impl Renderer<'_> {
                 rows.push((index, start..start + length));
             }
         }
+        self.page.code_blocks.push(CodeBlock { first, rows, code });
+        if let Some(mistake) = mistake {
+            let style = Style::new().fg(theme::active().error);
+            self.push(format!("Not drawn: {mistake}"), style);
+            self.flush();
+        }
+        self.blank();
+    }
+
+    /// A code block as the diagram it describes, where the terminal shows pictures. What is
+    /// wrong with it comes back when it is one with a mistake.
+    fn diagram(&self, language: &str, code: &str) -> Result<Picture, Option<String>> {
+        if !self.images || language != "mermaid" {
+            return Err(None);
+        }
+        let (cell_width, cell_height) = crate::graphics::cell_size::get();
+        diagram::draw(code, self.room() as u32 * cell_width, cell_height)
+    }
+
+    /// A diagram in its block's place. The cursor goes over its rows, as through the code it
+    /// was drawn from: a tall one scrolls by, and `y` copies the code.
+    fn push_diagram(&mut self, picture: Picture, code: String) {
+        let Some(info) = crate::graphics::payload::info(&picture) else {
+            return;
+        };
+        let (width, height, natural) =
+            crate::graphics::fit(info.width, info.height, self.room(), None);
+        let first = self.page.lines.len();
+        self.push_image(PageImage {
+            picture,
+            line: 0,
+            col: 0,
+            width,
+            height,
+            skip: 0..0,
+            natural,
+        });
+        self.block_source = self.code_start;
+        self.flush();
+        if let Some(image) = self.page.images.last_mut() {
+            image.skip = 0..0;
+        }
+        let (count, last) = (
+            self.page.lines.len() - first,
+            code.lines().count().max(1) - 1,
+        );
+        let line_of = |row| if row + 1 == count { last } else { 0 };
+        let rows = (0..count).map(|row| (line_of(row), 0..0)).collect();
         self.page.code_blocks.push(CodeBlock { first, rows, code });
         self.blank();
     }
@@ -1230,14 +1332,33 @@ fn subscript(text: &str) -> Option<String> {
         .collect()
 }
 
-/// The value of attribute `name` in an HTML tag's text: `href="x"` or `href='x'`.
+/// The value of attribute `name` in an HTML tag's text: `href="x"`, `href='x'` or `href=x`.
 fn attribute(tag: &str, name: &str) -> Option<String> {
-    let lower = tag.to_lowercase();
-    let at = lower.find(&format!("{name}="))? + name.len() + 1;
-    let rest = &tag[at..];
-    let quote = rest.chars().next().filter(|c| *c == '"' || *c == '\'')?;
-    let value = &rest[1..];
-    Some(decode_entities(&value[..value.find(quote)?]))
+    let is_space = |c: char| c.is_whitespace() || c == '/';
+    // past the tag's own name
+    let mut rest = &tag[tag.find(char::is_whitespace)?..];
+    loop {
+        rest = rest.trim_start_matches(is_space);
+        let end = rest.find(|c: char| is_space(c) || matches!(c, '=' | '>'));
+        let (own, after) = rest.split_at(end?);
+        let Some(value) = after.trim_start().strip_prefix('=') else {
+            if own.is_empty() {
+                return None;
+            }
+            rest = after;
+            continue;
+        };
+        let value = value.trim_start();
+        let quote = value.chars().next().filter(|c| matches!(c, '"' | '\''));
+        let (value, after) = match quote {
+            Some(quote) => value[1..].split_once(quote)?,
+            None => value.split_at(value.find(|c: char| c.is_whitespace() || c == '>')?),
+        };
+        if own.eq_ignore_ascii_case(name) {
+            return Some(decode_entities(value));
+        }
+        rest = after;
+    }
 }
 
 /// An HTML `width` or `height` in pixels: `300`, `300px`, or `50%` of `whole` pixels (a
@@ -1245,7 +1366,7 @@ fn attribute(tag: &str, name: &str) -> Option<String> {
 fn html_pixels(value: &str, whole: u64) -> Option<u64> {
     let value = value.trim();
     let pixels = match value.strip_suffix('%') {
-        Some(percent) => whole * percent.trim().parse::<u64>().ok()? / 100,
+        Some(percent) => whole.saturating_mul(percent.trim().parse().ok()?) / 100,
         None => value.trim_end_matches("px").trim().parse().ok()?,
     };
     (pixels > 0).then_some(pixels)
@@ -1454,8 +1575,8 @@ mod tests {
         let cached = PAGES.with_borrow(|cache| cache.pages.keys().cloned().collect::<Vec<_>>());
         assert_eq!(cached.len(), MAX_CACHED_PAGES);
         // the least recently used pages went first, the newest stayed
-        assert!(cached.contains(&path(MAX_CACHED_PAGES + 1)));
-        assert!(!cached.contains(&path(0)));
+        assert!(cached.contains(&(path(MAX_CACHED_PAGES + 1), 40)));
+        assert!(!cached.contains(&(path(0), 40)));
     }
 
     #[test]
@@ -1465,7 +1586,8 @@ mod tests {
         let page = render_with(Some(&dir), Some(&dir), true, "![logo](logo.png)\n", 40);
         assert_eq!(page.images.len(), 1);
         let slot = &page.images[0];
-        assert_eq!(slot.path, dir.join("logo.png").canonicalize().unwrap());
+        let file = dir.join("logo.png").canonicalize().unwrap();
+        assert_eq!(slot.picture, file.into());
         // 80×40 px at the default 9×18 cells: at its own size, in the 9×3 cells that hold it
         assert_eq!((slot.width, slot.height, slot.natural), (9, 3, true));
         assert_eq!(page.lines.len(), 3);
@@ -1600,7 +1722,9 @@ mod tests {
         let page = render_with(Some(&dir), Some(&dir), true, "![a](a.png)\n", 40);
         assert_eq!(page.images.len(), 1);
         // its size came from its first bytes; the image goes out only when it is shown
-        assert!(!crate::graphics::payload::is_encoded(&page.images[0].path));
+        assert!(!crate::graphics::payload::is_encoded(
+            &page.images[0].picture
+        ));
     }
 
     #[test]
@@ -1762,6 +1886,72 @@ mod tests {
         );
     }
 
+    /// `text` on a page where images show.
+    #[cfg(feature = "mermaid")]
+    fn with_images(text: &str) -> Rendered {
+        render_with(None, None, true, text, 60)
+    }
+
+    #[test]
+    #[cfg(feature = "mermaid")]
+    fn a_mermaid_block_is_drawn_as_a_picture() {
+        let text = "above\n\n```mermaid\ngraph TD\na --> b\n```\n\nbelow";
+        let page = with_images(text);
+        let [image] = &page.images[..] else {
+            panic!("expected one picture, got {:?}", page.images)
+        };
+        assert!(matches!(&image.picture, Picture::Drawing(d) if d.svg.starts_with("<svg")));
+        assert!(image.height > 3 && image.width <= 60);
+        assert!(image.skip.is_empty(), "the cursor goes over it row by row");
+        let lines: Vec<String> = page.lines.iter().map(Line::to_string).collect();
+        assert_eq!(lines[0].trim(), "above");
+        let under = &lines[image.line..image.line + image.height];
+        assert!(under.iter().all(|line| line.trim().is_empty()), "{under:?}");
+        assert_eq!(lines[image.line + image.height + 1].trim(), "below");
+        // its rows copy the text it was drawn from
+        let [block] = &page.code_blocks[..] else {
+            panic!("expected one block")
+        };
+        assert_eq!((block.first, block.rows.len()), (image.line, image.height));
+        assert_eq!(block.code, "graph TD\na --> b\n");
+    }
+
+    #[test]
+    #[cfg(feature = "mermaid")]
+    fn a_wide_diagram_shrinks_to_the_page() {
+        let chain: Vec<String> = (0..40).map(|n| format!("node{n}")).collect();
+        let text = format!("```mermaid\ngraph LR\n{}\n```", chain.join(" --> "));
+        let page = with_images(&text);
+        assert!(page.images[0].width <= 60);
+    }
+
+    #[test]
+    #[cfg(feature = "mermaid")]
+    fn a_diagram_that_is_not_drawn_stays_code() {
+        let lines = |page: &Rendered| -> Vec<String> {
+            page.lines
+                .iter()
+                .map(|line| line.to_string().trim().to_string())
+                .collect()
+        };
+        // a mistake is named under the code
+        let page = with_images("```mermaid\ngraph TD\na --> \n```");
+        assert!(page.images.is_empty());
+        let shown = lines(&page);
+        assert!(shown[1].contains("a -->"), "{shown:?}");
+        let mistake = "Not drawn: line 2: something is missing at the end of the line";
+        // it wraps as other text does
+        assert_eq!(shown[2..].join(" "), mistake);
+        // a type yked does not know is no mistake
+        let page = with_images("```mermaid\nnotadiagram\na\n```");
+        assert!(page.images.is_empty());
+        assert_eq!(lines(&page).len(), 2);
+        // and without images the code is all there is
+        let page = render("```mermaid\ngraph TD\na --> b\n```", 60);
+        assert!(page.images.is_empty());
+        assert!(lines(&page)[1].contains("a --> b"));
+    }
+
     #[test]
     fn code_blocks_are_coloured_in_their_language() {
         let text = "intro\n\n```rust\nfn main() {}\nlet x = 1;\n```\n";
@@ -1811,7 +2001,7 @@ mod tests {
         let link = |line, cols: std::ops::Range<usize>, target: &str| PageLink {
             line,
             cols,
-            target: target.to_string(),
+            target: target.into(),
         };
         assert_eq!(
             page.links,
@@ -1866,7 +2056,10 @@ mod tests {
         let page = render("Said[^note].\n\n[^note]: Where.\n", 30);
         let lines: Vec<String> = page.lines.iter().map(Line::to_string).collect();
         assert_eq!(lines, ["Said¹.", "", "¹ Where."]);
-        assert_eq!(page.links[0].target, "#^note", "the mark goes to its note");
+        assert_eq!(
+            &*page.links[0].target, "#^note",
+            "the mark goes to its note"
+        );
         assert_eq!(page.anchors, [("^note".to_string(), 2)]);
 
         assert_eq!(
@@ -1899,7 +2092,7 @@ mod tests {
                 "Press Esc, see site [image: logo]"
             ]
         );
-        assert_eq!(page.links[0].target, "https://x.dev");
+        assert_eq!(&*page.links[0].target, "https://x.dev");
         let bold = |line: &Line, text: &str| {
             let span = line.spans.iter().find(|span| span.content == text).unwrap();
             span.style.add_modifier.contains(Modifier::BOLD)
@@ -1915,7 +2108,7 @@ mod tests {
     fn web_addresses_in_text_are_links() {
         let page = render("See https://x.dev/a, or not.\n", 40);
         assert_eq!(
-            page.links[0].target, "https://x.dev/a",
+            &*page.links[0].target, "https://x.dev/a",
             "the comma ends the sentence"
         );
         assert_eq!(page.links[0].cols, 4..19);
@@ -1996,5 +2189,88 @@ mod tests {
         }
         // a char wider than the whole page
         all("```\n\u{65e5}\u{65e5}\n```\n", 2);
+    }
+
+    #[test]
+    fn attributes_are_read_whatever_is_before_them() {
+        let page = render("<a title=\"İİİİİİİİ\" href=\"x\">link</a>", 40);
+        assert_eq!(&*page.links[0].target, "x");
+        let page = render("<img alt=\"İİ\" src=\"é.png\">", 40);
+        assert_eq!(page.lines[0].to_string(), "[image: İİ]");
+        for tag in [
+            "<a data-href=\"no\" href=\"yes\">",
+            "<a title=\"href='no'\" HREF = 'yes'>",
+            "<a title='a > b' href=\"yes\"/>",
+        ] {
+            assert_eq!(attribute(tag, "href").as_deref(), Some("yes"), "{tag}");
+        }
+        assert_eq!(attribute("<a title=\"href\">", "href"), None);
+    }
+
+    #[test]
+    fn an_image_of_millions_of_rows_is_not_laid_out() {
+        let dir = image_folder("md-image-tall");
+        for text in [
+            "<img src=\"a.png\" width=\"1\" height=\"900000\">",
+            "<img src=\"a.png\" height=\"18446744073709551615\" width=\"2\">",
+            "<img src=\"a.png\" width=\"18446744073709551615%\">",
+        ] {
+            let (images, lines) = flowed(&dir, text, 40);
+            assert!(images.is_empty() || lines.len() < 100, "{text}");
+        }
+        // nor many tall ones
+        let many = "<img src=\"a.png\" width=\"1\" height=\"30000\">\n\n".repeat(200);
+        let (_, lines) = flowed(&dir, &many, 40);
+        assert!(lines.len() < 100_000, "{}", lines.len());
+    }
+
+    #[test]
+    fn a_long_target_is_not_copied_for_each_word() {
+        let text = format!("<a href=\"{}\">{}</a>", "x".repeat(100), "x ".repeat(500));
+        let page = render(&text, 20);
+        let first = &page.links[0].target;
+        assert!(page.links.len() > 1);
+        for link in &page.links {
+            assert!(std::ptr::eq(first.as_ptr(), link.target.as_ptr()));
+        }
+    }
+
+    #[test]
+    fn a_page_is_laid_out_again_when_an_image_on_it_changes() {
+        let dir = image_folder("md-image-changed");
+        let file = dir.join("a.md");
+        std::fs::write(&file, "![a](a.png)\n\n![b](b.png)\n").unwrap();
+        let buffer = Buffer::open(&file).unwrap();
+        let page = || page_with(&buffer, 40, Some(&dir), true);
+        let before = page();
+        assert!(Rc::ptr_eq(&before, &page()));
+        std::fs::copy(dir.join("a.png"), dir.join("b.png")).unwrap();
+        let after = page();
+        assert_eq!((before.images.len(), after.images.len()), (1, 2));
+    }
+
+    #[test]
+    fn two_widths_of_a_page_are_kept() {
+        let buffer = Buffer::from_text("# two widths\n");
+        let (wide, narrow) = (page(&buffer, 40, None), page(&buffer, 20, None));
+        assert!(Rc::ptr_eq(&wide, &page(&buffer, 40, None)));
+        assert!(Rc::ptr_eq(&narrow, &page(&buffer, 20, None)));
+    }
+
+    #[test]
+    fn a_very_large_file_gets_a_message_instead_of_a_page() {
+        let paragraph = "words that go on\n\n";
+        let shown = |bytes: usize| {
+            let text = paragraph.repeat(bytes / paragraph.len());
+            let page = page_with(&Buffer::from_text(&text), 80, None, false);
+            assert_eq!(page.lines.len(), page.sources.len());
+            page.lines.iter().map(Line::to_string).collect::<Vec<_>>()
+        };
+        let lines = shown(MAX_PAGE_BYTES + 2 * paragraph.len());
+        assert_eq!(lines.len(), 2, "no line of the text is laid out");
+        assert!(lines[0].contains("Too large to preview"), "{lines:?}");
+        assert!(lines[0].contains("2.0 MB"), "{lines:?}");
+        // a file of an ordinary size is a page as ever
+        assert_eq!(shown(10 * paragraph.len()).len(), 19);
     }
 }

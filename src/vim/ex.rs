@@ -652,7 +652,7 @@ fn line_register(argument: &str) -> Result<Option<char>, String> {
         1 => Ok(name.chars().next()),
         _ => Err(format!(
             "E488: Trailing characters: {}",
-            &name[1.min(name.len())..]
+            name.chars().skip(1).collect::<String>()
         )),
     }
 }
@@ -1106,6 +1106,14 @@ mod tests {
         assert_eq!(
             parse("q now"),
             Err("E488: Trailing characters: now".to_string())
+        );
+    }
+
+    #[test]
+    fn a_register_that_is_several_letters_is_an_error() {
+        assert_eq!(
+            line_register("éa"),
+            Err("E488: Trailing characters: a".to_string())
         );
     }
 }

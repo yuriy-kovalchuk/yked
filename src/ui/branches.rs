@@ -14,8 +14,8 @@ use super::search::{
     CLOSE, KeyHint, NOTHING, SELECT, SELECTED_BAR, accent_style, match_style, render_field,
     render_keys, render_nothing, render_query, render_rule, tab_style, title_style,
 };
+use super::text_line::{scrolled_to, selection_style};
 use super::theme::{self, dim_hint_style};
-use super::{scrolled_to, selection_style};
 use crate::branches::{Branches, Naming, Row, Stage, Tab, Target};
 use crate::git::branch::Branch;
 
@@ -55,7 +55,7 @@ pub fn render(frame: &mut Frame, branches: &Branches, screen: Rect) -> (Rect, us
     } else {
         table_area(branches, screen)
     };
-    let inner = super::popup_frame(frame, area, "");
+    let inner = super::popup_frame::popup_frame(frame, area, "");
     let is_roomy = inner.height >= super::search::ROOMY_HEIGHT || is_compact;
     let gap = u16::from(is_roomy);
     let line = u16::from(!is_question);
@@ -454,7 +454,7 @@ fn render_table(frame: &mut Frame, branches: &Branches, area: Rect) -> (Rect, us
         menu_width,
         menu_height,
     );
-    let inner = super::popup_frame(frame, menu, "");
+    let inner = super::popup_frame::popup_frame(frame, menu, "");
     render_actions(frame, branches, *target, *selected, inner);
     (inner, 0)
 }
@@ -691,7 +691,7 @@ fn table_area(branches: &Branches, screen: Rect) -> Rect {
     // the frame, the title, the line typed in, the rule, the keys and the empty lines
     let height = (rows + 8).min(most.height.into()) as u16;
     let width = most.width.min(MAX_WIDTH);
-    super::popup_area(screen, width, height, |free| (screen.height / 8).min(free))
+    super::popup_frame::popup_area(screen, width, height, |free| (screen.height / 8).min(free))
 }
 
 /// Only as tall as what it shows: what is behind it stays in sight.
@@ -705,7 +705,7 @@ fn compact_area(branches: &Branches, screen: Rect) -> Rect {
     };
     // the frame, the title, the line below it, the rule, an empty line and the keys
     let height = 8 + rows as u16;
-    super::popup_area(screen, COMPACT_WIDTH, height, |free| {
+    super::popup_frame::popup_area(screen, COMPACT_WIDTH, height, |free| {
         (screen.height / 8).min(free)
     })
 }

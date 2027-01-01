@@ -10,10 +10,12 @@ refuses a tag with no section or an empty one rather than publishing notes nobod
 ### Added
 
 - **Mermaid diagrams in the Markdown preview**: flowcharts, sequence, class, state, ER,
-  use case, requirement, C4, architecture, block and Gantt diagrams, swimlanes, git graphs, mindmaps, timelines, user journeys, kanban boards, tree views, and
-  pie, XY, quadrant, radar, Sankey, treemap and packet charts are drawn in the theme's colours,
-  by yked itself, where the terminal shows images. `y` on one copies its text;
-  a mistake is named with its line under the code. Other types stay code for now. The `mermaid`
+  use case, requirement, C4, architecture, block, Gantt, Cynefin, Ishikawa, railroad and ZenUML
+  diagrams, event models, Wardley maps, swimlanes, git graphs, mindmaps, timelines, user
+  journeys, kanban boards, tree views, and pie, XY, quadrant, radar, Sankey, treemap, packet and
+  Venn charts are drawn in the theme's colours, by yked itself, where the terminal shows images.
+  `y` on one copies its text; a mistake is named with its line under the code. Other types stay
+  code for now. The `mermaid`
   Cargo feature, on by default.
 
 ## [0.1.0-alpha.6] - 2027-01-01

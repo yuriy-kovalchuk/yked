@@ -5,6 +5,7 @@ mod columns;
 mod figure;
 mod paint;
 mod parse;
+pub mod zenuml;
 
 pub use parse::read;
 

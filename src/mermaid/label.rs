@@ -84,6 +84,19 @@ impl Label {
         self.in_look(|run| run.bold = true)
     }
 
+    /// This one and `right` on its first line, with a space between them.
+    pub fn beside(mut self, right: Self) -> Self {
+        let mut lines = right.lines.into_iter();
+        if let (Some(last), Some(first)) = (self.lines.last_mut(), lines.next()) {
+            if let Some(run) = last.last_mut() {
+                run.text.push(' ');
+            }
+            last.extend(first);
+        }
+        self.lines.extend(lines);
+        Self::of(self.lines)
+    }
+
     /// `self` with the lines of `below` under its own.
     pub fn over(mut self, below: Self) -> Self {
         self.lines.extend(below.lines);

@@ -7,12 +7,12 @@ use crate::mermaid::label::{Label, WRAP_WIDTH};
 use crate::mermaid::source::{Cursor, Source, settings};
 use crate::mermaid::svg::{Style, is_named_color};
 
-const MAX_EVENTS: usize = 2000;
+pub const MAX_EVENTS: usize = 2000;
 /// Blocks in blocks; more is a mistake, not a diagram.
-const MAX_DEPTH: usize = 40;
+pub const MAX_DEPTH: usize = 40;
 
 /// Messages are only broken when they are very long.
-const MESSAGE_WIDTH: f32 = 480.0;
+pub const MESSAGE_WIDTH: f32 = 480.0;
 
 const fn arrow(is_dotted: bool, start: Tip, end: Tip) -> Arrow {
     Arrow {

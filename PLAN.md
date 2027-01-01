@@ -9,9 +9,8 @@ start the next one until `make check` is green.
 
 ## M4: IDE shell
 
-- Mermaid (`src/mermaid/`): the types not drawn yet (Venn, Wardley, ZenUML, event modeling,
-  railroad ...). Math in labels is a
-  question of its own (about 1 MB).
+- Mermaid (`src/mermaid/`): what is not drawn yet (agentflow, JSON and YAML, diagrams in
+  diagrams, the grid layout). Math in labels is a question of its own (about 1 MB).
 - → verify: a manual pass in Ghostty and one other terminal.
 
 ## M7: Git

@@ -11,11 +11,14 @@ mod c4;
 mod chart;
 mod class;
 mod config;
+mod cynefin;
 mod entity;
+mod event_model;
 mod flowchart;
 mod gantt;
 mod geometry;
 mod git_graph;
+mod ishikawa;
 mod journey;
 mod kanban;
 mod label;
@@ -28,6 +31,7 @@ mod palette;
 mod pie;
 mod quadrant;
 mod radar;
+mod railroad;
 mod requirement;
 mod sankey;
 mod sequence;
@@ -39,6 +43,8 @@ mod timeline;
 mod tree_view;
 mod treemap;
 mod use_case;
+mod venn;
+mod wardley;
 mod xy_chart;
 
 use source::Source;
@@ -110,8 +116,11 @@ fn read(source: &Source) -> Result<Box<dyn Diagram>, Error> {
         "classDiagram" | "classDiagram-v2" => Box::new(class::read(source)?),
         "stateDiagram" | "stateDiagram-v2" => Box::new(state::read(source)?),
         "erDiagram" => Box::new(entity::read(source)?),
+        "cynefin" | "cynefin-beta" => Box::new(cynefin::read(source)?),
+        "eventmodeling" => Box::new(event_model::read(source)?),
         "gantt" => Box::new(gantt::read(source)?),
         "gitGraph" => Box::new(git_graph::read(source)?),
+        "ishikawa" | "ishikawa-beta" => Box::new(ishikawa::read(source)?),
         "journey" => Box::new(journey::read(source)?),
         "kanban" => Box::new(kanban::read(source)?),
         "mindmap" => Box::new(mindmap::read(source)?),
@@ -119,6 +128,10 @@ fn read(source: &Source) -> Result<Box<dyn Diagram>, Error> {
         "pie" => Box::new(pie::read(source)?),
         "quadrantChart" => Box::new(quadrant::read(source)?),
         "radar" | "radar-beta" => Box::new(radar::read(source)?),
+        "railroad" | "railroad-beta" | "railroad-ebnf" | "railroad-ebnf-beta" | "railroad-abnf"
+        | "railroad-abnf-beta" | "railroad-peg" | "railroad-peg-beta" => {
+            Box::new(railroad::read(source)?)
+        }
         "requirementDiagram" | "requirement" => Box::new(requirement::read(source)?),
         "sankey" | "sankey-beta" => Box::new(sankey::read(source)?),
         "sequenceDiagram" => Box::new(sequence::read(source)?),
@@ -127,7 +140,10 @@ fn read(source: &Source) -> Result<Box<dyn Diagram>, Error> {
         "treeView" | "treeView-beta" => Box::new(tree_view::read(source)?),
         "treemap" | "treemap-beta" => Box::new(treemap::read(source)?),
         "usecase" | "usecase-beta" => Box::new(use_case::read(source)?),
+        "venn" | "venn-beta" => Box::new(venn::read(source)?),
+        "wardley" | "wardley-beta" => Box::new(wardley::read(source)?),
         "xychart" | "xychart-beta" => Box::new(xy_chart::read(source)?),
+        "zenuml" => Box::new(sequence::zenuml::read(source)?),
         _ => return Err(Error::Unsupported),
     })
 }

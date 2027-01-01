@@ -2,7 +2,7 @@
 
 use super::{Kind, State};
 use crate::mermaid::Error;
-use crate::mermaid::chart::{Builder, Chart, Line, Link, Shaped, Target};
+use crate::mermaid::chart::{Builder, Chart, Frame, Line, Link, Shaped, Target};
 use crate::mermaid::label::{Label, WRAP_WIDTH};
 use crate::mermaid::source::{Cursor, Source};
 use crate::mermaid::svg::Head;
@@ -127,7 +127,7 @@ impl<'a> Reader<'a> {
 
     fn enter_part(&mut self, name: &str) {
         let group = self.chart.enter(name, Label::default());
-        self.chart.group(group).is_part = true;
+        self.chart.group(group).frame = Frame::Part;
     }
 
     /// `state "What it does" as s1`, `state s1 <<choice>>`, `state s1 { ... }`

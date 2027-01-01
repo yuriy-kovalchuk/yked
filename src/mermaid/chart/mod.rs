@@ -5,10 +5,12 @@
 mod arrange;
 mod build;
 mod draw;
+pub mod line;
 pub mod shape;
 mod shaped;
 pub mod styles;
 pub mod table;
+pub mod written;
 
 pub use build::{Builder, Draft};
 pub use shaped::{Ground, Shaped};
@@ -148,8 +150,16 @@ pub struct Group {
     pub parent: Option<usize>,
     /// Its own direction, when it names one.
     pub direction: Option<Direction>,
-    /// Whether it is only a part of the group around it.
-    pub is_part: bool,
+    pub frame: Frame,
+}
+
+/// How the box around a group looks.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Frame {
+    #[default]
+    Box,
+    /// Only a part of the group around it.
+    Part,
 }
 
 /// What a link joins.

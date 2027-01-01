@@ -6,38 +6,18 @@ use super::Flowchart;
 use crate::mermaid::Error;
 use crate::mermaid::chart::shape::Shape;
 use crate::mermaid::chart::styles::Styles;
+use crate::mermaid::chart::written::{Arrow, arrow, bracketed};
 use crate::mermaid::chart::{
-    Direction, Ground, Group, Line, Link, MAX_DEPTH, MAX_LINKS, MAX_NODES, Shaped, Target,
+    Direction, Frame, Ground, Group, Link, MAX_DEPTH, MAX_LINKS, MAX_NODES, Shaped, Target,
 };
 use crate::mermaid::label::{Label, WRAP_WIDTH};
 use crate::mermaid::source::{Cursor, Source, settings, unquoted};
-use crate::mermaid::svg::{Head, Style};
+use crate::mermaid::svg::Style;
 
 /// The text on all links together; one text can be on many.
 const MAX_LINK_TEXT: usize = 200_000;
 /// A link keeps its ends at most this many ranks apart.
 const MAX_LENGTH: usize = 30;
-
-/// What opens and closes each shape a node's text is written in; of those that start alike the
-/// longer first.
-const BRACKETS: [(&str, &str, &str); 16] = [
-    ("(((", ")))", "dbl-circ"),
-    ("((", "))", "circle"),
-    ("([", "])", "stadium"),
-    ("(-", "-)", "ellipse"),
-    ("[(", ")]", "cyl"),
-    ("[[", "]]", "subproc"),
-    ("[/", "/]", "lean-r"),
-    ("[/", "\\]", "trap-b"),
-    ("[\\", "\\]", "lean-l"),
-    ("[\\", "/]", "trap-t"),
-    ("{{", "}}", "hex"),
-    (">", "]", "odd"),
-    ("(", ")", "rounded"),
-    ("[", "]", "rect"),
-    ("{", "}", "diam"),
-    ("[|", "|]", "rect"),
-];
 
 pub fn read(source: &Source) -> Result<Flowchart, Error> {
     let mut parser = Parser {
@@ -79,15 +59,6 @@ struct WrittenLink {
     from: usize,
     to: usize,
     arrow: Arrow,
-}
-
-#[derive(Debug, Clone, Default)]
-struct Arrow {
-    line: Line,
-    start: Head,
-    end: Head,
-    length: usize,
-    text: String,
 }
 
 struct WrittenGroup {
@@ -250,7 +221,7 @@ impl Parser<'_> {
             if matches!(self.cursor.peek(), None | Some('\n' | ';')) {
                 return Ok(());
             }
-            let Some(arrow) = self.arrow()? else {
+            let Some(arrow) = arrow(&mut self.cursor)? else {
                 return Err(self.cursor.unexpected());
             };
             let after_link = self.cursor.clone();
@@ -335,7 +306,7 @@ impl Parser<'_> {
         if let Some((_, named)) = self.open.last_mut() {
             named.push(node);
         }
-        if let Some((text, shape)) = self.bracketed() {
+        if let Some((text, shape)) = bracketed(&mut self.cursor) {
             let written = &mut self.nodes[node];
             written.text = text;
             written.shape = Shape::named(shape).expect("the brackets' shapes are in the table");
@@ -375,100 +346,6 @@ impl Parser<'_> {
             self.nodes[node].is_described = true;
         }
         Ok(())
-    }
-
-    /// The text in brackets after a node's name, and the shape they stand for.
-    fn bracketed(&mut self) -> Option<(String, &'static str)> {
-        for (open, close, shape) in BRACKETS {
-            let mut ahead = self.cursor.clone();
-            if !ahead.eat(open) {
-                continue;
-            }
-            ahead.take_while(char::is_whitespace);
-            let text = if ahead.eat("\"") {
-                let text = ahead.until("\"");
-                ahead.take_while(char::is_whitespace);
-                text.filter(|_| ahead.eat(close))
-            } else {
-                ahead.until(close).filter(|text| !text.contains('\n'))
-            };
-            if let Some(text) = text {
-                self.cursor = ahead;
-                return Some((text.to_string(), shape));
-            }
-        }
-        None
-    }
-
-    /// The link that comes next; `None` when nothing that looks like one does.
-    fn arrow(&mut self) -> Result<Option<Arrow>, Error> {
-        let mut ahead = self.cursor.clone();
-        let start = match ahead.peek() {
-            Some('<') => Head::Arrow,
-            Some('x') => Head::Cross,
-            Some('o') => Head::Circle,
-            _ => Head::None,
-        };
-        if start != Head::None {
-            ahead.take_while(one());
-        }
-        let Some(mut arrow) = body(&mut ahead) else {
-            return Ok(None);
-        };
-        if arrow.length == 0 {
-            // opened, with its text before it is closed: `-- text -->`
-            arrow = self.around_text(&mut ahead, arrow.line)?;
-        }
-        arrow.start = start;
-        self.cursor = ahead;
-        let before = self.cursor.clone();
-        self.cursor.skip_spaces();
-        if self.cursor.eat("|") {
-            let Some(text) = self.cursor.until_outside_quotes('|') else {
-                return Err(self.cursor.error("the link's text has no closing '|'"));
-            };
-            arrow.text = unquoted(text.trim()).to_string();
-        } else {
-            self.cursor = before;
-        }
-        Ok(Some(arrow))
-    }
-
-    fn around_text(&self, ahead: &mut Cursor, line: Line) -> Result<Arrow, Error> {
-        let closing = match line {
-            Line::Thick => "==",
-            Line::Dotted => ".-",
-            _ => "--",
-        };
-        ahead.take_while(char::is_whitespace);
-        let quoted = ahead.eat("\"").then(|| ahead.until("\"")).flatten();
-        let mut text = quoted.unwrap_or_default().to_string();
-        let start = ahead.clone();
-        while !ahead.is_done() && !ahead.rest().starts_with('\n') {
-            if ahead.rest().starts_with(closing) {
-                let mut end = ahead.clone();
-                let read = body(&mut end).filter(|arrow| arrow.length > 0);
-                if let Some(arrow) = read.filter(|arrow| arrow.line == line) {
-                    let length = start.rest().len() - ahead.rest().len();
-                    let read = &start.rest()[..length];
-                    // a longer dotted link's other dots
-                    let words = if line == Line::Dotted {
-                        read.trim_end_matches('.')
-                    } else {
-                        read
-                    };
-                    text.push_str(words.trim());
-                    *ahead = end;
-                    return Ok(Arrow {
-                        text,
-                        length: arrow.length + read.len() - words.len(),
-                        ..arrow
-                    });
-                }
-            }
-            ahead.take_while(one());
-        }
-        Err(self.cursor.error("a link is not finished"))
     }
 
     /// The chart, with classes and styles put on what they name, and links to a subgraph's name
@@ -554,7 +431,7 @@ impl Parser<'_> {
                 style: self.styles.of(&group.id),
                 parent: group.parent.and_then(|parent| numbers[parent]),
                 direction: group.direction,
-                is_part: false,
+                frame: Frame::Box,
             });
         }
         let renumber = |target: &mut Target| {
@@ -573,61 +450,11 @@ impl Parser<'_> {
     }
 }
 
-/// Takes one char.
-fn one() -> impl FnMut(char) -> bool {
-    let mut is_first = true;
-    move |_| std::mem::replace(&mut is_first, false)
-}
-
-/// A link's line and the head at its end. Its length is 0 when it only opens one with text.
-fn body(cursor: &mut Cursor) -> Option<Arrow> {
-    let count = |cursor: &mut Cursor, wanted: char| cursor.take_while(|c| c == wanted).len();
-    let tildes = count(cursor, '~');
-    if tildes >= 3 {
-        return Some(Arrow {
-            line: Line::Hidden,
-            length: tildes - 2,
-            ..Arrow::default()
-        });
-    }
-    let (line, strokes) = if cursor.rest().starts_with("==") {
-        (Line::Thick, count(cursor, '='))
-    } else if cursor.rest().starts_with("--") {
-        (Line::Solid, count(cursor, '-'))
-    } else if cursor.rest().starts_with("-.") || cursor.rest().starts_with('.') {
-        cursor.eat("-");
-        let dots = count(cursor, '.');
-        // one more than the dots, as the others have one more stroke than their length
-        (Line::Dotted, if cursor.eat("-") { dots + 2 } else { 0 })
-    } else {
-        return None;
-    };
-    let end = match cursor.peek() {
-        _ if strokes == 0 => Head::None,
-        Some('>') => Head::Arrow,
-        Some('x') => Head::Cross,
-        Some('o') => Head::Circle,
-        _ => Head::None,
-    };
-    let length = match (line, end) {
-        (Line::Dotted, _) => strokes.saturating_sub(2),
-        (_, Head::None) => strokes - 2,
-        _ => strokes - 1,
-    };
-    if end != Head::None {
-        cursor.take_while(one());
-    }
-    Some(Arrow {
-        line,
-        end,
-        length,
-        ..Arrow::default()
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mermaid::chart::Line;
+    use crate::mermaid::svg::Head;
 
     fn chart(text: &str) -> Flowchart {
         read(&Source::read(text)).unwrap()

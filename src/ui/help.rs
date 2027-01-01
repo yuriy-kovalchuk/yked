@@ -13,8 +13,8 @@ use super::search::{
     CLOSE, KeyHint, NOTHING, ROOMY_HEIGHT, SELECT, SELECTED_BAR, accent_style, found_of,
     render_keys, render_nothing, render_query, tab_style, title_style,
 };
+use super::text_line::{scrolled_to, search_match_style, selection_style};
 use super::theme::{self, border_style, dim_hint_style};
-use super::{scrolled_to, search_match_style, selection_style};
 use crate::help::{self, Entry, Example, Help, Row};
 use crate::vim::Mode;
 
@@ -73,7 +73,7 @@ const KEYS: [KeyHint; 3] = [("Tab", "next section"), SELECT, CLOSE];
 /// Draws the popup over `screen`; returns the area of its rows (their lines count from its top).
 pub fn render(frame: &mut Frame, help: &Help, screen: Rect) -> (Rect, usize) {
     let area = popup_area(screen);
-    let inner = super::popup_frame(frame, area, "");
+    let inner = super::popup_frame::popup_frame(frame, area, "");
     let gap = u16::from(inner.height >= ROOMY_HEIGHT);
     let [title, _, input, rule, body, keys] = Layout::vertical([
         Constraint::Length(1),
@@ -165,7 +165,7 @@ fn render_rows(frame: &mut Frame, help: &Help, area: Rect) {
 fn popup_area(screen: Rect) -> Rect {
     let width = screen.width.saturating_sub(4).clamp(60, 150);
     let height = (screen.height * 9 / 10).clamp(12, 60);
-    super::popup_area(screen, width, height, |free| free / 2)
+    super::popup_frame::popup_area(screen, width, height, |free| free / 2)
 }
 
 /// The sections, the selected key's marked, scrolled to keep it in sight.
@@ -391,7 +391,7 @@ fn title_line(title: &'static str, width: usize) -> Line<'static> {
         spans.push(Span::raw(" "));
         spans.push(Span::styled(
             format!(" {label} "),
-            super::mode_style(theme::active(), mode),
+            super::status::mode_style(theme::active(), mode),
         ));
     }
     Line::from(spans)

@@ -14,8 +14,7 @@ use super::diff::{added_style, code_line, removed_style, text_width};
 use super::help::wrapped;
 use super::search::{ClickableKey, accent_style, render_clickable_keys, title_style};
 use super::settings::fit;
-use super::theme;
-use super::theme::dim_hint_style;
+use super::theme::{self, dim_hint_style};
 use crate::blame_card::{BlameCard, Change, Content};
 use crate::git::blame::{Blame, BlameCommit};
 use crate::input::Key;
@@ -108,7 +107,7 @@ impl Column {
         cell.extend(label);
         if is_lit {
             for span in &mut cell {
-                span.style = span.style.patch(super::current_line_style());
+                span.style = span.style.patch(super::window::current_line_style());
             }
         }
         cell.push(Span::raw(" "));
@@ -154,7 +153,7 @@ pub fn render(
         y.saturating_sub(height).max(area.y)
     };
     let place = Rect::new(x.min(area.right() - width), top, width, height);
-    let inner = super::popup_frame(frame, place, "");
+    let inner = super::popup_frame::popup_frame(frame, place, "");
     let [body, _, keys] = Layout::vertical([
         Constraint::Fill(1),
         Constraint::Length(1),

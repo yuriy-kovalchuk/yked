@@ -42,7 +42,10 @@ Other documents:
    code. Do not add options nobody asked for. Remove code your change made unused.
 7. **No new dependencies** unless the user agrees; a new one must pass `make deny`. Exception: a grammar added to
    `grammars/grammars.toml` when adding a language (section 6.4).
-8. **Never touch the user's real clipboard, files or Neovim data** in experiments. Tests use
+8. **Keep the code well structured** (section 5.4): one job per file, per type and per
+   function. When a change would break that, restructure first, as its own step that changes no
+   behaviour, then make the change.
+9. **Never touch the user's real clipboard, files or Neovim data** in experiments. Tests use
    `FakeClipboard` and temp folders (`std::env::temp_dir()`), and delete those folders at the end.
 
 ## 3. Commands
@@ -138,7 +141,7 @@ terminal event (src/app.rs)
   -> Dispatcher                   src/input/mod.rs   counts, registers, operator + motion, f{char}
   -> Keymap lookup by Mode        src/input/keymap.rs, bindings in src/vim/bindings.rs
   -> Action(s)                    src/action.rs
-  -> Session::handle_key          src/session.rs     handles focus, tree, popups, `.` repeat
+  -> Session::handle_key          src/session.rs     hands it to what has focus (src/session/)
   -> Editor::apply                src/editor.rs      changes text, cursor, mode, tabs, windows
   -> ui::render                   src/ui/mod.rs      draws the Editor, never changes it
 ```
@@ -157,8 +160,9 @@ follows it).
 |---|---|
 | `src/vim/bindings.rs` | **All default key bindings.** One `bind_*` function per area. |
 | `src/vim/motion/`, `text_object/` (`argument.rs`: `ia` / `aa`; `if` / `ic` come from `SyntaxObject` in `src/syntax/mod.rs`), `operator.rs`, `search.rs`, `register.rs`, `indent.rs`, `comment.rs`, `number.rs`, `format.rs` | Vim logic (`comment.rs`: `gc`'s toggle; `number.rs`: `Ctrl+A`; `format.rs`: `=` and `gq`). |
+| `src/session.rs`, `src/session/` | The session: `session.rs` holds its state, the key flow and the background tick; each topic's methods are in a file of their own (`mouse.rs`, `macros.rs`, `popups.rs`, `tree.rs`, `git_panel.rs`, `branches.rs` ...). |
 | `src/editor/windows.rs` | Tabs, split windows, opening/closing files, quitting — and the only way to switch tab or window (section 5.3). |
-| `src/editor/preview.rs` | A Markdown tab's preview (`View.preview`): its cursor, selection and copying; drawn by `src/ui/mod.rs` with pages from `src/ui/markdown.rs`. |
+| `src/editor/preview.rs` | A Markdown tab's preview (`View.preview`): its cursor, selection and copying; drawn by `src/ui/page.rs` with pages from `src/ui/markdown.rs`. |
 | `src/editor/edit.rs`, `operate.rs`, `viewport.rs` | Editing, operators, scrolling (`Ctrl+D`, `zz`). |
 | `src/editor/command.rs`, `jumps.rs` | `:` ranges, `:42` and `:s`; the jump list (`Ctrl+O` / `Ctrl+I`, one per window). |
 | `src/editor/marks.rs`, `block.rs` | Marks (`m`, `'`, following edits); Visual block mode (`Ctrl+V`). |
@@ -183,7 +187,7 @@ follows it).
 | `src/file_dialog.rs` | The Project tree's New / Rename / Delete dialogs (a `Popup`) and carrying them out on disk; drawn by `src/ui/file_dialog.rs`. |
 | `src/settings.rs`, `settings_panel.rs` | The settings (`<Space>us` / `:settings`): the view toggles and the theme, kept in the project's `.yked/settings` under a global `~/.yked/settings`, and the panel's list and selection; drawn by `src/ui/settings.rs`. |
 | `src/which_key.rs` | The leader's guide (which-key): short names for leader keys and groups (`LABELS`, `GROUPS`; name a new leader key there), the keys that can follow; drawn by `src/ui/which_key.rs`. |
-| `src/ui/` | Drawing: `mod.rs` (windows, text, status), one file per popup, `theme.rs` (the active theme and the styles drawn from it), `palettes.rs` (the roles a theme sets, read from `themes/`), `icons.rs`, `markdown.rs` (the Markdown preview's page, cached per text and width), `start.rs` (the keys an empty window shows; update `HINTS` and its test if those keys change). |
+| `src/ui/` | Drawing: `mod.rs` (what goes where on the screen), `window.rs` (a window: gutter, text, scrollbar), `text_line.rs` (one line of text in its colours), `page.rs` (a Markdown preview), `status.rs` (the bottom rows), `popup_frame.rs` (what popups share), `screen_layout.rs` (`ScreenLayout`, for the mouse), one file per popup, `theme.rs` (the active theme and the styles drawn from it), `palettes.rs` (the roles a theme sets, read from `themes/`), `icons.rs`, `markdown.rs` (the Markdown preview's page, cached per text and width), `start.rs` (the keys an empty window shows; update `HINTS` and its test if those keys change). |
 | `src/testing.rs` | Test helpers (section 7). |
 
 ### 5.3 Editor state you must know
@@ -196,6 +200,31 @@ follows it).
 - **Modes:** `Mode::Normal, Insert, Replace, Command, Visual, VisualLine, VisualBlock`. Eleven more are keymap layers
   only: `OperatorPending` (keys after `d`, `c`, `y`), `ProjectTree`, `Popup`, `CommitFiles`, `CommitDiff`, `CommitMessage`, `DiffView`, `MergeView`, `GitPanel`, `GitFilter`, `MarkdownPreview` (Normal mode on a tab showing its Markdown preview).
 - **Clipboard:** the unnamed register is the system clipboard (LazyVim's `unnamedplus`).
+
+### 5.4 Structure: what every change keeps
+
+- **One job per file.** Its `//!` line says the job in one sentence. If that sentence needs an
+  "and" between unrelated things, or the code (without tests) grows past about 800 lines, split
+  it by topic. Tables (`help.rs`, `vim/bindings.rs`, `syntax/language.rs`) may be longer.
+- **One job per function.** Past about 80 lines, or when comments start naming its steps, give
+  the steps names of their own. A `match` that only hands each case on may be longer.
+- **State that changes together is a type**, with the methods that change it: `Repeat`, `Macros`,
+  `Mouse`. Do not add a loose field to `Session` or `Editor` for a topic that has a type, or
+  that needs two fields or more.
+- **States that exclude each other are an `enum`**, not several flags or `Option`s (`Drag`).
+- **Big types are split by topic, not by size**: a child module with its own `impl Session`
+  (`src/session/blame.rs`). What only that file uses stays private; what its siblings use is
+  `pub(super)`.
+- **Dependencies point down**: `ui` -> `session` -> popup and panel models -> `editor` ->
+  `vim`, `syntax`, `git` -> `text`. Lower code never names `ui` or `session`; what both need
+  lives in the lower one. (`ui::theme` and `ui::palettes` hold colours and are the exception.)
+- **Models do not draw, drawing does not decide**: a popup's model is in `src/`, its drawing in
+  the file of the same name in `src/ui/`.
+- **Engines are pure**: text in, a value out, with no session, screen or disk, so tests can
+  call them directly (`src/git/graph.rs`, `src/vim/motion/`).
+- **Write it twice before sharing it**: no trait, generic or parameter for a single user.
+- **Restructuring changes no behaviour** and no test: move first, run `make check`, and only
+  then change what the code does. Tests too long to sit in their file go in `tests.rs` beside it.
 
 ## 6. Recipes
 
@@ -224,11 +253,12 @@ Do the steps in order. After the last step, run `make check`.
    - Editor behaviour (text, cursor, tabs, windows): add an arm in `Editor::apply`
      (`src/editor.rs`) that calls a method. Put the method in the file that matches its topic
      (`edit.rs`, `operate.rs`, `windows.rs`, ...).
-   - Tree, popup or focus behaviour: add an arm in `Session::handle_key` (`src/session.rs`)
+   - Tree, popup or focus behaviour: add an arm in `Session::perform` (`src/session.rs`) that
+     calls a method in the `src/session/` file of its topic,
      and add the variant to the "session owns these" arm in `Editor::apply`.
 3. Bind it (section 6.1, steps 2 and 3).
 4. Tests: editor behaviour in the `tests` module of the file you changed; session behaviour in
-   `src/session.rs` tests.
+   `src/session/tests.rs`.
 5. `:help` (section 4). Remove it from `PLAN.md` if it is listed there.
 
 ### 6.3 Add a `:` command
@@ -346,7 +376,7 @@ runtime.
 - Colours: Graphite (`themes/graphite.toml`) by default. The styles every popup shares (background, border, hints, titles)
   and the theme's roles are in `src/ui/theme.rs` and `src/ui/palettes.rs`; a file's own colours
   are small functions of `theme::active()`. Draw a popup's
-  box with `popup_frame` and place it with `popup_area` (`src/ui/mod.rs`); a typed field
+  box with `popup_frame` and place it with `popup_area` (`src/ui/popup_frame.rs`); a typed field
   with `render_field`, the keys along the bottom with `render_clickable_keys` (`src/ui/search.rs`).
 - A popup's typed query: implement `popup::QueryInput` (`edit_query`) and get typing,
   `<BS>`, `Ctrl+W` and `Ctrl+U` from it.
@@ -355,7 +385,7 @@ runtime.
 - Mouse: `ScreenLayout` records where things were drawn; `target_at` turns a click into a
   `MouseTarget`. If you draw something clickable, record it there.
 - Test drawing with ratatui's `TestBackend`: see `screen()` and `layout_of()` in
-  `src/ui/mod.rs` tests.
+  `src/ui/tests.rs`.
 
 ### 6.8 Check grammars for updates and bump them
 
@@ -411,7 +441,7 @@ let editor = editor_after(Buffer::from_text("a\nb"), "<C-w>vjx");
 assert_eq!(editor.layout().windows().len(), 2);
 ```
 
-- Session tests (tree, popups, focus, mouse) are in `src/session.rs`: `on_folder(name, keys)`
+- Session tests (tree, popups, focus, mouse) are in `src/session/tests.rs`: `on_folder(name, keys)`
   creates a temp project, `on_repository(dir, buffer)` a session on a git repository;
   `session.press("keys")` types keys; `after_mouse(text, events)` replays mouse events.
 - Files on disk: `testing::TempDir::new("name")` makes an empty folder under the temp folder

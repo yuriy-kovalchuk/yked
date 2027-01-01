@@ -61,7 +61,7 @@ pub fn render(frame: &mut Frame, guide: &Guide, area: Rect) -> Vec<Rect> {
         popup_width,
         popup_height,
     );
-    let inner = super::popup_frame(frame, popup, "");
+    let inner = super::popup_frame::popup_frame(frame, popup, "");
     let title = Line::from(vec![Span::raw(" "), title]);
     frame.render_widget(
         Paragraph::new(title),

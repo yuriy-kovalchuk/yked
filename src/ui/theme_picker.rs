@@ -13,7 +13,7 @@ use super::search::{
     NOTHING, ROOMY_HEIGHT, SELECTED_BAR, accent_style, found_of, render_clickable_keys,
     render_nothing, render_query, render_rule, tab_style,
 };
-use super::selection_style;
+use super::text_line::selection_style;
 use crate::input::Key;
 use crate::popup::QueryInput;
 use crate::theme_picker::ThemePicker;
@@ -26,8 +26,8 @@ const NAME_COLUMN: usize = 24;
 /// Draws the popup over `screen`; returns where its rows and its keys are.
 pub fn render(frame: &mut Frame, picker: &ThemePicker, screen: Rect) -> Drawn {
     let height = (screen.height / 2).clamp(10, 22);
-    let area = super::popup_area(screen, WIDTH, height, |room| room / 3);
-    let inner = super::popup_frame(frame, area, "");
+    let area = super::popup_frame::popup_area(screen, WIDTH, height, |room| room / 3);
+    let inner = super::popup_frame::popup_frame(frame, area, "");
     let gap = u16::from(inner.height >= ROOMY_HEIGHT);
     let [title, _, input, rule, rows, _, keys] = Layout::vertical([
         Constraint::Length(1),
@@ -57,7 +57,7 @@ pub fn render(frame: &mut Frame, picker: &ThemePicker, screen: Rect) -> Drawn {
         return ((rows, 0), keys);
     }
     let height = usize::from(rows.height);
-    let top = super::scrolled_to(0, picker.selected(), height);
+    let top = super::text_line::scrolled_to(0, picker.selected(), height);
     let lines: Vec<Line> = picker
         .shown()
         .enumerate()

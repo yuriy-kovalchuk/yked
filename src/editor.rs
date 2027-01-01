@@ -22,7 +22,7 @@ pub use document::{Document, View};
 pub use folds::Folds;
 pub use jump_labels::JumpLabels;
 pub use layout::{Area, Direction, Layout, WindowId};
-pub use preview::{CodeBlock, PageLink, Preview};
+pub use preview::{CodeBlock, PageImage, PageLink, Preview};
 pub use viewport::Viewport;
 pub use windows::WindowContent;
 

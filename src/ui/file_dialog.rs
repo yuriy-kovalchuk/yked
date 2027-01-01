@@ -55,10 +55,10 @@ pub fn render(frame: &mut Frame, dialog: &FileDialog, screen: Rect) -> Drawn {
     // the frame, the title and the keys; an empty row under the title and over the keys
     let needed = 4 + input_rows + text_rows;
     let gap = u16::from(screen.height >= needed + 2);
-    let area = super::popup_area(screen, WIDTH, needed + 2 * gap, |free| {
+    let area = super::popup_frame::popup_area(screen, WIDTH, needed + 2 * gap, |free| {
         (screen.height / 8).min(free)
     });
-    let inner = super::popup_frame(frame, area, "");
+    let inner = super::popup_frame::popup_frame(frame, area, "");
     let [header, _, input, rule, body, _, keys] = Layout::vertical([
         Constraint::Length(1),
         Constraint::Length(gap),

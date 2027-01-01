@@ -15,8 +15,8 @@ use super::search::{
     KeyHint, SELECTED_BAR, accent_style, render_keys, render_nothing, render_rule, tab_style,
     title_style,
 };
+use super::text_line::{scrolled_to, selected_cols, selection_style};
 use super::theme::{dim_hint_style, hint_style};
-use super::{scrolled_to, selected_cols, selection_style};
 use crate::change_tree::DisplayRow;
 use crate::commit::{CommitPanel, Pane};
 use crate::git::Status;
@@ -91,7 +91,7 @@ impl Drawn {
 /// Draws the window over `screen`; `git` tells which branch the commit goes on.
 pub fn render(frame: &mut Frame, view: CommitView, git: Option<&Status>, screen: Rect) -> Drawn {
     let area = popup_area(screen);
-    let inner = super::popup_frame(frame, area, "");
+    let inner = super::popup_frame::popup_frame(frame, area, "");
     let lines = view.panel.message_box().editor().buffer().line_count();
     let message_height = lines.clamp(MESSAGE_LINES.0, MESSAGE_LINES.1) as u16;
     let [title, _, message, rule, body, _, keys] = Layout::vertical([
@@ -143,7 +143,7 @@ pub fn render(frame: &mut Frame, view: CommitView, git: Option<&Status>, screen:
 fn popup_area(screen: Rect) -> Rect {
     let width = (screen.width * 9 / 10).clamp(60, 200);
     let height = (screen.height * 8 / 10).clamp(16, 60);
-    super::popup_area(screen, width, height, |free| free / 3)
+    super::popup_frame::popup_area(screen, width, height, |free| free / 3)
 }
 
 /// `Commit`, or `Amend` while the last one is rewritten; at the right what goes into it, and

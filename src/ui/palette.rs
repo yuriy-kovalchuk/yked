@@ -15,8 +15,8 @@ use super::search::{
     render_nothing, render_query, render_question, render_rule, tab_style,
 };
 use super::settings::switch;
+use super::text_line::{scrolled_to, selection_style};
 use super::theme::dim_hint_style;
-use super::{scrolled_to, selection_style};
 use crate::input::Key;
 use crate::palette::{Item, Palette};
 use crate::popup::QueryInput;
@@ -28,8 +28,9 @@ const GROUP_WIDTH: usize = 8;
 pub fn render(frame: &mut Frame, palette: &Palette, screen: Rect) -> Drawn {
     let width = (screen.width * 3 / 5).clamp(64, 90);
     let height = (screen.height * 3 / 5).clamp(10, 24);
-    let area = super::popup_area(screen, width, height, |free| (screen.height / 8).min(free));
-    let inner = super::popup_frame(frame, area, "");
+    let area =
+        super::popup_frame::popup_area(screen, width, height, |free| (screen.height / 8).min(free));
+    let inner = super::popup_frame::popup_frame(frame, area, "");
     let gap = u16::from(inner.height >= ROOMY_HEIGHT);
     let [title, _, input, rule, rows, keys] = Layout::vertical([
         Constraint::Length(1),

@@ -10,8 +10,8 @@ use super::search::{
     CLOSE, KeyHint, NOTHING, ROOMY_HEIGHT, SELECT, SELECTED_BAR, accent_style, found_of, marked,
     render_keys, render_nothing, render_query, render_rule, tab_style,
 };
+use super::text_line::{scrolled_to, selection_style};
 use super::theme::dim_hint_style;
-use super::{scrolled_to, selection_style};
 use crate::command_picker::CommandPicker;
 use crate::popup::QueryInput;
 
@@ -21,8 +21,9 @@ const KEYS: [KeyHint; 4] = [("Enter", "run"), ("Tab", "edit"), CLOSE, SELECT];
 pub fn render(frame: &mut Frame, picker: &CommandPicker, screen: Rect) -> (Rect, usize) {
     let width = (screen.width * 3 / 5).clamp(50, 100);
     let height = (screen.height * 3 / 5).clamp(10, 24);
-    let area = super::popup_area(screen, width, height, |free| (screen.height / 8).min(free));
-    let inner = super::popup_frame(frame, area, "");
+    let area =
+        super::popup_frame::popup_area(screen, width, height, |free| (screen.height / 8).min(free));
+    let inner = super::popup_frame::popup_frame(frame, area, "");
     let gap = u16::from(inner.height >= ROOMY_HEIGHT);
     let [title, _, input, rule, rows, keys] = Layout::vertical([
         Constraint::Length(1),

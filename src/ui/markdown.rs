@@ -18,7 +18,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use super::diff::code_line;
 use super::theme;
-use crate::editor::{CodeBlock, PageLink};
+use crate::editor::{CodeBlock, PageImage, PageLink};
 use crate::syntax;
 use crate::text::Buffer;
 
@@ -77,21 +77,6 @@ pub struct Rendered {
     pub anchors: Vec<(String, usize)>,
     /// The images the terminal can show, where on the page they go and how big in cells.
     pub images: Vec<PageImage>,
-}
-
-/// An image the terminal shows: its file, the page line and column it starts on, and its
-/// cells.
-#[derive(Clone, Debug)]
-pub struct PageImage {
-    pub path: PathBuf,
-    pub line: usize,
-    pub col: usize,
-    pub width: usize,
-    pub height: usize,
-    /// The page lines a cursor move passes over: the rows of its line with no text.
-    pub skip: Range<usize>,
-    /// Shown at its own size in pixels rather than stretched over its cells.
-    pub natural: bool,
 }
 
 /// The char that stands for an image's cells in the text being laid out.

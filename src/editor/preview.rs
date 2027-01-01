@@ -4,6 +4,7 @@
 use std::cell::{Cell, RefCell};
 use std::ops::Range;
 use std::path::Path;
+use std::path::PathBuf;
 
 use super::viewport::{SCROLL_OFF, margin};
 use super::{Editor, Flash};
@@ -12,7 +13,6 @@ use crate::editor::Direction;
 use crate::graphics::Placement;
 use crate::text::counted;
 use crate::text::{Buffer, Cursor, Position};
-use crate::ui::PageImage;
 use crate::vim::register::Register;
 use crate::vim::{self, Mode, Motion, MotionContext, TextObject, WordKind};
 
@@ -32,6 +32,21 @@ pub struct PageLink {
     pub line: usize,
     pub cols: Range<usize>,
     pub target: String,
+}
+
+/// An image the terminal shows: its file, the page line and column it starts on, and its
+/// cells.
+#[derive(Clone, Debug)]
+pub struct PageImage {
+    pub path: PathBuf,
+    pub line: usize,
+    pub col: usize,
+    pub width: usize,
+    pub height: usize,
+    /// The page lines a cursor move passes over: the rows of its line with no text.
+    pub skip: Range<usize>,
+    /// Shown at its own size in pixels rather than stretched over its cells.
+    pub natural: bool,
 }
 
 /// A code block on the page: its code as the file has it, and where each part was drawn.
@@ -600,6 +615,7 @@ fn skip_over_images(images: &[PageImage], line: usize, direction: isize) -> usiz
 
 #[cfg(test)]
 mod tests {
+    use super::PageImage;
     use crate::editor::Editor;
     use crate::testing::keys;
     use crate::text::{Buffer, Position};
@@ -889,7 +905,7 @@ mod tests {
             .unwrap()
             .page_images
             .borrow_mut()
-            .push(crate::ui::PageImage {
+            .push(PageImage {
                 path: std::path::PathBuf::from("a.png"),
                 line: 1,
                 col: 0,
@@ -919,7 +935,7 @@ mod tests {
     #[test]
     fn the_text_beside_an_image_is_a_line_the_cursor_stops_on() {
         let mut editor = previewing(&["Title", "", "", "beside", "after"]);
-        let image = |path: &str, line, height| crate::ui::PageImage {
+        let image = |path: &str, line, height| PageImage {
             path: std::path::PathBuf::from(path),
             line,
             col: 0,

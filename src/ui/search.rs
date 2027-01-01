@@ -9,10 +9,10 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 use unicode_width::UnicodeWidthStr;
 
+use super::icons;
 use super::project::status_letter;
-use super::theme;
-use super::theme::{border_style, dim_hint_style};
-use super::{icons, scrolled_to, selection_style};
+use super::text_line::{scrolled_to, selection_style};
+use super::theme::{self, border_style, dim_hint_style};
 use crate::find_in_files::FindInFiles;
 use crate::git::{FileStatus, Status as GitStatus};
 use crate::input::Key;
@@ -61,7 +61,7 @@ pub fn render(
     screen: Rect,
 ) -> (Rect, usize) {
     let area = popup_area(screen);
-    let inner = super::popup_frame(frame, area, "");
+    let inner = super::popup_frame::popup_frame(frame, area, "");
     // the tabs stand apart from the query, unless every row is needed for results
     let gap = u16::from(inner.height >= ROOMY_HEIGHT);
     let [header, _, input, separator, body, footer] = Layout::vertical([
@@ -139,7 +139,7 @@ pub(super) fn render_field(
 ) {
     let prompt = format!("  {icon} ");
     // the query, with the window keeping its cursor in sight
-    let (shown_prompt, shown_text, column) = super::input_window(
+    let (shown_prompt, shown_text, column) = super::popup_frame::input_window(
         usize::from(area.width),
         &prompt,
         popup.typed(),
@@ -427,7 +427,7 @@ fn render_list(
 pub(super) fn popup_area(screen: Rect) -> Rect {
     let width = (screen.width * 4 / 5).clamp(50, 140);
     let height = (screen.height * 7 / 10).clamp(10, 36);
-    super::popup_area(screen, width, height, |free| (screen.height / 8).min(free))
+    super::popup_frame::popup_area(screen, width, height, |free| (screen.height / 8).min(free))
 }
 
 /// ` <icon> name  folder   M`, with the matched letters picked out, padded to `width`: the

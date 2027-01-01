@@ -16,14 +16,14 @@ use super::search::{
     ClickableKey, NOTHING, PREVIEW_MIN_HEIGHT, ROOMY_HEIGHT, TOGGLES, accent_style, other_scope,
     render_clickable_keys, render_nothing, render_question, tab_style,
 };
-use super::theme;
-use super::theme::{border_style, dim_hint_style as hint_style};
-use super::{Found, line_styles, scrolled_to, search_match_style, selection_style, visible_line};
+use super::text_line::{
+    Found, line_styles, scrolled_to, search_match_style, selection_style, visible_line,
+};
+use super::theme::{self, border_style, dim_hint_style as hint_style};
 use crate::find_in_files::{Field, FindInFiles, Options, Preview, TextMatch};
 use crate::input::Key;
 use crate::popup::QueryInput;
-use crate::text::Position;
-use crate::text::counted;
+use crate::text::{Position, counted};
 
 fn error_style() -> Style {
     Style::new().fg(theme::active().error)
@@ -45,7 +45,7 @@ const SEARCH_ICON: &str = "\u{f002}";
 /// Draws the popup over `screen`; returns where its result rows and its keys are.
 pub fn render(frame: &mut Frame, find: &FindInFiles, screen: Rect) -> Drawn {
     let area = popup_area(screen);
-    let inner = super::popup_frame(frame, area, "");
+    let inner = super::popup_frame::popup_frame(frame, area, "");
     let gap = u16::from(inner.height >= ROOMY_HEIGHT);
     let [title, _, query, replacement, rule, body, footer] = Layout::vertical([
         Constraint::Length(1),
@@ -132,7 +132,7 @@ pub(super) fn render_match(frame: &mut Frame, find: &FindInFiles, rule: Rect, ar
 fn popup_area(screen: Rect) -> Rect {
     let width = (screen.width * 4 / 5).clamp(60, 160);
     let height = (screen.height * 4 / 5).clamp(14, 50);
-    super::popup_area(screen, width, height, |free| free / 2)
+    super::popup_frame::popup_area(screen, width, height, |free| free / 2)
 }
 
 /// A toggle's name, lit while it is on.
@@ -205,7 +205,7 @@ fn render_inputs(frame: &mut Frame, find: &FindInFiles, query: Rect, replacement
         let cursor = if has_keys { find.cursor() } else { 0 };
         let prompt = format!("  {icon} ");
         let (prompt, shown, column) =
-            super::input_window(usize::from(area.width), &prompt, text, cursor);
+            super::popup_frame::input_window(usize::from(area.width), &prompt, text, cursor);
         let style = if has_keys {
             accent_style()
         } else {

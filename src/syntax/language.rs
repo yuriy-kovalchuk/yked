@@ -70,6 +70,48 @@ impl Language {
     }
 }
 
+/// Which language a file is taken for.
+#[derive(Clone, Copy, Default)]
+pub enum LanguageChoice {
+    /// The one its name tells.
+    #[default]
+    ByName,
+    /// None: no colours.
+    PlainText,
+    /// This one, whatever its name.
+    Chosen(Language),
+}
+
+impl LanguageChoice {
+    /// Every choice there is, the languages by name.
+    pub fn all() -> Vec<Self> {
+        let mut languages = all();
+        languages.sort_by_key(|language| language.name.to_lowercase());
+        let chosen = languages.into_iter().map(Self::Chosen);
+        [Self::ByName, Self::PlainText]
+            .into_iter()
+            .chain(chosen)
+            .collect()
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::ByName => "Automatic (by the file's name)",
+            Self::PlainText => "Plain text",
+            Self::Chosen(language) => language.name,
+        }
+    }
+
+    /// The language this is for the file at `path`.
+    pub fn language(self, path: Option<&Path>) -> Option<Language> {
+        match self {
+            Self::ByName => Language::for_path(path?),
+            Self::PlainText => None,
+            Self::Chosen(language) => Some(language),
+        }
+    }
+}
+
 /// HIP's and CUDA's words for where a function or a variable lives. The C++ grammar takes them
 /// for a type, and a built-in type after them for a name.
 #[cfg(feature = "lang-cpp")]

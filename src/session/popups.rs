@@ -158,12 +158,19 @@ impl Session {
             match panel.selected() {
                 Some(setting) => self.toggle_setting(setting),
                 // the theme's row opens the picker of every theme
-                None => self.open_theme_picker(),
+                None => self.open_theme_picker(true),
             }
             return;
         }
-        if let (Some(Popup::Theme(picker)), PopupAction::Open) = (&self.popup, action) {
-            let is_from_settings = picker.is_from_settings;
+        if let (
+            Some(Popup::Theme {
+                picker,
+                is_from_settings,
+            }),
+            PopupAction::Open,
+        ) = (&self.popup, action)
+        {
+            let is_from_settings = *is_from_settings;
             if let Some(chosen) = picker.chosen() {
                 self.settings.set_theme(chosen.name);
                 theme::set(chosen);
@@ -171,12 +178,25 @@ impl Session {
             self.leave_theme_picker(is_from_settings);
             return;
         }
+        if let (Some(Popup::Language(picker)), PopupAction::Open) = (&self.popup, action) {
+            if let Some(choice) = picker.chosen() {
+                self.close_popup();
+                self.editor.set_language(choice);
+            }
+            return;
+        }
         if let (Some(Popup::Blame(_)), PopupAction::Open) = (&self.popup, action) {
             self.open_blamed();
             return;
         }
-        if let (Some(Popup::Theme(picker)), PopupAction::Close) = (&self.popup, action) {
-            let is_from_settings = picker.is_from_settings;
+        if let (
+            Some(Popup::Theme {
+                is_from_settings, ..
+            }),
+            PopupAction::Close,
+        ) = (&self.popup, action)
+        {
+            let is_from_settings = *is_from_settings;
             theme::set(self.kept_theme());
             self.leave_theme_picker(is_from_settings);
             return;

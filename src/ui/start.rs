@@ -51,6 +51,7 @@ pub const COLUMNS: [Column; 2] = [
         hints: &[
             ("Search Everywhere", &["<Space><Space>"]),
             ("Find in Files", &["<Space>/"]),
+            ("Command palette", &["Ctrl+P"]),
             ("Git", &["<Space>gg"]),
             ("Commit", &["<Space>gc"]),
             ("All keys (help)", &["<F1>"]),
@@ -144,6 +145,11 @@ mod tests {
             rows.iter().any(|row| row.contains("<Space>gg")),
             "the keys are on screen: {rows:#?}"
         );
+        assert!(
+            rows.iter()
+                .any(|row| row.contains("Command palette") && row.contains("Ctrl+P")),
+            "{rows:#?}"
+        );
     }
 
     #[test]
@@ -180,6 +186,7 @@ mod tests {
                 "show hidden files" => tree(ProjectAction::ToggleHidden),
                 "show ignored files" => tree(ProjectAction::ToggleIgnored),
                 "Search Everywhere" => (Mode::Normal, Action::OpenSearch),
+                "Command palette" => (Mode::Normal, Action::OpenPalette),
                 "Find in Files" => (Mode::Normal, Action::OpenFindInFiles),
                 "Git" => (
                     Mode::Normal,
@@ -203,7 +210,7 @@ mod tests {
                 let (mode, action) = opens(label);
                 let expected = Binding::Actions(vec![action]);
                 for written in *written {
-                    let typed = keys(&written.replace("<Space>", " "));
+                    let typed = keys(&written.replace("<Space>", " ").replace("Ctrl+P", "<C-p>"));
                     assert_eq!(
                         keymap.lookup(mode, &typed),
                         Lookup::Matched(&expected),

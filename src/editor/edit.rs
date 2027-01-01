@@ -1,8 +1,7 @@
 //! Line and char commands: new lines with autoindent, `J`, `~`, `r`, `gc` comments.
 
 use super::Editor;
-use crate::syntax::Language;
-use crate::text::Position;
+use crate::text::{Position, counted};
 use crate::vim::number;
 use crate::vim::{Mode, Range, WordKind, comment, first_non_blank, format, word_class};
 
@@ -267,12 +266,7 @@ impl Editor {
     /// `gco` / `gcO`: a new line below / above, commented in the file's style, typing after
     /// the comment marker (`// |`, `<!-- | -->`), as LazyVim.
     pub(super) fn add_comment_line(&mut self, above: bool) {
-        let style = self
-            .doc
-            .buffer
-            .path()
-            .and_then(Language::for_path)
-            .map_or("", |language| language.comment);
+        let style = self.doc.language().map_or("", |language| language.comment);
         self.open_line(above);
         let Some((before, after)) = style.split_once("%s") else {
             return;
@@ -472,12 +466,7 @@ impl Editor {
     /// `gc`: the lines `range` touches are commented out, or back in, in the file's style;
     /// the cursor goes to `start` (the column it had there, after the change), as Neovim.
     pub(super) fn toggle_comment(&mut self, range: Range, start: Position) {
-        let style = self
-            .doc
-            .buffer
-            .path()
-            .and_then(Language::for_path)
-            .map_or("", |language| language.comment);
+        let style = self.doc.language().map_or("", |language| language.comment);
         if style.is_empty() {
             self.status = Some("No comment style is known for this file".to_string());
             return;
@@ -505,7 +494,7 @@ impl Editor {
             .rev()
             .map(|line| self.doc.buffer.line(line).to_string())
             .find(|text| !text.trim().is_empty());
-        let language = self.doc.buffer.path().and_then(Language::for_path);
+        let language = self.doc.language();
         let colon_opens =
             language.is_some_and(|language| ["Python", "YAML"].contains(&language.name));
         let comment = language.map_or("", |language| comment_leader(language.comment));
@@ -518,6 +507,26 @@ impl Editor {
         ));
     }
 
+    /// The spaces and tabs at the end of every line go; the cursor keeps its line.
+    pub(super) fn trim_trailing_spaces(&mut self) {
+        let mut trimmed = 0;
+        for line in 0..self.doc.buffer.line_count() {
+            let text = self.doc.buffer.line(line).to_string();
+            let kept = text.trim_end_matches([' ', '\t']).chars().count();
+            let end = Position::new(line, self.doc.buffer.line_len(line));
+            if kept < end.col {
+                self.doc.buffer.remove(Position::new(line, kept), end);
+                trimmed += 1;
+            }
+        }
+        self.place_cursor(self.view.cursor.pos);
+        self.status = Some(if trimmed == 0 {
+            "No trailing spaces".to_string()
+        } else {
+            format!("Trimmed {}", counted(trimmed, "line"))
+        });
+    }
+
     /// `gq` / `gw` (`keep_cursor`): the lines `range` touches wrapped to the text width; `gq`
     /// leaves the cursor on the last of them.
     pub(super) fn wrap_lines(&mut self, range: Range, keep_cursor: bool) {
@@ -525,9 +534,7 @@ impl Editor {
         let before = self.view.cursor.pos;
         let leader = self
             .doc
-            .buffer
-            .path()
-            .and_then(Language::for_path)
+            .language()
             .map_or("", |language| comment_leader(language.comment));
         let wrapped = format::wrap(&self.lines_text(first, last), leader);
         self.replace_lines_text(first, last, &wrapped);

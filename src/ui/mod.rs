@@ -14,8 +14,10 @@ mod find;
 mod git;
 mod help;
 mod icons;
+mod language_picker;
 mod markdown;
 mod merge;
+mod name_picker;
 mod page;
 mod palette;
 pub mod palettes;
@@ -321,7 +323,8 @@ fn render_popup(
         Popup::Commands(picker) => command_picker::render(frame, picker, screen_area),
         Popup::Palette(palette) => with_keys(palette::render(frame, palette, screen_area)),
         Popup::Settings(panel) => with_keys(settings::render(frame, panel, screen_area)),
-        Popup::Theme(picker) => with_keys(theme_picker::render(frame, picker, screen_area)),
+        Popup::Theme { picker, .. } => with_keys(theme_picker::render(frame, picker, screen_area)),
+        Popup::Language(picker) => with_keys(language_picker::render(frame, picker, screen_area)),
         Popup::Blame(card) => with_keys(blame::render(frame, card, cursor_at, main_area)),
     };
     layout.popup_rows = Some(rows);

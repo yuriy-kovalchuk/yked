@@ -18,6 +18,18 @@ refuses a tag with no section or an empty one rather than publishing notes nobod
   `y` on one copies its text; a mistake is named with its line under the code. The `mermaid`
   Cargo feature, on by default.
 
+- **More in the command palette**:
+  - Copy the file's full path, relative path, name, or path and line; show it in the tree; rename
+    or delete it from its tab.
+  - Change language: for a file whose name tells the wrong one. It lasts until the file is closed.
+  - Trim trailing spaces, toggle comment, undo and redo.
+  - Going back, forward and to the last edit or change; blame, show and roll back of one change;
+    saving and closing a tab, and more of the tab, window and search commands.
+
+### Changed
+
+- The command palette (`Ctrl+P`) is among the keys an empty window shows.
+
 ### Fixed
 
 - **Lost work**

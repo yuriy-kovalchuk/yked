@@ -37,7 +37,7 @@ use crate::action::{Action, PreviewAction};
 use crate::prompt_history::PromptHistory;
 use crate::recovery::Recovery;
 use crate::settings::{Setting, Settings};
-use crate::syntax::Syntax;
+use crate::syntax::{LanguageChoice, Syntax};
 use crate::text::counted;
 use crate::text::{Buffer, Cursor, Position};
 use crate::vim::ex::{self, ExCommand, Substitute};
@@ -222,6 +222,19 @@ impl Editor {
 
     pub fn language_name(&self) -> Option<&'static str> {
         self.doc.syntax.as_ref().map(Syntax::language_name)
+    }
+
+    /// Which language the file was taken for.
+    pub fn language_choice(&self) -> LanguageChoice {
+        self.doc.language_choice()
+    }
+
+    /// Takes the file for `choice`: its colours, comments and folds.
+    pub fn set_language(&mut self, choice: LanguageChoice) {
+        let error = self.doc.set_language(choice);
+        self.view.folds = Folds::default();
+        let name = self.language_name().unwrap_or("Plain text");
+        self.status = error.or_else(|| Some(format!("Language: {name}")));
     }
 
     /// The Visual selection, while there is one.
@@ -597,6 +610,7 @@ impl Editor {
             }
             Action::EqualizeWindows => self.layout.equalize(),
             Action::ToggleAutoPairs => self.toggle_auto_pairs(),
+            Action::TrimTrailingSpaces => self.trim_trailing_spaces(),
             Action::MoveLines { down } => self.move_lines(*down),
             Action::JumpLabelKey(key) => self.jump_label_key(*key),
             Action::SubstituteAnswer(key) => self.answer_substitute(*key),
@@ -877,8 +891,7 @@ impl Editor {
             Ok(mut buffer) => {
                 self.keep_undo(&mut buffer);
                 let lines = counted(buffer.line_count(), "line");
-                let (doc, error) = Document::new(buffer);
-                self.doc = doc;
+                let error = self.doc.replace_buffer(buffer);
                 self.mode = Mode::Normal;
                 self.keep_view_on_text();
                 self.status = error.or(Some(format!("\"{}\" {lines}", path.display())));

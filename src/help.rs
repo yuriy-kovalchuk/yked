@@ -2331,10 +2331,12 @@ pub const SECTIONS: &[Section] = &[
             Mode::Popup,
         ],
         intro: &[
-            "The toggles, git, files, searches, windows and themes in one list, each found by its",
-            "name or what others call it, with its own keys beside it. What you ran last comes",
+            "The toggles, git, files, edits, searches, windows and themes in one list, each found by",
+            "its name or what others call it, with its own keys beside it. What you ran last comes",
             "first; what can't run now is left out. Many terminals send Ctrl+Shift+P as Ctrl+P, and",
             "some keep it for themselves; Ctrl+P and <Space>sC work in all of them.",
+            "Only here: copying the file's path, showing it in the tree, renaming or deleting it from",
+            "its tab, trimming trailing spaces, and changing the language it is coloured as.",
         ],
         entries: &[
             entry(

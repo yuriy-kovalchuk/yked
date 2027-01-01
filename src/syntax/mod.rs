@@ -61,7 +61,7 @@
 mod grammars;
 mod language;
 
-pub use language::Language;
+pub use language::{Language, LanguageChoice};
 
 use std::cell::{OnceCell, RefCell};
 use std::cmp::Reverse;

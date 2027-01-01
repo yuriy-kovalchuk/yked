@@ -10,6 +10,7 @@ use crate::conflicts::Conflicts;
 use crate::file_dialog::FileDialog;
 use crate::find_in_files::{FindInFiles, Options};
 use crate::help::Help;
+use crate::language_picker::LanguagePicker;
 use crate::palette::Palette;
 use crate::project::FileFilter;
 use crate::search::FileSearch;
@@ -133,7 +134,13 @@ pub enum Popup {
     /// `<Space>us`: the project's settings.
     Settings(SettingsPanel),
     /// `<Space>us` → the theme's row: every theme to take from.
-    Theme(ThemePicker),
+    Theme {
+        picker: ThemePicker,
+        /// Whether closing it goes back to the settings panel, where it was opened from.
+        is_from_settings: bool,
+    },
+    /// The command palette's "Change language": every language to take from.
+    Language(LanguagePicker),
     /// `<Space>ghb`: who last changed the cursor's line, and how.
     Blame(Box<BlameCard>),
 }
@@ -246,7 +253,8 @@ impl QueryInput for Popup {
             Popup::File(dialog) => dialog.typed(),
             Popup::Commands(picker) => picker.typed(),
             Popup::Palette(palette) => palette.typed(),
-            Popup::Theme(picker) => picker.typed(),
+            Popup::Theme { picker, .. } => picker.typed(),
+            Popup::Language(picker) => picker.typed(),
             // no text of its own
             Popup::Conflicts(_) | Popup::Settings(_) | Popup::Blame(_) => "",
         }
@@ -261,7 +269,8 @@ impl QueryInput for Popup {
             Popup::File(dialog) => dialog.cursor(),
             Popup::Commands(picker) => picker.cursor(),
             Popup::Palette(palette) => palette.cursor(),
-            Popup::Theme(picker) => picker.cursor(),
+            Popup::Theme { picker, .. } => picker.cursor(),
+            Popup::Language(picker) => picker.cursor(),
             Popup::Conflicts(_) | Popup::Settings(_) | Popup::Blame(_) => 0,
         }
     }
@@ -275,7 +284,8 @@ impl QueryInput for Popup {
             Popup::File(dialog) => dialog.set_cursor(at),
             Popup::Commands(picker) => picker.set_cursor(at),
             Popup::Palette(palette) => palette.set_cursor(at),
-            Popup::Theme(picker) => picker.set_cursor(at),
+            Popup::Theme { picker, .. } => picker.set_cursor(at),
+            Popup::Language(picker) => picker.set_cursor(at),
             Popup::Conflicts(_) | Popup::Settings(_) | Popup::Blame(_) => {}
         }
     }
@@ -289,7 +299,8 @@ impl QueryInput for Popup {
             Popup::File(dialog) => dialog.edit_query(edit),
             Popup::Commands(picker) => picker.edit_query(edit),
             Popup::Palette(palette) => palette.edit_query(edit),
-            Popup::Theme(picker) => picker.edit_query(edit),
+            Popup::Theme { picker, .. } => picker.edit_query(edit),
+            Popup::Language(picker) => picker.edit_query(edit),
             // the session gives its letters their meaning
             Popup::Conflicts(_) | Popup::Settings(_) | Popup::Blame(_) => {}
         }
@@ -317,7 +328,8 @@ impl Popup {
             Popup::Commands(_) => "HISTORY",
             Popup::Palette(_) => "COMMANDS",
             Popup::Settings(_) => "SETTINGS",
-            Popup::Theme(_) => "THEMES",
+            Popup::Theme { .. } => "THEMES",
+            Popup::Language(_) => "LANGUAGES",
             Popup::Blame(_) => "BLAME",
         }
     }
@@ -335,7 +347,8 @@ impl Popup {
             Popup::Commands(picker) => picker.move_by(rows),
             Popup::Palette(palette) => palette.move_by(rows),
             Popup::Settings(panel) => panel.move_by(rows),
-            Popup::Theme(picker) => picker.move_by(rows),
+            Popup::Theme { picker, .. } => picker.move_by(rows),
+            Popup::Language(picker) => picker.move_by(rows),
             Popup::File(_) | Popup::Blame(_) => {}
         }
     }
@@ -353,7 +366,8 @@ impl Popup {
             Popup::Commands(picker) => picker.select(row),
             Popup::Palette(palette) => palette.select(row),
             Popup::Settings(panel) => panel.select(row),
-            Popup::Theme(picker) => picker.select(row),
+            Popup::Theme { picker, .. } => picker.select(row),
+            Popup::Language(picker) => picker.select(row),
             Popup::File(_) | Popup::Blame(_) => {}
         }
     }
@@ -372,7 +386,8 @@ impl Popup {
             | Popup::Commands(_)
             | Popup::Palette(_)
             | Popup::Settings(_)
-            | Popup::Theme(_)
+            | Popup::Theme { .. }
+            | Popup::Language(_)
             | Popup::Blame(_) => None,
             Popup::Replace(find) => Some(find),
         }
@@ -391,7 +406,8 @@ impl Popup {
             | Popup::Commands(_)
             | Popup::Palette(_)
             | Popup::Settings(_)
-            | Popup::Theme(_)
+            | Popup::Theme { .. }
+            | Popup::Language(_)
             | Popup::Blame(_) => None,
             Popup::Replace(find) => Some(find),
         }
@@ -416,7 +432,8 @@ impl Popup {
             | Popup::Commands(_)
             | Popup::Palette(_)
             | Popup::Settings(_)
-            | Popup::Theme(_)
+            | Popup::Theme { .. }
+            | Popup::Language(_)
             | Popup::Blame(_) => {}
         }
     }
@@ -446,7 +463,8 @@ impl Popup {
             | Popup::Commands(_)
             | Popup::Palette(_)
             | Popup::Settings(_)
-            | Popup::Theme(_)
+            | Popup::Theme { .. }
+            | Popup::Language(_)
             | Popup::Blame(_) => None,
         }
     }

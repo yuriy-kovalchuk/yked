@@ -13,7 +13,7 @@ use crate::ui::theme;
 impl Session {
     /// While the theme picker shows, the screen is drawn with its selected theme.
     pub(super) fn preview_theme(&self) {
-        if let Some(Popup::Theme(picker)) = &self.popup {
+        if let Some(Popup::Theme { picker, .. }) = &self.popup {
             theme::set(picker.chosen().unwrap_or_else(|| self.kept_theme()));
         }
     }
@@ -51,9 +51,12 @@ impl Session {
         self.open_popup(Popup::Settings(SettingsPanel::new(&self.settings)));
     }
 
-    /// The theme's row's `<CR>`: every theme as a list to take from.
-    pub(super) fn open_theme_picker(&mut self) {
-        self.open_popup(Popup::Theme(ThemePicker::new(self.settings.theme())));
+    /// The theme's row's `<CR>`, or the command palette's: every theme as a list to take from.
+    pub(super) fn open_theme_picker(&mut self, is_from_settings: bool) {
+        self.open_popup(Popup::Theme {
+            picker: ThemePicker::new(self.settings.theme()),
+            is_from_settings,
+        });
     }
 
     /// Back to where the picker was opened from: the settings panel, or what is behind it.

@@ -326,7 +326,7 @@ fn the_theme_row_opens_a_picker_that_takes_the_theme() {
     session.press("<Esc> us");
     // down past the five toggles to the theme's row; Enter opens the picker
     session.press("<Down><Down><Down><Down><Down><CR>");
-    assert!(matches!(session.popup(), Some(Popup::Theme(_))));
+    assert!(matches!(session.popup(), Some(Popup::Theme { .. })));
     // the screen has the selected theme's colours until Esc puts the kept one back
     let active = || crate::ui::theme::active().name;
     session.press("<Down>");
@@ -345,7 +345,7 @@ fn the_theme_row_opens_a_picker_that_takes_the_theme() {
     assert!(kept.contains("theme = nord"), "{kept}");
     // Esc from the picker also goes back to the settings, and from there out
     session.press("<Down><Down><Down><Down><Down><CR>");
-    assert!(matches!(session.popup(), Some(Popup::Theme(_))));
+    assert!(matches!(session.popup(), Some(Popup::Theme { .. })));
     session.press("<Esc>");
     assert!(matches!(session.popup(), Some(Popup::Settings(_))));
     session.press("<Esc>");
@@ -3528,7 +3528,7 @@ fn a_palette_command_runs_as_its_keys_do() {
     assert_eq!(chosen.name, "Find the word under the cursor");
     // the picker goes back to the text, not to the settings panel
     session.press("theme<CR>");
-    assert!(matches!(session.popup(), Some(Popup::Theme(_))));
+    assert!(matches!(session.popup(), Some(Popup::Theme { .. })));
     session.press("<Esc>");
     assert!(session.popup().is_none());
     // from the tree, the text takes the keys
@@ -3605,6 +3605,178 @@ fn the_palette_makes_merges_and_undoes() {
     session.press("<CR>");
     assert_ne!(run(&["rev-parse", "HEAD"]), merged);
     assert!(dir.join("b.txt").exists());
+}
+
+/// Runs the palette's entry found by `query`.
+fn run_command(session: &mut Session, query: &str) {
+    session.press("<C-p>");
+    session.press(query);
+    session.press("<CR>");
+}
+
+/// What is on the clipboard, put into an empty file.
+fn copied(session: &mut Session) -> String {
+    session.press(":enew<CR>p");
+    let text = session.editor().buffer().line(0).to_string();
+    session.press(":bd!<CR>");
+    text
+}
+
+#[test]
+fn the_palette_copies_the_names_of_the_file() {
+    let (mut session, root) = on_folder("palette-copy", "<Esc>  guide<CR>");
+    session.press("Go<Esc>");
+    let line = session.editor().cursor().pos.line + 1;
+    for (query, expected) in [
+        ("copy relative", "docs/guide.md".to_string()),
+        ("copy file name", "guide.md".to_string()),
+        ("copy path and line", format!("docs/guide.md:{line}")),
+        (
+            "copy full",
+            root.join("docs/guide.md").display().to_string(),
+        ),
+    ] {
+        run_command(&mut session, query);
+        assert_eq!(copied(&mut session), expected, "{query}");
+    }
+    // a file without a name has none to copy
+    session.press(":enew<CR><C-p>");
+    assert_eq!(palette_item(&session, "Copy full path"), None);
+}
+
+#[test]
+fn the_palette_shows_renames_and_deletes_the_file_of_the_tab() {
+    let (mut session, root) = on_folder("palette-file", "<Esc>  guide<CR>");
+    run_command(&mut session, "reveal");
+    assert_eq!(session.input_mode(), Mode::ProjectTree);
+    let selected = session.project().unwrap().selected_entry().unwrap();
+    assert_eq!(selected.path, root.join("docs/guide.md"));
+
+    // unsaved text goes along with a new name
+    session.press("<Esc>  notes<CR>ix<Esc>");
+    run_command(&mut session, "rename this");
+    session.press("<C-u>other.txt<CR>");
+    assert!(session.popup().is_none());
+    assert!(!root.join("notes.txt").exists());
+    assert_eq!(
+        session.editor().buffer().path(),
+        Some(&*root.join("other.txt"))
+    );
+    assert!(session.editor().buffer().is_dirty());
+    assert_eq!(session.input_mode(), Mode::Normal);
+
+    run_command(&mut session, "delete this");
+    assert!(root.join("other.txt").exists(), "asked first");
+    session.press("<CR>");
+    assert!(!root.join("other.txt").exists());
+    assert_ne!(
+        session.editor().buffer().path(),
+        Some(&*root.join("other.txt"))
+    );
+}
+
+#[test]
+fn the_palette_edits_the_text_and_the_selection() {
+    let dir = crate::testing::TempDir::new("palette-edit");
+    let file = dir.join("a.rs");
+    std::fs::write(&file, "a;  \nb;\n  \nc;\t\n").unwrap();
+    let mut session = on_repository(&dir, Buffer::open(&file).unwrap());
+    let text = |session: &Session| session.editor().buffer().text();
+    session.press("<Esc>j");
+    run_command(&mut session, "trim");
+    assert_eq!(text(&session), "a;\nb;\n\nc;");
+    assert_eq!(session.editor().cursor().pos.line, 1);
+    assert_eq!(session.editor().status(), Some("Trimmed 3 lines"));
+    run_command(&mut session, "trim");
+    assert_eq!(session.editor().status(), Some("No trailing spaces"));
+    // one change
+    run_command(&mut session, "undo edit");
+    assert_eq!(text(&session), "a;  \nb;\n  \nc;\t");
+    run_command(&mut session, "redo");
+    assert_eq!(text(&session), "a;\nb;\n\nc;");
+
+    session.press("gg");
+    run_command(&mut session, "toggle comment");
+    assert_eq!(text(&session), "// a;\nb;\n\nc;");
+    session.press("Vj");
+    run_command(&mut session, "toggle comment");
+    assert_eq!(text(&session), "// // a;\n// b;\n\nc;");
+    assert_eq!(session.editor().mode(), Mode::Normal);
+}
+
+#[test]
+fn the_palette_saves_and_closes_a_tab_and_drops_one_only_when_told() {
+    let (mut session, root) = on_folder("palette-close", "<Esc>  guide<CR>  notes<CR>");
+    session.press("ix<Esc>");
+    run_command(&mut session, "save and close");
+    assert_eq!(
+        std::fs::read_to_string(root.join("notes.txt")).unwrap(),
+        "xnote\n"
+    );
+    assert_eq!(session.editor().document().name(), "guide.md");
+    session.press("  notes<CR>iy<Esc>");
+    run_command(&mut session, "without saving");
+    assert!(palette(&session).is_asking);
+    session.press("<CR>");
+    assert_eq!(
+        std::fs::read_to_string(root.join("notes.txt")).unwrap(),
+        "xnote\n"
+    );
+    assert_eq!(session.editor().document().name(), "guide.md");
+    // what cannot be saved stays open
+    session.press(":enew<CR>iz<Esc>");
+    run_command(&mut session, "save and close");
+    assert_eq!(session.editor().buffer().text(), "z");
+}
+
+#[test]
+fn a_language_picked_for_a_file_colours_it_until_it_is_automatic_again() {
+    let (mut session, root) = on_folder("palette-language", "<Esc>  notes<CR>");
+    let language = |session: &Session| session.editor().language_name();
+    assert_eq!(language(&session), None);
+    run_command(&mut session, "change language");
+    assert!(matches!(session.popup(), Some(Popup::Language(_))));
+    // by another name it goes by
+    session.press("rs<CR>");
+    assert!(session.popup().is_none());
+    assert_eq!(language(&session), Some("Rust"));
+    session.press("gcc");
+    assert_eq!(session.editor().buffer().line(0).to_string(), "// note");
+    // it stays when the file is read again, and with a new name
+    session.press(":e!<CR>");
+    assert_eq!(language(&session), Some("Rust"));
+    std::fs::write(root.join("notes.txt"), "changed\n").unwrap();
+    session.editor_mut().reload_changed_files();
+    assert_eq!(session.editor().buffer().line(0).to_string(), "changed");
+    assert_eq!(language(&session), Some("Rust"));
+    run_command(&mut session, "rename this");
+    session.press("<C-u>b.py<CR>");
+    assert_eq!(language(&session), Some("Rust"));
+    run_command(&mut session, "change language");
+    session.press("automatic<CR>");
+    assert_eq!(language(&session), Some("Python"));
+    run_command(&mut session, "change language");
+    session.press("plain<CR>");
+    assert_eq!(language(&session), None);
+    // no choice is made by leaving
+    run_command(&mut session, "change language");
+    session.press("rust<Esc>");
+    assert_eq!(language(&session), None);
+    assert!(session.popup().is_none());
+}
+
+#[test]
+fn the_palette_leaves_out_edits_of_a_text_that_is_not_shown() {
+    let (mut session, _root) = on_folder("palette-page", "<Esc>  guide<CR><Tab><C-p>");
+    assert!(session.editor().is_previewing());
+    for name in ["Undo edit", "Toggle comment", "Trim trailing spaces"] {
+        assert_eq!(palette_item(&session, name), None, "{name}");
+    }
+    session.press("<Esc><Tab><C-p>");
+    let keys = |name: &str| palette_item(&session, name).unwrap().0;
+    assert_eq!(keys("Undo edit"), "u");
+    assert_eq!(keys("Toggle comment"), "gcc");
+    assert_eq!(keys("Go back"), "Ctrl+O");
 }
 
 #[test]

@@ -43,6 +43,25 @@ pub enum Run {
     Rebase,
     UndoCommit,
     ChooseTheme,
+    ChooseLanguage,
+    Copy(PathPart),
+    RevealFile,
+    RenameFile,
+    DeleteFile,
+    SaveAndClose,
+    /// The cursor's line, or the selection.
+    ToggleComment,
+}
+
+/// What of the path of the tab's file is copied.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PathPart {
+    Full,
+    /// From the project's folder on.
+    Relative,
+    Name,
+    /// `src/main.rs:12`, as compilers write a place.
+    WithLine,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -60,11 +79,17 @@ pub enum Needs {
     Project,
     /// The tab's file has a name.
     File,
+    /// The tab's file is there, in the project.
+    FileInProject,
+    /// The tab shows its text, not a page or a picture of it.
+    Text,
     /// The tab's file has a page or a picture to show.
     Preview,
     Repository,
     /// A repository, and the tab's file has a name.
     FileInRepository,
+    /// The same, and the tab shows its text.
+    TextInRepository,
     /// A search to go back to.
     Search,
 }
@@ -105,9 +130,18 @@ impl Entry {
                     is_whole_file: true,
                 },
             },
-            Run::NewBranch | Run::Merge | Run::Rebase | Run::UndoCommit | Run::ChooseTheme => {
-                return None;
-            }
+            Run::NewBranch
+            | Run::Merge
+            | Run::Rebase
+            | Run::UndoCommit
+            | Run::ChooseTheme
+            | Run::ChooseLanguage
+            | Run::Copy(_)
+            | Run::RevealFile
+            | Run::RenameFile
+            | Run::DeleteFile
+            | Run::SaveAndClose
+            | Run::ToggleComment => return None,
         })
     }
 }
@@ -130,6 +164,11 @@ const fn toggle(name: &'static str, words: &'static str, toggle: Toggle) -> Entr
 
 const fn git(name: &'static str, words: &'static str, run: Run) -> Entry {
     entry("Git", name, words, run).needs(Needs::Repository)
+}
+
+/// A command on the text at the cursor.
+const fn text(group: &'static str, name: &'static str, words: &'static str, run: Run) -> Entry {
+    entry(group, name, words, run).needs(Needs::Text)
 }
 
 /// Everything the palette lists, in this order until something is typed.
@@ -209,6 +248,32 @@ pub static ENTRIES: &[Entry] = &[
     )
     .needs(Needs::FileInRepository),
     git(
+        "Blame this line",
+        "annotate who commit",
+        Run::Do(Action::Blame {
+            is_whole_file: false,
+        }),
+    )
+    .needs(Needs::FileInRepository),
+    git(
+        "Show this change",
+        "diff hunk preview",
+        Run::Do(Action::PreviewHunk),
+    )
+    .needs(Needs::FileInRepository),
+    git(
+        "Next change",
+        "hunk go to",
+        Run::Do(Action::NextHunk { forward: true }),
+    )
+    .needs(Needs::TextInRepository),
+    git(
+        "Previous change",
+        "hunk go to",
+        Run::Do(Action::NextHunk { forward: false }),
+    )
+    .needs(Needs::TextInRepository),
+    git(
         "Resolve conflicts…",
         "merge",
         Run::Do(Action::OpenConflicts),
@@ -222,6 +287,12 @@ pub static ENTRIES: &[Entry] = &[
     )
     .needs(Needs::FileInRepository)
     .asks("Drop this file's changes?"),
+    git(
+        "Roll back this change",
+        "revert reset hunk",
+        Run::Do(Action::RollBack { whole_file: false }),
+    )
+    .needs(Needs::FileInRepository),
     git(
         "Force Push",
         "overwrite",
@@ -251,6 +322,27 @@ pub static ENTRIES: &[Entry] = &[
     ),
     entry(
         "File",
+        "Switch tab…",
+        "open files buffers",
+        Run::Do(Action::OpenTabSwitcher),
+    ),
+    entry(
+        "File",
+        "Previous file",
+        "alternate last back",
+        Run::Do(Action::AlternateFile),
+    ),
+    entry("File", "Save and close tab", "write", Run::SaveAndClose),
+    entry(
+        "File",
+        "Close tab without saving",
+        "discard",
+        Run::Do(Action::Command(ExCommand::CloseTab { force: true })),
+    )
+    .elsewhere(":bd!")
+    .asks("Drop this tab's unsaved changes?"),
+    entry(
+        "File",
         "Close tab",
         "",
         Run::Do(Action::Command(ExCommand::CloseTab { force: false })),
@@ -273,6 +365,83 @@ pub static ENTRIES: &[Entry] = &[
     .needs(Needs::File)
     .elsewhere(":e"),
     entry(
+        "File",
+        "Copy full path",
+        "absolute",
+        Run::Copy(PathPart::Full),
+    )
+    .needs(Needs::File),
+    entry(
+        "File",
+        "Copy relative path",
+        "project",
+        Run::Copy(PathPart::Relative),
+    )
+    .needs(Needs::File),
+    entry("File", "Copy file name", "", Run::Copy(PathPart::Name)).needs(Needs::File),
+    entry(
+        "File",
+        "Copy path and line",
+        "number position",
+        Run::Copy(PathPart::WithLine),
+    )
+    .needs(Needs::File),
+    entry(
+        "File",
+        "Reveal in the tree",
+        "show locate project sidebar",
+        Run::RevealFile,
+    )
+    .needs(Needs::FileInProject),
+    entry("File", "Rename this file…", "move", Run::RenameFile).needs(Needs::FileInProject),
+    entry("File", "Delete this file…", "remove", Run::DeleteFile).needs(Needs::FileInProject),
+    text("Edit", "Undo edit", "", Run::Do(Action::Undo)),
+    text("Edit", "Redo edit", "", Run::Do(Action::Redo)),
+    text(
+        "Edit",
+        "Toggle comment",
+        "uncomment line selection",
+        Run::ToggleComment,
+    )
+    .elsewhere("gcc"),
+    text(
+        "Edit",
+        "Trim trailing spaces",
+        "whitespace strip",
+        Run::Do(Action::TrimTrailingSpaces),
+    ),
+    text(
+        "Edit",
+        "Change language…",
+        "syntax highlighting filetype colours colors",
+        Run::ChooseLanguage,
+    ),
+    text("Go to", "Go back", "jump older", Run::Do(Action::JumpBack)),
+    text(
+        "Go to",
+        "Go forward",
+        "jump newer",
+        Run::Do(Action::JumpForward),
+    ),
+    text(
+        "Go to",
+        "Last edit",
+        "change jump",
+        Run::Do(Action::ChangeListJump { older: true }),
+    ),
+    text(
+        "Go to",
+        "Open link under the cursor",
+        "url web browser",
+        Run::Do(Action::OpenUrlUnderCursor),
+    ),
+    text(
+        "Go to",
+        "Open file under the cursor",
+        "path",
+        Run::Do(Action::OpenFileUnderCursor),
+    ),
+    entry(
         "Search",
         "Find in files…",
         "grep text",
@@ -289,6 +458,24 @@ pub static ENTRIES: &[Entry] = &[
         "Find the word under the cursor",
         "search selection files",
         Run::Do(Action::SearchWordInFiles),
+    ),
+    entry(
+        "Search",
+        "Search in this file…",
+        "find lines",
+        Run::Do(Action::SearchFileLines),
+    ),
+    entry(
+        "Search",
+        "Command history…",
+        "earlier again",
+        Run::Do(Action::OpenCommandHistory),
+    ),
+    entry(
+        "Search",
+        "Clear search highlight",
+        "matches noh",
+        Run::Do(Action::ClearSearchHighlight),
     ),
     entry(
         "Search",
@@ -323,6 +510,12 @@ pub static ENTRIES: &[Entry] = &[
     ),
     entry(
         "View",
+        "Close this window",
+        "split",
+        Run::Do(Action::CloseWindow),
+    ),
+    entry(
+        "View",
         "Close other windows",
         "splits only",
         Run::Do(Action::OnlyWindow),
@@ -335,6 +528,24 @@ pub static ENTRIES: &[Entry] = &[
     ),
     entry(
         "View",
+        "Widest window",
+        "maximize split",
+        Run::Do(Action::MaximizeWindow { vertical: true }),
+    ),
+    entry(
+        "View",
+        "Tallest window",
+        "maximize split",
+        Run::Do(Action::MaximizeWindow { vertical: false }),
+    ),
+    entry(
+        "View",
+        "Swap windows",
+        "exchange splits",
+        Run::Do(Action::ExchangeWindow),
+    ),
+    entry(
+        "View",
         "Fold all",
         "collapse close",
         Run::Do(Action::Fold(FoldCommand::CloseAll)),
@@ -344,6 +555,12 @@ pub static ENTRIES: &[Entry] = &[
         "Unfold all",
         "expand open",
         Run::Do(Action::Fold(FoldCommand::OpenAll)),
+    ),
+    text(
+        "View",
+        "Fold or unfold here",
+        "collapse expand toggle",
+        Run::Do(Action::Fold(FoldCommand::Toggle)),
     ),
     entry(
         "Help",

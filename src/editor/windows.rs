@@ -157,7 +157,7 @@ impl Editor {
         for doc in documents.filter(|doc| doc.buffer.path() == Some(from)) {
             let mut buffer = std::mem::take(&mut doc.buffer);
             buffer.set_path(to.to_path_buf());
-            *doc = Document::new(buffer).0;
+            doc.replace_buffer(buffer);
         }
     }
 
@@ -231,7 +231,7 @@ impl Editor {
                 fresh.keep_undo_in(folder);
             }
             if fresh.text() != doc.buffer.text() {
-                *doc = Document::new(fresh).0;
+                doc.replace_buffer(fresh);
                 read_again.push(id);
             } else {
                 doc.buffer.take_ending_of(fresh);

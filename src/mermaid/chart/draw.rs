@@ -3,6 +3,7 @@
 use super::arrange::{Scene, Way, arrange};
 use super::{Group, Line, Link, Plan, Target};
 use crate::mermaid::geometry::{Point, Rect, Size};
+use crate::mermaid::label::Label;
 use crate::mermaid::svg::{Colors, Head, Style, Svg};
 use crate::mermaid::{Drawing, Error};
 
@@ -14,8 +15,10 @@ pub fn draw(plan: &Plan, colors: &Colors) -> Result<Drawing, Error> {
     for &(group, rect) in &scene.groups {
         draw_group(&mut svg, &plan.groups[group], rect, colors);
     }
+    let mut bounds = Rect::new(0.0, 0.0, scene.size.width, scene.size.height);
     for (link, way) in &scene.links {
-        draw_line(&mut svg, plan, &plan.links[*link], way, &scene, colors);
+        let texts = draw_line(&mut svg, plan, &plan.links[*link], way, &scene, colors);
+        bounds = texts.into_iter().flatten().fold(bounds, Rect::with);
     }
     for &(group, rect) in &scene.groups {
         draw_title(&mut svg, &plan.groups[group], rect, colors);
@@ -26,17 +29,23 @@ pub fn draw(plan: &Plan, colors: &Colors) -> Result<Drawing, Error> {
     for &(node, rect) in &scene.nodes {
         plan.nodes[node].draw(&mut svg, rect, colors);
     }
-    let bounds = Rect::new(0.0, 0.0, scene.size.width, scene.size.height);
     Ok(svg.finish(bounds, colors))
 }
 
 fn draw_group(svg: &mut Svg, group: &Group, rect: Rect, colors: &Colors) {
-    let style = Style::filled(colors.group, colors.group_line).with(&group.style);
+    let mut base = Style::filled(colors.group, colors.group_line);
+    if group.is_part {
+        base = base.dashed("5 4");
+    }
+    let style = base.with(&group.style);
     svg.rect(rect, 4.0, &style);
 }
 
 /// A group's title, over the lines that go in through it.
 fn draw_title(svg: &mut Svg, group: &Group, rect: Rect, colors: &Colors) {
+    if group.title.is_empty() {
+        return;
+    }
     let at = Point::new(
         rect.center().x,
         rect.y + 8.0 + group.title.size.height / 2.0,
@@ -49,9 +58,17 @@ fn draw_title(svg: &mut Svg, group: &Group, rect: Rect, colors: &Colors) {
     svg.label(&group.title, at, &group.style.text_color(colors));
 }
 
-fn draw_line(svg: &mut Svg, plan: &Plan, link: &Link, way: &Way, scene: &Scene, colors: &Colors) {
+/// Draws a link with the texts at its ends, and gives the room those take.
+fn draw_line(
+    svg: &mut Svg,
+    plan: &Plan,
+    link: &Link,
+    way: &Way,
+    scene: &Scene,
+    colors: &Colors,
+) -> [Option<Rect>; 2] {
     if link.line == Line::Hidden {
-        return;
+        return [None; 2];
     }
     let mut points = way.points.clone();
     leave(&mut points, &border(plan, scene, link.from));
@@ -59,7 +76,7 @@ fn draw_line(svg: &mut Svg, plan: &Plan, link: &Link, way: &Way, scene: &Scene, 
     leave(&mut points, &border(plan, scene, link.to));
     points.reverse();
     if points.len() < 2 {
-        return;
+        return [None; 2];
     }
     let base = match link.line {
         Line::Thick => Style::line(colors.line, 3.0),
@@ -71,6 +88,10 @@ fn draw_line(svg: &mut Svg, plan: &Plan, link: &Link, way: &Way, scene: &Scene, 
         ..base.with(&link.style)
     };
     let color = style.stroke.clone().unwrap_or_default();
+    let end_text = draw_end_text(svg, &link.end_label, &points, colors);
+    points.reverse();
+    let start_text = draw_end_text(svg, &link.start_label, &points, colors);
+    points.reverse();
     let (first, last) = (points[0], points[points.len() - 1]);
     let end_from = shortened(&mut points, link.end);
     points.reverse();
@@ -79,6 +100,39 @@ fn draw_line(svg: &mut Svg, plan: &Plan, link: &Link, way: &Way, scene: &Scene, 
     svg.polyline(&points, &style);
     svg.head(link.start, start_from, first, &color);
     svg.head(link.end, end_from, last, &color);
+    [start_text, end_text]
+}
+
+/// A text beside the end of a line, past its head. Gives the room it takes.
+fn draw_end_text(svg: &mut Svg, text: &Label, points: &[Point], colors: &Colors) -> Option<Rect> {
+    /// From the end of the line to the middle of the text, and from the line to the text.
+    const ALONG: f32 = 20.0;
+    const BESIDE: f32 = 6.0;
+    if text.is_empty() {
+        return None;
+    }
+    let mut left = ALONG;
+    for step in points.windows(2).rev() {
+        let (b, a) = (step[0], step[1]);
+        let (dx, dy) = (b.x - a.x, b.y - a.y);
+        let length = dx.hypot(dy).max(0.01);
+        if left > length {
+            left -= length;
+            continue;
+        }
+        let (dx, dy) = (dx / length, dy / length);
+        let out = BESIDE + dy.abs() * text.size.width / 2.0 + dx.abs() * text.size.height / 2.0;
+        // to the right of a line that runs down, and above one that runs sideways
+        let (nx, ny) = if dy.abs() > dx.abs() {
+            (dy.abs(), -dx * dy.signum())
+        } else {
+            (dy * dx.signum(), -dx.abs())
+        };
+        let at = a.moved(dx * left + nx * out, dy * left + ny * out);
+        svg.label(text, at, &colors.text.to_string());
+        return Some(Rect::around(at, text.size));
+    }
+    None
 }
 
 fn draw_text(svg: &mut Svg, link: &Link, way: &Way, colors: &Colors) {
@@ -172,12 +226,7 @@ fn crossing(from: Point, to: Point, corners: &[Point]) -> Option<Point> {
 /// Cuts the end of a line back to where its head begins, and gives the place that head points
 /// from.
 fn shortened(points: &mut Vec<Point>, head: Head) -> Point {
-    let back = match head {
-        Head::Arrow => 7.0,
-        Head::Circle => 9.0,
-        _ => 0.0,
-    };
-    let mut left = back;
+    let mut left = head.room();
     while points.len() > 2 {
         let (a, b) = (points[points.len() - 2], points[points.len() - 1]);
         let length = (b.x - a.x).hypot(b.y - a.y);

@@ -25,6 +25,7 @@ pub struct Run {
     pub text: String,
     pub bold: bool,
     pub italic: bool,
+    pub underline: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -51,14 +52,93 @@ impl Label {
         while lines.last().is_some_and(Vec::is_empty) {
             lines.pop();
         }
+        Self::of(lines)
+    }
+
+    /// `text` as it is, on one line.
+    pub fn plain(text: &str) -> Self {
+        let run = Run {
+            text: text.to_string(),
+            ..Run::default()
+        };
+        Self::of(if text.is_empty() {
+            vec![]
+        } else {
+            vec![vec![run]]
+        })
+    }
+
+    fn of(lines: Vec<Vec<Run>>) -> Self {
         let width = lines.iter().map(|line| width_of(line)).fold(0.0, f32::max);
         let size = Size::new(width, lines.len() as f32 * LINE_HEIGHT);
         Self { lines, size }
     }
 
+    /// With all of its words changed by `look`.
+    pub fn in_look(mut self, look: impl Fn(&mut Run)) -> Self {
+        self.lines.iter_mut().flatten().for_each(look);
+        Self::of(self.lines)
+    }
+
+    pub fn bold(self) -> Self {
+        self.in_look(|run| run.bold = true)
+    }
+
+    /// `self` with the lines of `below` under its own.
+    pub fn over(mut self, below: Self) -> Self {
+        self.lines.extend(below.lines);
+        self.size.width = self.size.width.max(below.size.width);
+        self.size.height = self.lines.len() as f32 * LINE_HEIGHT;
+        self
+    }
+
     pub fn is_empty(&self) -> bool {
         self.lines.is_empty()
     }
+}
+
+/// `text` with the types Mermaid writes `List~int~` as `List<int>`. Tildes that are no pairs stay
+/// as they are.
+pub fn generics(text: &str) -> String {
+    let mut signs: Vec<char> = text.chars().collect();
+    // the tildes before a type that has not ended
+    let mut open = Vec::new();
+    for (index, (at, c)) in text.char_indices().enumerate() {
+        match c {
+            '~' if opens(&text[at..]) => open.push(index),
+            '~' => {
+                if let Some(start) = open.pop() {
+                    (signs[start], signs[index]) = ('<', '>');
+                }
+            }
+            '\n' => open.clear(),
+            _ => {}
+        }
+    }
+    signs.into_iter().collect()
+}
+
+/// Whether the tilde `text` starts with is before a type, and not after one.
+fn opens(text: &str) -> bool {
+    let next = text[1..].chars().next();
+    next.is_some_and(|c| c.is_alphanumeric() || matches!(c, '_' | '[' | '(' | '?'))
+}
+
+/// Where the type between tildes that `text` starts with ends.
+pub fn generics_end(text: &str) -> Option<usize> {
+    let mut depth = 0;
+    for (at, c) in text.char_indices() {
+        match c {
+            '~' if opens(&text[at..]) => depth += 1,
+            '~' if depth > 0 => depth -= 1,
+            '\n' | ';' => return None,
+            _ => {}
+        }
+        if depth == 0 {
+            return (at > 0).then_some(at + 1);
+        }
+    }
+    None
 }
 
 /// The room `text` takes on one line.
@@ -135,8 +215,13 @@ fn runs_of(line: &str, is_markdown: bool, look: &mut Run) -> Vec<Run> {
         }),
     };
     let mut rest = line;
+    let mut before = ' ';
     while let Some(c) = rest.chars().next() {
         let mut taken = c.len_utf8();
+        // `one_two` has no emphasis in it
+        let after = rest.trim_start_matches('_').chars().next();
+        let is_in_word =
+            c == '_' && before.is_alphanumeric() && after.is_some_and(char::is_alphanumeric);
         if let Some((tag, length)) = html_tag(rest).filter(|(tag, _)| is_known(tag)) {
             match tag {
                 "b" | "strong" => look.bold = true,
@@ -149,6 +234,9 @@ fn runs_of(line: &str, is_markdown: bool, look: &mut Run) -> Vec<Run> {
         } else if let Some((entity, length)) = entity(rest) {
             push(entity, look);
             taken = length;
+        } else if is_in_word {
+            taken = rest.len() - rest.trim_start_matches('_').len();
+            rest[..taken].chars().for_each(|c| push(c, look));
         } else if is_markdown && (rest.starts_with("**") || rest.starts_with("__")) {
             look.bold = !look.bold;
             taken = 2;
@@ -157,6 +245,7 @@ fn runs_of(line: &str, is_markdown: bool, look: &mut Run) -> Vec<Run> {
         } else {
             push(c, look);
         }
+        before = rest[..taken].chars().next_back().unwrap_or(' ');
         rest = &rest[taken..];
     }
     runs

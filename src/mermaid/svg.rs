@@ -40,6 +40,8 @@ pub struct Colors {
     pub group_line: Rgb,
     pub note: Rgb,
     pub note_line: Rgb,
+    /// For things that are told apart by colour alone: slices, branches.
+    pub series: [Rgb; 8],
 }
 
 /// How a shape is painted: the theme's colours with what the diagram asks for over them.
@@ -51,6 +53,8 @@ pub struct Style {
     pub width: Option<String>,
     pub dash: Option<String>,
     pub opacity: Option<String>,
+    pub bold: bool,
+    pub italic: bool,
 }
 
 impl Style {
@@ -75,6 +79,15 @@ impl Style {
                 continue;
             }
             let slot = match name.trim() {
+                "font-weight" => {
+                    let weight: Result<u32, _> = value.parse();
+                    style.bold = value == "bold" || weight.is_ok_and(|weight| weight >= 600);
+                    continue;
+                }
+                "font-style" => {
+                    style.italic = value == "italic" || value == "oblique";
+                    continue;
+                }
                 "fill" | "background" | "background-color" => &mut style.fill,
                 "stroke" | "border-color" => &mut style.stroke,
                 "color" => &mut style.color,
@@ -106,7 +119,20 @@ impl Style {
             width: pick(&over.width, self.width),
             dash: pick(&over.dash, self.dash),
             opacity: pick(&over.opacity, self.opacity),
+            bold: self.bold || over.bold,
+            italic: self.italic || over.italic,
         }
+    }
+
+    /// `label` in the letters it asks for.
+    pub fn dress(&self, label: Label) -> Label {
+        if !self.bold && !self.italic {
+            return label;
+        }
+        label.in_look(|run| {
+            run.bold |= self.bold;
+            run.italic |= self.italic;
+        })
     }
 
     pub fn filled(fill: Rgb, stroke: Rgb) -> Self {
@@ -202,6 +228,7 @@ pub fn is_named_color(word: &str) -> bool {
 
 /// Black or white, whichever can be read on `fill`; `None` for a colour yked can't read.
 pub fn readable_on(fill: &str) -> Option<String> {
+    let fill = &*fill.to_ascii_lowercase();
     let rgb: Vec<f32> = if let Some(hex) = fill.strip_prefix('#') {
         let digits: Vec<f32> = hex
             .chars()
@@ -261,10 +288,37 @@ pub enum Head {
     Open,
     Cross,
     Circle,
+    /// An empty circle: an interface.
+    Ring,
     /// Half an arrowhead, on the left of the way the line goes when true.
     Half(bool),
     /// One stroke of an open one, on the left of the way the line goes when true.
     Stick(bool),
+    /// UML's: an empty triangle, and a diamond that is filled or empty.
+    Triangle,
+    Diamond(bool),
+    /// A crow's foot: how few and how many of something there are.
+    Count {
+        is_optional: bool,
+        is_many: bool,
+    },
+}
+
+impl Head {
+    /// How far from its tip its line stops.
+    pub fn room(self) -> f32 {
+        match self {
+            Self::Arrow => 7.0,
+            Self::Circle => 9.0,
+            Self::Ring => 12.0,
+            Self::Triangle => 15.0,
+            Self::Diamond(_) => 18.0,
+            Self::Count {
+                is_optional: true, ..
+            } => 23.0,
+            _ => 0.0,
+        }
+    }
 }
 
 /// How text stands on its place.
@@ -344,6 +398,15 @@ impl Svg {
         self.body.push_str(&other.body);
     }
 
+    /// What `other` holds, turned around `at` by so many degrees.
+    pub fn turned(&mut self, other: Self, at: Point, degrees: f32) {
+        let _ = write!(
+            self.body,
+            r#"<g transform="rotate({degrees} {:.1} {:.1})">{}</g>"#,
+            at.x, at.y, other.body
+        );
+    }
+
     /// The end of a line at `tip`, which comes from `from`, in `color`.
     pub fn head(&mut self, head: Head, from: Point, tip: Point, color: &str) {
         let (dx, dy) = (tip.x - from.x, tip.y - from.y);
@@ -380,6 +443,37 @@ impl Svg {
                 let (a, b) = (at(10.0, 4.5), at(1.0, -4.5));
                 let (c, d) = (at(10.0, -4.5), at(1.0, 4.5));
                 (format!("M{a}L{b}M{c}L{d}"), stroke)
+            }
+            Head::Triangle => (
+                format!("M0 0L{}L{}Z", at(15.0, 8.0), at(15.0, -8.0)),
+                stroke,
+            ),
+            Head::Diamond(is_filled) => {
+                let (left, right) = (at(9.0, 5.0), at(9.0, -5.0));
+                let path = format!("M0 0L{left}L{}L{right}Z", at(18.0, 0.0));
+                (path, if is_filled { solid } else { stroke })
+            }
+            Head::Count {
+                is_optional,
+                is_many,
+            } => {
+                let bar = |back: f32| format!("M{}L{}", at(back, 6.0), at(back, -6.0));
+                let mut path = if is_many {
+                    format!("M{}L{}L{}", at(0.0, 6.0), at(12.0, 0.0), at(0.0, -6.0))
+                } else {
+                    bar(8.0)
+                };
+                if is_optional {
+                    let (near, far) = (at(13.0, 0.0), at(23.0, 0.0));
+                    path += &format!("M0 0L{near}A5 5 0 1 0 {far}A5 5 0 1 0 {near}");
+                } else {
+                    path += &bar(if is_many { 16.0 } else { 13.0 });
+                }
+                (path, stroke)
+            }
+            Head::Ring => {
+                let (near, far) = (at(0.0, 0.0), at(12.0, 0.0));
+                (format!("M{near}A6 6 0 1 0 {far}A6 6 0 1 0 {near}Z"), stroke)
             }
             Head::Circle => {
                 let (near, far) = (at(0.0, 0.0), at(9.0, 0.0));
@@ -433,6 +527,9 @@ impl Svg {
                 if run.italic {
                     look += r#" font-style="italic""#;
                 }
+                if run.underline {
+                    look += r#" text-decoration="underline""#;
+                }
                 if has_fonts {
                     // a place of its own is what makes it a piece of its own
                     let _ = write!(look, r#" x="{x:.1}" text-anchor="start""#);
@@ -470,12 +567,9 @@ impl Svg {
 
 /// `drawing` under its title.
 pub fn titled(drawing: Drawing, title: &str, colors: &Colors) -> Drawing {
-    let mut label = Label::new(title, drawing.width.max(WRAP_WIDTH));
-    for run in label.lines.iter_mut().flatten() {
-        run.bold = true;
-    }
+    let label = Label::new(title, drawing.width.max(WRAP_WIDTH)).bold();
     let above = label.size.height + MARGIN;
-    let width = drawing.width.max(label.size.width * 1.1 + 2.0 * MARGIN);
+    let width = drawing.width.max(label.size.width + 2.0 * MARGIN);
     let mut svg = Svg::default();
     let at = Point::new(width / 2.0, MARGIN);
     svg.text(&label, at, Align::Middle, &colors.text.to_string());

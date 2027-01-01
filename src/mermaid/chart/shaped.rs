@@ -10,8 +10,44 @@ use crate::mermaid::svg::{Colors, Style, Svg};
 pub struct Shaped {
     pub label: Label,
     pub shape: &'static Shape,
+    pub ground: Ground,
     pub style: Style,
     pub group: Option<usize>,
+}
+
+/// Which of the theme's colours something is painted in.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Ground {
+    #[default]
+    Node,
+    Note,
+}
+
+impl Ground {
+    fn style(self, colors: &Colors) -> Style {
+        match self {
+            Self::Node => Style::filled(colors.node, colors.node_line),
+            Self::Note => Style::filled(colors.note, colors.note_line),
+        }
+    }
+}
+
+impl Shaped {
+    pub fn new(
+        label: Label,
+        shape: &'static Shape,
+        ground: Ground,
+        style: Style,
+        group: Option<usize>,
+    ) -> Self {
+        Self {
+            label: style.dress(label),
+            shape,
+            ground,
+            style,
+            group,
+        }
+    }
 }
 
 impl Figure for Shaped {
@@ -25,7 +61,7 @@ impl Figure for Shaped {
 
     fn draw(&self, svg: &mut Svg, rect: Rect, colors: &Colors) {
         let outline = self.shape.outline(Size::new(rect.width, rect.height));
-        let style = Style::filled(colors.node, colors.node_line).with(&self.style);
+        let style = self.ground.style(colors).with(&self.style);
         let line = Style {
             fill: Some("none".to_string()),
             ..style.clone()

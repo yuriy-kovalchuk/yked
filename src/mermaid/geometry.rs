@@ -70,6 +70,16 @@ impl Rect {
         )
     }
 
+    /// The smallest rectangle around both.
+    pub fn with(self, other: Self) -> Self {
+        let (left, top) = (self.x.min(other.x), self.y.min(other.y));
+        let corner = Point::new(
+            self.right().max(other.right()),
+            self.bottom().max(other.bottom()),
+        );
+        Self::between(Point::new(left, top), corner)
+    }
+
     pub fn right(self) -> f32 {
         self.x + self.width
     }

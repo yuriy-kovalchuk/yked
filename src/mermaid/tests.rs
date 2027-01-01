@@ -1,5 +1,10 @@
 use super::*;
 
+/// Draws at the start of 1970.
+fn draw(text: &str, colors: &Colors) -> Result<Drawing, Error> {
+    super::draw(text, colors, 0)
+}
+
 const COLORS: Colors = {
     let (dark, light) = (Rgb(30, 31, 34), Rgb(220, 221, 225));
     Colors {
@@ -12,6 +17,7 @@ const COLORS: Colors = {
         group_line: light,
         note: dark,
         note_line: light,
+        series: [light; 8],
     }
 };
 
@@ -23,11 +29,55 @@ const SEQUENCE: &str = "sequenceDiagram\nautonumber\nactor A as Ann\ncreate part
     A->>+B: hi<br/>there\nalt good\nB-->>-A: ok\nelse bad\nNote over A,B: #9829;\nend\n\
     rect rgb(1, 2, 3)\nA-)A: self\nend\ndestroy B\nA-xB: bye";
 
+const CLASS: &str = "classDiagram\ndirection LR\nnamespace A.B[\"The b\"] {\nclass Duck~T~:::hot {\n\
+    <<interface>>\n+List~int~ eggs$\n#swim(int far)* bool\n}\n}\nAnimal <|-- Duck : is a\n\
+    Animal \"1\" *--o \"0..*\" Egg\nbar ()-- Duck\nnote for Duck \"can<br>fly\"\nclassDef hot fill:#f96\n\
+    Duck --> Duck : self";
+const STATE: &str = "stateDiagram-v2\n[*] --> s1\nstate \"Long one\" as s1\ns1 --> Both : go %% why\n\
+    state Both {\na --> b\n--\n[*] --> c\nc --> [*]\n}\nstate pick <<choice>>\nBoth --> pick\n\
+    state f <<fork>>\npick --> f: n > 0\nf --> [*]\nnote right of s1\nlook\nhere\nend note\n\
+    Both --> Both\nBoth --> a\nclass s1 hot\nclassDef hot font-style:italic";
+const ENTITY: &str = "erDiagram\nsubgraph shop [The shop]\nCUSTOMER[Client] ||--o{ ORDER : places\nend\n\
+    ORDER {\nstring id PK, FK \"the key\"\nlist~int~ items\n}\n\"Line item\":::hot many(1) optionally to 1 ORDER : in\n\
+    shop ||--|| ORDER : has\nORDER ||--o| ORDER : copies\nclassDef hot fill:#f96";
+const GANTT: &str = "gantt\ntitle Plan\ndateFormat YYYY-MM-DD\naxisFormat %d %b\nexcludes weekends\n\
+    tickInterval 1week\nsection One\nBuild : crit, active, b, 2024-01-04, 5d\nShip : milestone, s, after b, 0d\n\
+    section Two\nTest : done, until s\nFreeze : vert, 2024-01-08, 1d\ntodayMarker stroke:#0f0";
+const GIT: &str = "gitGraph TB:\ncommit id: \"first\" tag: \"v1\"\nbranch dev order: 2\ncommit type: REVERSE\n\
+    commit id:\"x\" type:HIGHLIGHT\ncheckout main\nmerge dev tag: \"v2\"\ncherry-pick id:\"x\"";
+const MINDMAP: &str = "mindmap\n  root((Middle))\n    a[One]\n      b))Bang((\n    ::icon(fa fa-book)\n\
+    \x20   c[\"`two **lines**\nhere`\"]\n    d{{Six}}\n    Plain";
+const PIE: &str = "pie showData\ntitle Pets\n\"Dogs\" : 386\n\"Cats\" : 85.5\n\"None\" : 0";
+
 #[test]
 fn a_drawing_is_well_formed_and_has_its_words() {
     for (text, words) in [
         (FLOWCHART, &["Ship it", "Start", "Group", "yes"][..]),
         (SEQUENCE, &["Ann", "there", "[good]", "self", "bye"]),
+        (
+            CLASS,
+            &[
+                "A",
+                "The b",
+                "«interface»",
+                "+List<int> eggs",
+                "0..*",
+                "fly",
+                "bar",
+            ],
+        ),
+        (STATE, &["Long one", "go", "Both", "n > 0", "here", "c"]),
+        (
+            ENTITY,
+            &["The shop", "Client", "PK, FK", "the key", "list<int>"],
+        ),
+        (
+            GANTT,
+            &["Plan", "Build", "Ship", "Test", "Freeze", "07 Jan"],
+        ),
+        (GIT, &["main", "dev", "first", "v2", "cherry-pick: x"]),
+        (MINDMAP, &["Middle", "Bang", "lines", "Six", "Plain"]),
+        (PIE, &["Pets", "Dogs [386]", "82%"]),
     ] {
         let drawing = draw(text, &COLORS).unwrap();
         assert!(drawing.width > 50.0 && drawing.height > 50.0);
@@ -46,7 +96,7 @@ fn a_drawing_is_well_formed_and_has_its_words() {
 
 #[test]
 fn a_type_that_is_not_drawn_says_so() {
-    for text in ["", "pie\n\"a\": 1", "nonsense"] {
+    for text in ["", "timeline\n2002 : a", "nonsense"] {
         assert_eq!(draw(text, &COLORS), Err(Error::Unsupported), "{text}");
     }
 }
@@ -54,7 +104,9 @@ fn a_type_that_is_not_drawn_says_so() {
 #[test]
 fn nothing_typed_halfway_breaks_it() {
     // as it is while somebody types, and with any one char missing
-    for text in [FLOWCHART, SEQUENCE] {
+    for text in [
+        FLOWCHART, SEQUENCE, CLASS, STATE, ENTITY, GANTT, GIT, MINDMAP, PIE,
+    ] {
         for (at, c) in text.char_indices() {
             let _ = draw(&text[..at], &COLORS);
             let without = format!("{}{}", &text[..at], &text[at + c.len_utf8()..]);
@@ -387,4 +439,162 @@ fn names_of_characters_and_dots_at_the_end_are_kept() {
         let wait = words(&svg(&format!("flowchart TD\nA {link} B")));
         assert!(wait.contains(&"Wait...".to_string()), "{link}: {wait:?}");
     }
+}
+
+#[test]
+fn a_state_that_holds_others_can_lead_to_itself() {
+    let heads = |text: &str| svg(text).matches(r#"stroke-width="1.5""#).count();
+    let inner = "stateDiagram\nstate X {\na --> b\n}";
+    assert_eq!(
+        heads(&format!("{inner}\nX --> X : again")),
+        heads(inner) + 1
+    );
+}
+
+#[test]
+fn a_gantt_axis_writes_no_date_twice() {
+    let drawn = svg("gantt\naxisFormat %Y-%m-%d\na : 2024-01-01, 20h");
+    assert_eq!(drawn.matches("2024-01-01").count(), 1);
+    // and a long one has more than one
+    let drawn = svg("gantt\ndateFormat YYYY\naxisFormat %Y\na : 0001, 9999");
+    assert!(
+        drawn.contains(">2000<") && drawn.contains(">8000<"),
+        "{drawn}"
+    );
+}
+
+#[test]
+fn no_text_takes_long_to_read() {
+    let many = |text: &str, times: usize| text.repeat(times);
+    let slow = [
+        format!(
+            "flowchart TD\nA\nclass {}A {}x",
+            many("A,", 3000),
+            many("x,", 3000)
+        ),
+        format!("classDiagram\nclass A {{\n+{}\n}}", many("~a", 24_000)),
+        format!("stateDiagram-v2\n{}", many("A:x\n", 12_000)),
+        format!("stateDiagram-v2\n{}", many("A;", 24_000)),
+        format!("classDiagram\n{}", many("A;", 24_000)),
+        format!("erDiagram\n{}", many("A;", 24_000)),
+        format!(
+            "%%{{init: {{{}{}}}%%\nflowchart TD\nA",
+            many("{", 24_000),
+            many("x:1,", 6000)
+        ),
+        format!("%%{{init:\n{}", many("x\n", 24_000)),
+        format!(
+            "gantt\ndateFormat {}\nexcludes {}\nA:1d",
+            many("[]", 12_000),
+            many("x ", 12_000)
+        ),
+        format!("gantt\n{}", many("a:1d\n", 9000)),
+        format!("gantt\nA:{}1d", many("done,", 9000)),
+    ];
+    let mut late = Vec::new();
+    for text in &slow {
+        let start = std::time::Instant::now();
+        // whether it is drawn or too large does not matter here
+        let _ = draw(text, &COLORS);
+        let took = start.elapsed();
+        if took.as_millis() > 600 {
+            late.push(format!(
+                "{took:?}: {}",
+                text.chars().take(40).collect::<String>()
+            ));
+        }
+    }
+    assert!(late.is_empty(), "{late:#?}");
+}
+
+#[test]
+fn a_name_that_starts_like_a_description_is_a_name() {
+    let drawn = svg("classDiagram\naccTitleManager --> Account\naccTitle: not shown");
+    assert!(drawn.contains("accTitleManager") && !drawn.contains("not shown"));
+    let drawn = svg("erDiagram\naccDescription {\nstring name\n}\naccDescr {\nnot shown\n}\nB");
+    assert!(drawn.contains("accDescription") && !drawn.contains("not shown"));
+}
+
+#[test]
+fn an_underscore_in_a_name_is_shown() {
+    let drawn = svg("erDiagram\nUSER_ACCOUNT ||--o{ _id : owns\n\"an *old* one_two\"");
+    for name in ["USER_ACCOUNT", "_id", "one_two"] {
+        assert!(drawn.contains(name), "{name} in {drawn}");
+    }
+}
+
+#[test]
+fn compact_namespaces_are_side_by_side_under_their_full_names() {
+    let text = "---\nconfig:\n  class:\n    hierarchicalNamespaces: false\n---\nclassDiagram\n\
+                namespace Company {\nclass CEO\nnamespace Engineering {\nclass Developer\n}\n}";
+    assert!(svg(text).contains("Company.Engineering"));
+}
+
+#[test]
+fn a_long_count_at_the_end_of_a_line_is_inside_the_drawing() {
+    let width = |text: &str| draw(text, &COLORS).unwrap().width;
+    let plain = width("classDiagram\nA --> B");
+    assert!(width("classDiagram\nA \"1000000000\" --> B") > plain + 40.0);
+}
+
+#[test]
+fn a_comment_after_the_line_between_parts_leaves_them_apart() {
+    let parts = |line: &str| {
+        svg(&format!(
+            "stateDiagram-v2\nstate X {{\n[*] --> A\n{line}\n[*] --> B\n}}"
+        ))
+    };
+    assert_eq!(parts("-- %% another"), parts("--"));
+}
+
+#[test]
+fn a_note_ends_only_on_a_line_that_says_so() {
+    let drawn =
+        svg("stateDiagram-v2\nnote right of A\nPlease send notes tomorrow.\nend note\nA --> B");
+    assert!(drawn.contains("tomorrow."), "{drawn}");
+}
+
+#[test]
+fn a_colour_is_the_same_in_capitals() {
+    let text = |fill: &str| svg(&format!("flowchart TD\nA[Important]\nstyle A fill:{fill}"));
+    assert_eq!(text("Black").replace("Black", "black"), text("black"));
+}
+
+#[test]
+fn large_slices_are_kept_and_shared() {
+    let drawn = svg("pie showData\n\"A\" : 16777217\n\"B\" : 16777216");
+    assert!(drawn.contains("[16777217]"), "{drawn}");
+    let huge = "9".repeat(308);
+    let drawn = svg(&format!("pie\n\"A\" : {huge}\n\"B\" : {huge}"));
+    assert_eq!(drawn.matches("50%").count(), 2);
+}
+
+#[test]
+fn shares_stand_as_near_the_middle_as_the_text_asks() {
+    let text = |at: &str| {
+        svg(&format!(
+            "---\nconfig:\n  pie:\n    textPosition: {at}\n---\npie\n\"A\" : 1\n\"B\" : 1"
+        ))
+    };
+    assert_ne!(text("0.25"), text("0.5"));
+}
+
+#[test]
+fn milestones_of_one_moment_have_rows_of_their_own() {
+    let height = |mode: &str| {
+        let text = format!(
+            "---\ndisplayMode: {mode}\n---\ngantt\nA : milestone, 2024-01-01, 0d\n\
+             B : milestone, 2024-01-01, 0d"
+        );
+        draw(&text, &COLORS).unwrap().height
+    };
+    assert_eq!(height("compact"), height("wide"));
+}
+
+#[test]
+fn tags_side_by_side_do_not_meet() {
+    let tag = "W".repeat(20);
+    let text = format!("gitGraph\ncommit id:\"A\" tag:\"{tag}\"\ncommit id:\"B\" tag:\"{tag}\"");
+    let wide = label::text_width(&tag, false);
+    assert!(draw(&text, &COLORS).unwrap().width > 2.0 * wide);
 }

@@ -1,17 +1,25 @@
 //! Mermaid diagrams as SVG: text in, a picture out. [`draw`] is all the rest of yked calls.
 //!
 //! Each diagram type is a [`Diagram`] with a parser and a drawer of its own, which [`read`] picks
-//! by the word the text starts with; [`layered`] places boxes joined by lines, for every type
-//! that has them. What is drawn means what Mermaid's own picture does, without being the same to
+//! by the word the text starts with; [`chart`] arranges and draws boxes joined by lines, for
+//! every type that is made of them. What is drawn means what Mermaid's own picture does, without being the same to
 //! the pixel.
 
 mod chart;
+mod class;
+mod config;
+mod entity;
 mod flowchart;
+mod gantt;
 mod geometry;
+mod git_graph;
 mod label;
 mod layered;
+mod mindmap;
+mod pie;
 mod sequence;
 mod source;
+mod state;
 mod svg;
 
 use source::Source;
@@ -41,23 +49,31 @@ pub enum Error {
 
 /// A diagram that was read and can be drawn.
 trait Diagram {
+    /// The title its own text gives it, over one given before it.
+    fn title(&self) -> Option<&str> {
+        None
+    }
+
     fn draw(&self, colors: &Colors) -> Result<Drawing, Error>;
 }
 
 /// Mermaid's own limit on a diagram's text.
 const MAX_TEXT: usize = 50_000;
 
-/// Draws the diagram `text` describes.
-pub fn draw(text: &str, colors: &Colors) -> Result<Drawing, Error> {
+/// Draws the diagram `text` describes, as it is at `now` (milliseconds since 1970): a chart of
+/// dates shows where today is.
+pub fn draw(text: &str, colors: &Colors, now: i64) -> Result<Drawing, Error> {
     if text.len() > MAX_TEXT {
         return Err(Error::TooLarge);
     }
-    let source = Source::read(text);
-    let drawing = read(&source)?.draw(colors)?;
+    let mut source = Source::read(text);
+    source.now = now;
+    let diagram = read(&source)?;
+    let drawing = diagram.draw(colors)?;
     if drawing.svg.len() > svg::MAX_LENGTH {
         return Err(Error::TooLarge);
     }
-    Ok(match &source.title {
+    Ok(match diagram.title().or(source.title.as_deref()) {
         Some(title) => svg::titled(drawing, title, colors),
         None => drawing,
     })
@@ -67,6 +83,13 @@ pub fn draw(text: &str, colors: &Colors) -> Result<Drawing, Error> {
 fn read(source: &Source) -> Result<Box<dyn Diagram>, Error> {
     Ok(match source.kind.as_str() {
         "flowchart" | "graph" | "flowchart-elk" => Box::new(flowchart::read(source)?),
+        "classDiagram" | "classDiagram-v2" => Box::new(class::read(source)?),
+        "stateDiagram" | "stateDiagram-v2" => Box::new(state::read(source)?),
+        "erDiagram" => Box::new(entity::read(source)?),
+        "gantt" => Box::new(gantt::read(source)?),
+        "gitGraph" => Box::new(git_graph::read(source)?),
+        "mindmap" => Box::new(mindmap::read(source)?),
+        "pie" => Box::new(pie::read(source)?),
         "sequenceDiagram" => Box::new(sequence::read(source)?),
         _ => return Err(Error::Unsupported),
     })

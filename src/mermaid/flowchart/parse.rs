@@ -6,15 +6,13 @@ use super::Flowchart;
 use crate::mermaid::Error;
 use crate::mermaid::chart::shape::Shape;
 use crate::mermaid::chart::styles::Styles;
-use crate::mermaid::chart::{Direction, Group, Line, Link, Shaped, Target};
+use crate::mermaid::chart::{
+    Direction, Ground, Group, Line, Link, MAX_DEPTH, MAX_LINKS, MAX_NODES, Shaped, Target,
+};
 use crate::mermaid::label::{Label, WRAP_WIDTH};
 use crate::mermaid::source::{Cursor, Source, settings, unquoted};
 use crate::mermaid::svg::{Head, Style};
 
-/// More than this takes too long to lay out.
-const MAX_NODES: usize = 600;
-const MAX_LINKS: usize = 1200;
-const MAX_DEPTH: usize = 40;
 /// The text on all links together; one text can be on many.
 const MAX_LINK_TEXT: usize = 200_000;
 /// A link keeps its ends at most this many ranks apart.
@@ -283,7 +281,7 @@ impl Parser<'_> {
     /// The name before a link: `e1@-->`.
     fn link_id(&mut self) -> Option<String> {
         let mut ahead = self.cursor.clone();
-        let id = name(&mut ahead);
+        let id = ahead.name().to_string();
         (!id.is_empty() && ahead.eat("@")).then(|| {
             self.cursor = ahead;
             id
@@ -293,7 +291,7 @@ impl Parser<'_> {
     /// Moves past `e1@{ animate: true }`, which a picture can't show.
     fn link_settings(&mut self) -> bool {
         let mut ahead = self.cursor.clone();
-        let id = name(&mut ahead);
+        let id = ahead.name().to_string();
         let is_link = self
             .links
             .iter()
@@ -320,7 +318,7 @@ impl Parser<'_> {
     }
 
     fn node(&mut self) -> Result<usize, Error> {
-        let id = name(&mut self.cursor);
+        let id = self.cursor.name().to_string();
         if id.is_empty() {
             return Err(self.cursor.unexpected());
         }
@@ -351,7 +349,7 @@ impl Parser<'_> {
         }
         while self.cursor.eat(":::") || self.cursor.eat(",") {
             // a name as a node's is, which ends where a link starts
-            let class = name(&mut self.cursor);
+            let class = self.cursor.name().to_string();
             self.styles.give(&id, &class);
         }
         Ok(node)
@@ -501,12 +499,13 @@ impl Parser<'_> {
                 (Some(&group), _) => Target::Group(hidden_in(Some(group)).unwrap_or(group)),
                 (None, Some(group)) => Target::Group(group),
                 (None, None) => {
-                    self.chart.nodes.push(Shaped {
-                        label: Label::new(&node.text, WRAP_WIDTH),
-                        shape: node.shape,
-                        style: self.styles.of(&node.id),
-                        group: node.group,
-                    });
+                    self.chart.nodes.push(Shaped::new(
+                        Label::new(&node.text, WRAP_WIDTH),
+                        node.shape,
+                        Ground::Node,
+                        self.styles.of(&node.id),
+                        node.group,
+                    ));
                     Target::Node(self.chart.nodes.len() - 1)
                 }
             };
@@ -534,14 +533,13 @@ impl Parser<'_> {
                 .chain(own)
                 .fold(of_all.clone(), Style::with);
             self.chart.links.push(Link {
-                from,
-                to,
                 line: link.arrow.line,
                 start: link.arrow.start,
                 end: link.arrow.end,
                 length: link.arrow.length.min(MAX_LENGTH),
                 label: Label::new(&link.arrow.text, WRAP_WIDTH),
                 style,
+                ..Link::new(from, to)
             });
         }
         // a subgraph inside a collapsed one is not shown; the rest get new numbers
@@ -556,6 +554,7 @@ impl Parser<'_> {
                 style: self.styles.of(&group.id),
                 parent: group.parent.and_then(|parent| numbers[parent]),
                 direction: group.direction,
+                is_part: false,
             });
         }
         let renumber = |target: &mut Target| {
@@ -578,23 +577,6 @@ impl Parser<'_> {
 fn one() -> impl FnMut(char) -> bool {
     let mut is_first = true;
     move |_| std::mem::replace(&mut is_first, false)
-}
-
-/// The name of a node. A dash or dot in it is followed by more of the name; others start a link.
-fn name(cursor: &mut Cursor) -> String {
-    let rest = cursor.rest();
-    let mut end = 0;
-    for (at, c) in rest.char_indices() {
-        let next = rest[at + c.len_utf8()..].chars().next();
-        let goes_on = matches!(c, '-' | '.') && at > 0 && next.is_some_and(char::is_alphanumeric);
-        let is_name = c.is_alphanumeric() || c == '_' || (!c.is_ascii() && !c.is_whitespace());
-        if !is_name && !goes_on {
-            break;
-        }
-        end = at + c.len_utf8();
-    }
-    cursor.eat(&rest[..end]);
-    rest[..end].to_string()
 }
 
 /// A link's line and the head at its end. Its length is 0 when it only opens one with text.

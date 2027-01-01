@@ -9,7 +9,7 @@ mod parse;
 pub use parse::read;
 
 use super::label::Label;
-use super::{Colors, Diagram, Drawing, Error, svg};
+use super::{Colors, Diagram, Drawing, Error};
 use figure::Figure;
 
 #[derive(Debug, Default)]
@@ -21,12 +21,12 @@ pub struct Sequence {
 }
 
 impl Diagram for Sequence {
+    fn title(&self) -> Option<&str> {
+        self.title.as_deref()
+    }
+
     fn draw(&self, colors: &Colors) -> Result<Drawing, Error> {
-        let drawing = paint::paint(self, colors);
-        Ok(match &self.title {
-            Some(title) => svg::titled(drawing, title, colors),
-            None => drawing,
-        })
+        Ok(paint::paint(self, colors))
     }
 }
 

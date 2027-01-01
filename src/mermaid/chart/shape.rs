@@ -196,7 +196,7 @@ fn lean(h: f32) -> f32 {
     (h * 0.6).min(18.0)
 }
 
-pub static SHAPES: [Shape; 48] = [
+pub static SHAPES: [Shape; 51] = [
     Shape {
         names: &["rect", "proc", "process", "rectangle"],
         fit: plain,
@@ -575,7 +575,7 @@ pub static SHAPES: [Shape; 48] = [
         },
     },
     Shape {
-        names: &["cloud", "bang"],
+        names: &["cloud"],
         fit: |label| padded(label, 24.0, 24.0),
         outline: |w, h| {
             let (x, y) = (w * 0.5, h * 0.72);
@@ -590,6 +590,21 @@ pub static SHAPES: [Shape; 48] = [
                 2.0 * y - b * 1.0,
             );
             Outline::curved(&corners(w * 0.85, h * 0.8), path)
+        },
+    },
+    Shape {
+        names: &["bang"],
+        fit: |label| padded(label, 0.45 * label.width, 30.0),
+        outline: |w, h| {
+            const POINTS: usize = 20;
+            let corners: Vec<(f32, f32)> = (0..2 * POINTS)
+                .map(|corner| {
+                    let angle = corner as f32 * std::f32::consts::PI / POINTS as f32;
+                    let out = if corner % 2 == 0 { 1.0 } else { 0.86 };
+                    (w * out * angle.cos(), h * out * angle.sin())
+                })
+                .collect();
+            Outline::polygon(&corners)
         },
     },
     // signs without words
@@ -631,8 +646,21 @@ pub static SHAPES: [Shape; 48] = [
         },
     },
     Shape {
+        names: &["choice"],
+        fit: |_| Size::new(32.0, 32.0),
+        outline: |w, h| Outline::polygon(&[(0.0, -h), (w, 0.0), (0.0, h), (-w, 0.0)]),
+    },
+    Shape {
         names: &["fork", "join"],
         fit: |_| Size::new(80.0, 10.0),
+        outline: |w, h| Outline {
+            parts: vec![(Paint::Solid, closed(&corners(w, h)))],
+            ..rectangle(w, h)
+        },
+    },
+    Shape {
+        names: &["upright-bar"],
+        fit: |_| Size::new(10.0, 80.0),
         outline: |w, h| Outline {
             parts: vec![(Paint::Solid, closed(&corners(w, h)))],
             ..rectangle(w, h)

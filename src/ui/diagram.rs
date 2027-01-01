@@ -7,6 +7,8 @@ use crate::graphics::Picture;
 /// drawn, what is wrong with it, or nothing for a type yked does not draw.
 #[cfg(feature = "mermaid")]
 pub fn draw(code: &str, room: u32, row: u32) -> Result<Picture, Option<String>> {
+    use std::time::{SystemTime, UNIX_EPOCH};
+
     use crate::mermaid::{Error, FONT_SIZE, draw};
 
     /// The height of a terminal's letters in their rows.
@@ -18,7 +20,9 @@ pub fn draw(code: &str, room: u32, row: u32) -> Result<Picture, Option<String>> 
     if !crate::graphics::has_fonts() {
         return Err(None);
     }
-    let drawing = draw(code, &colors()).map_err(|error| match error {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH);
+    let now = now.map_or(0, |since| since.as_millis() as i64);
+    let drawing = draw(code, &colors(), now).map_err(|error| match error {
         Error::Unsupported => None,
         Error::Invalid { line, message } => Some(format!("line {line}: {message}")),
         Error::TooLarge => Some("the diagram is too large".to_string()),
@@ -67,6 +71,17 @@ fn colors() -> crate::mermaid::Colors {
         group_line: over(text, 0.25),
         note: over(theme.string, 0.16),
         note_line: over(theme.string, 0.5),
+        series: [
+            theme.function,
+            theme.string,
+            theme.keyword,
+            theme.field,
+            theme.number,
+            theme.tag,
+            theme.error,
+            theme.attribute,
+        ]
+        .map(|color| over(color, 0.8)),
     }
 }
 

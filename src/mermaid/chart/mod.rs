@@ -3,17 +3,25 @@
 //! arranged and joined is the same for all.
 
 mod arrange;
+mod build;
 mod draw;
 pub mod shape;
 mod shaped;
 pub mod styles;
+pub mod table;
 
-pub use shaped::Shaped;
+pub use build::{Builder, Draft};
+pub use shaped::{Ground, Shaped};
 
 use super::geometry::{Point, Rect, Size};
 use super::label::Label;
 use super::svg::{Colors, Head, Style, Svg};
 use super::{Diagram, Drawing, Error};
+
+/// More than this takes too long to lay out.
+pub const MAX_NODES: usize = 600;
+pub const MAX_LINKS: usize = 1200;
+pub const MAX_DEPTH: usize = 40;
 
 /// What a box is: how large, where lines stop at it, and how it looks.
 pub trait Figure {
@@ -31,6 +39,24 @@ pub trait Figure {
 
     /// The group it is directly in.
     fn group(&self) -> Option<usize>;
+}
+
+impl Figure for Box<dyn Figure> {
+    fn size(&self) -> Size {
+        (**self).size()
+    }
+
+    fn border(&self, size: Size) -> Vec<Point> {
+        (**self).border(size)
+    }
+
+    fn draw(&self, svg: &mut Svg, rect: Rect, colors: &Colors) {
+        (**self).draw(svg, rect, colors);
+    }
+
+    fn group(&self) -> Option<usize> {
+        (**self).group()
+    }
 }
 
 #[derive(Debug)]
@@ -122,6 +148,8 @@ pub struct Group {
     pub parent: Option<usize>,
     /// Its own direction, when it names one.
     pub direction: Option<Direction>,
+    /// Whether it is only a part of the group around it.
+    pub is_part: bool,
 }
 
 /// What a link joins.
@@ -150,5 +178,26 @@ pub struct Link {
     pub end: Head,
     pub length: usize,
     pub label: Label,
+    /// Texts beside its ends.
+    pub start_label: Label,
+    pub end_label: Label,
     pub style: Style,
+}
+
+impl Link {
+    /// A plain line.
+    pub fn new(from: Target, to: Target) -> Self {
+        Self {
+            from,
+            to,
+            line: Line::default(),
+            start: Head::None,
+            end: Head::None,
+            length: 1,
+            label: Label::default(),
+            start_label: Label::default(),
+            end_label: Label::default(),
+            style: Style::default(),
+        }
+    }
 }

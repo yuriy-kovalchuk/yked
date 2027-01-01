@@ -9,8 +9,9 @@ refuses a tag with no section or an empty one rather than publishing notes nobod
 
 ### Added
 
-- **Mermaid diagrams in the Markdown preview**: flowcharts and sequence diagrams are drawn in the
-  theme's colours, by yked itself, where the terminal shows images. `y` on one copies its text;
+- **Mermaid diagrams in the Markdown preview**: flowcharts, sequence, class, state, ER and
+  Gantt diagrams, git graphs, mindmaps and pie charts are drawn in the theme's colours, by yked
+  itself, where the terminal shows images. `y` on one copies its text;
   a mistake is named with its line under the code. Other types stay code for now. The `mermaid`
   Cargo feature, on by default.
 

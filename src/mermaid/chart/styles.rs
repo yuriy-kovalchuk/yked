@@ -2,24 +2,28 @@
 //! after the things they name.
 
 use std::collections::HashMap;
+use std::rc::Rc;
 
 use crate::mermaid::source::unquoted;
 use crate::mermaid::svg::Style;
 
+/// How many classes one statement can give.
+const MAX_CLASSES: usize = 50;
+
 #[derive(Debug, Default)]
 pub struct Styles {
-    classes: HashMap<String, Style>,
+    classes: HashMap<String, Rc<Style>>,
     /// The classes each thing has.
     given: HashMap<String, Vec<String>>,
     /// What `style` says of each.
-    own: HashMap<String, Vec<Style>>,
+    own: HashMap<String, Vec<Rc<Style>>>,
 }
 
 impl Styles {
     /// `classDef hot,warm fill:#f00`
     pub fn define(&mut self, text: &str) {
         let (names, style) = text.split_once([' ', '\t']).unwrap_or((text, ""));
-        let style = Style::read(style);
+        let style = Rc::new(Style::read(style));
         for name in names.split(',') {
             self.classes.insert(name.trim().to_string(), style.clone());
         }
@@ -36,13 +40,14 @@ impl Styles {
     /// `A:::hot`
     pub fn give(&mut self, id: &str, class: &str) {
         let classes = self.given.entry(id.to_string()).or_default();
-        classes.extend(class.split(',').map(|class| class.trim().to_string()));
+        let named = class.split(',').take(MAX_CLASSES);
+        classes.extend(named.map(|class| class.trim().to_string()));
     }
 
     /// `style A,B fill:#f00`
     pub fn style(&mut self, text: &str) {
         let (ids, style) = text.split_once([' ', '\t']).unwrap_or((text, ""));
-        let style = Style::read(style);
+        let style = Rc::new(Style::read(style));
         for id in ids.split(',') {
             let own = self.own.entry(unquoted(id.trim()).to_string());
             own.or_default().push(style.clone());
@@ -59,6 +64,6 @@ impl Styles {
             .into_iter()
             .chain(named)
             .chain(own)
-            .fold(Style::default(), Style::with)
+            .fold(Style::default(), |style, over| style.with(over))
     }
 }

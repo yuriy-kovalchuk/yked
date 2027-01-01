@@ -2,6 +2,7 @@
 //! [`Cursor`], which reads a statement piece by piece.
 
 use super::Error;
+use super::config::Config;
 use super::label::entity;
 
 /// A diagram's text without its front matter, directives and comments.
@@ -14,6 +15,9 @@ pub struct Source {
     /// The line `body` starts on, from 1.
     pub line: usize,
     pub title: Option<String>,
+    pub config: Config,
+    /// The time it is drawn at, in milliseconds since 1970.
+    pub now: i64,
 }
 
 impl Source {
@@ -22,19 +26,26 @@ impl Source {
         let mut lines = text.lines().enumerate().peekable();
         let mut is_front_matter = false;
         let mut is_directive = false;
+        let (mut yaml, mut directive) = (String::new(), String::new());
         while let Some((index, line)) = lines.next() {
             let trimmed = line.trim();
             let has_started = !source.kind.is_empty();
             if is_directive || trimmed.starts_with("%%{") {
-                is_directive = !trimmed.contains("}%%");
+                let end = trimmed.find("}%%");
+                is_directive = end.is_none();
+                let part = &trimmed[..end.unwrap_or(trimmed.len())];
+                directive += part.strip_prefix("%%{").unwrap_or(part);
+                directive.push('\n');
+                if !is_directive {
+                    source.config.read_directive(&directive);
+                    directive.clear();
+                }
             } else if !has_started && trimmed == "---" {
                 is_front_matter = !is_front_matter;
                 continue;
             } else if is_front_matter {
-                if let Some(title) = line.strip_prefix("title:") {
-                    let title = unquoted(title.trim()).to_string();
-                    source.title = Some(title).filter(|title| !title.is_empty());
-                }
+                yaml += line;
+                yaml.push('\n');
                 continue;
             } else if trimmed.starts_with("%%") {
                 // a comment
@@ -56,6 +67,9 @@ impl Source {
                 source.body.push('\n');
             }
         }
+        source.config.read_yaml(&yaml);
+        let title = source.config.get("title").map(str::to_string);
+        source.title = title.filter(|title| !title.is_empty());
         source
     }
 
@@ -110,6 +124,75 @@ pub struct Cursor<'a> {
 }
 
 impl<'a> Cursor<'a> {
+    /// The name that comes next, or "". A dash or dot in it is followed by more of the name;
+    /// others start a link.
+    pub fn name(&mut self) -> &'a str {
+        let rest = self.rest();
+        let mut end = 0;
+        for (at, c) in rest.char_indices() {
+            let next = rest[at + c.len_utf8()..].chars().next();
+            let goes_on =
+                matches!(c, '-' | '.') && at > 0 && next.is_some_and(char::is_alphanumeric);
+            let is_name = c.is_alphanumeric() || c == '_' || (!c.is_ascii() && !c.is_whitespace());
+            if !is_name && !goes_on {
+                break;
+            }
+            end = at + c.len_utf8();
+        }
+        self.at += end;
+        &rest[..end]
+    }
+
+    /// Moves past the one of `words` that comes next, and the spaces after it. A word that a sign
+    /// follows is the name of something.
+    pub fn keyword(&mut self, words: &[&'static str]) -> Option<&'static str> {
+        let word = self.clone().take_while(|c| c.is_ascii_alphabetic());
+        let found = words.iter().find(|&&other| other == word)?;
+        let after = &self.rest()[word.len()..];
+        let next = after.trim_start_matches([' ', '\t']);
+        let goes_on = |c: char| c.is_alphanumeric() || !c.is_ascii() || "_`\"[*".contains(c);
+        if next.len() == after.len() || !next.starts_with(goes_on) {
+            return None;
+        }
+        self.at += self.rest().len() - next.len();
+        Some(found)
+    }
+
+    /// The next `length` bytes, which are whole chars.
+    pub fn take(&mut self, length: usize) -> &'a str {
+        let taken = &self.rest()[..length];
+        self.at += length;
+        taken
+    }
+
+    /// Text in quotes, if it comes next.
+    pub fn quoted(&mut self) -> Option<&'a str> {
+        let inner = self.rest().strip_prefix('"')?;
+        let end = inner.find('"')?;
+        self.at += end + 2;
+        Some(&inner[..end])
+    }
+
+    /// Moves past one of the texts for who can't see the drawing, if it comes next: `accTitle: x`,
+    /// `accDescr: x`, or `accDescr { x }` over any number of lines.
+    pub fn skips_description(&mut self) -> bool {
+        let mut ahead = self.clone();
+        let is_long = ahead.eat("accDescr");
+        if !is_long && !ahead.eat("accTitle") {
+            return false;
+        }
+        ahead.skip_spaces();
+        let is_block = is_long && ahead.peek() == Some('{');
+        if !is_block && ahead.peek() != Some(':') {
+            return false;
+        }
+        if !is_block || ahead.until("}").is_none() {
+            ahead.line();
+        }
+        *self = ahead;
+        true
+    }
+
     pub fn rest(&self) -> &'a str {
         &self.text[self.at..]
     }
@@ -211,11 +294,15 @@ impl<'a> Cursor<'a> {
         Some(text)
     }
 
+    /// The line of the diagram's text this is on, from 1.
+    pub fn line_number(&self) -> usize {
+        self.first_line + self.text[..self.at].matches('\n').count()
+    }
+
     /// What is wrong here.
     pub fn error(&self, message: impl Into<String>) -> Error {
-        let before = &self.text[..self.at];
         Error::Invalid {
-            line: self.first_line + before.matches('\n').count(),
+            line: self.line_number(),
             message: message.into(),
         }
     }

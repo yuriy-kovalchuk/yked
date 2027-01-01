@@ -54,14 +54,20 @@ pub fn arrange(chart: &Plan) -> Option<Scene> {
     arranger.inside(None, chart.direction)
 }
 
-/// Whether a group is arranged by itself: it names a direction, and no link goes in or out of
-/// it, or it holds nothing.
+/// Whether a group is arranged by itself: it holds nothing, or no link goes in or out of it and
+/// it names a direction or leads to itself, which only a box can.
 fn is_apart(chart: &Plan, group: usize) -> bool {
     let is_in = |target| chart.around(target).any(|around| around == group);
     let is_empty = !(0..chart.nodes.len()).any(|node| is_in(Target::Node(node)))
         && !(0..chart.groups.len()).any(|inner| is_in(Target::Group(inner)));
     let crosses = |link: &super::Link| is_in(link.from) != is_in(link.to);
-    is_empty || (chart.groups[group].direction.is_some() && !chart.links.iter().any(crosses))
+    let itself = Target::Group(group);
+    let is_looped = chart
+        .links
+        .iter()
+        .any(|link| (link.from, link.to) == (itself, itself));
+    let is_own = is_looped || chart.groups[group].direction.is_some();
+    is_empty || (is_own && !chart.links.iter().any(crosses))
 }
 
 /// A box of the layout.
@@ -91,6 +97,7 @@ impl Arranger<'_> {
         // the groups laid out here, by their number in the layout
         let mut groups = Vec::new();
         let mut members = Vec::new();
+        let mut sizes = Vec::new();
         for (index, group) in chart.groups.iter().enumerate() {
             let target = Target::Group(index);
             if self.home(target) != root || self.is_apart[index] {
@@ -118,6 +125,7 @@ impl Arranger<'_> {
             extent.bottom = extent.bottom.max(loops.height / 2.0);
             ends.insert(target, End::Node(members.len()));
             members.push(member);
+            sizes.push(size);
             graph.nodes.push(layered::Node {
                 extent,
                 group: chart
@@ -149,8 +157,7 @@ impl Arranger<'_> {
                 from: ends[&link.from],
                 to: ends[&link.to],
                 length: link.length,
-                label: (!link.label.is_empty() && link.from != link.to)
-                    .then(|| turned(direction, padded(link.label.size))),
+                label: self.room_for_text(link, direction),
             });
         }
         let layout = layered::layout(&graph)?;
@@ -167,7 +174,10 @@ impl Arranger<'_> {
         }
         for (&link, route) in links.iter().zip(&layout.routes) {
             let way = if chart.links[link].from == chart.links[link].to {
-                self.around_itself(link, &layout, &ends, turn)
+                match ends[&chart.links[link].from] {
+                    End::Node(at) => self.around_itself(link, layout.nodes[at], sizes[at], turn),
+                    End::Group(_) => Way::default(),
+                }
             } else {
                 Way {
                     points: curve(&route.points).map(|p| turn.point(p)).collect(),
@@ -195,6 +205,26 @@ impl Arranger<'_> {
             }
         }
         Some(scene)
+    }
+
+    /// What a link's text takes along its way. Without one, the texts at both of its ends still
+    /// need to be apart.
+    fn room_for_text(&self, link: &super::Link, direction: Direction) -> Option<Size> {
+        const BOTH_ENDS: Size = Size::new(1.0, 30.0);
+        if link.from == link.to {
+            return None;
+        }
+        if !link.label.is_empty() {
+            return Some(turned(direction, padded(link.label.size)));
+        }
+        let widths = [&link.start_label, &link.end_label].map(|label| label.size.width);
+        let has_both = widths.iter().all(|&width| width > 0.0);
+        let along = if direction.is_sideways() {
+            widths.iter().sum()
+        } else {
+            BOTH_ENDS.height
+        };
+        has_both.then(|| Size::new(BOTH_ENDS.width, along))
     }
 
     /// The room between a group's edge and what is in it, in the layout's directions.
@@ -255,22 +285,12 @@ impl Arranger<'_> {
         LOOP + if label.is_empty() { 0.0 } else { text }
     }
 
-    /// The way of a link from a node to itself, out on one side of it and back.
-    fn around_itself(
-        &self,
-        link: usize,
-        layout: &layered::Layout,
-        ends: &HashMap<Target, End>,
-        turn: Turn,
-    ) -> Way {
+    /// The way of a link from a box, whose middle is at `center`, to itself: out on one side of
+    /// it and back.
+    fn around_itself(&self, link: usize, center: Point, size: Size, turn: Turn) -> Way {
         let index = link;
         let link = &self.chart.links[index];
-        let (End::Node(at), Target::Node(node)) = (ends[&link.from], link.from) else {
-            return Way::default();
-        };
-        let node = &self.chart.nodes[node];
-        let size = turned(turn.direction, node.size());
-        let center = layout.nodes[at];
+        let size = turned(turn.direction, size);
         let inner = self.loops(link.from).take_while(|&other| other != index);
         let inner: Vec<f32> = inner
             .map(|other| self.loop_width(other, turn.direction))

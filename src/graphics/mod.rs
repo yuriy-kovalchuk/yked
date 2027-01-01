@@ -5,19 +5,26 @@
 pub mod cell_size;
 mod decode;
 pub mod payload;
+mod picture;
 mod protocol;
 
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::io::{self, Write};
 use std::ops::Range;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::{Duration, Instant};
 
-/// An image to show: which file, and the screen cells it takes.
+#[cfg(feature = "mermaid")]
+pub use decode::has_fonts;
+#[cfg(feature = "mermaid")]
+pub use picture::Drawing;
+pub use picture::Picture;
+
+/// An image to show: which picture, and the screen cells it takes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Placement {
-    pub path: PathBuf,
+    pub picture: Picture,
     /// The cell its first shown row starts at.
     pub x: u16,
     pub y: u16,
@@ -33,9 +40,9 @@ pub struct Placement {
 
 impl Placement {
     /// All of the image, at `x`, `y`.
-    pub fn whole(path: PathBuf, x: u16, y: u16, width: u16, height: u16) -> Self {
+    pub fn whole(picture: impl Into<Picture>, x: u16, y: u16, width: u16, height: u16) -> Self {
         Self {
-            path,
+            picture: picture.into(),
             x,
             y,
             width,
@@ -186,6 +193,16 @@ struct Sent {
     next_id: u32,
 }
 
+impl Sent {
+    /// Drops the ids of drawings the terminal holds no more: a file may come back, but a
+    /// drawing that was edited never does.
+    fn forget_drawings(&mut self) {
+        let held = &self.held;
+        self.ids
+            .retain(|image, _| matches!(image.0, Picture::File(_)) || held.contains_key(image));
+    }
+}
+
 /// One placement on screen: where, the image as the terminal got it (the file may have
 /// changed or gone since), its number among the image's placements, and the frame it shows.
 #[derive(Clone, PartialEq, Eq)]
@@ -242,9 +259,9 @@ impl Holding {
     }
 }
 
-/// What the terminal holds for one image: the file and the pixels it was sent at, because the
-/// bytes depend on both — one file shown at two sizes is two images.
-type Held = (PathBuf, payload::Target);
+/// What the terminal holds for one image: the picture and the pixels it was sent at, because
+/// the bytes depend on both — one file shown at two sizes is two images.
+type Held = (Picture, payload::Target);
 
 /// The pixels an image is made at: its own when it is shown at its own size, and its cells
 /// times the terminal's cell size when it is scaled to them. A vector drawn at the second
@@ -288,10 +305,10 @@ fn sync_to(desired: &[Placement], now: Instant, out: &mut impl Write) {
         let mut shown: Vec<Shown> = Vec::with_capacity(desired.len());
         for placement in desired {
             // the file's size and stamp only: its bytes are made when they must go out
-            let Some(info) = payload::info(&placement.path) else {
+            let Some(info) = payload::info(&placement.picture) else {
                 continue;
             };
-            let held: Held = (placement.path.clone(), pixels(placement, &info));
+            let held: Held = (placement.picture.clone(), pixels(placement, &info));
             // the same image shown twice is one image with two placements
             let number = 1 + shown.iter().filter(|old| old.held == held).count() as u32;
             if sent
@@ -306,7 +323,7 @@ fn sync_to(desired: &[Placement], now: Instant, out: &mut impl Write) {
                     }
                     sent.shown.retain(|old| old.held != held);
                 }
-                let payload = match payload::load(&placement.path, held.1) {
+                let payload = match payload::load(&placement.picture, held.1) {
                     payload::Load::Ready(payload) => payload,
                     // the worker owes it, or it cannot be shown: the text stays
                     payload::Load::Pending | payload::Load::Failed => continue,
@@ -370,6 +387,7 @@ fn sync_to(desired: &[Placement], now: Instant, out: &mut impl Write) {
             }
         }
         sent.shown = shown;
+        sent.forget_drawings();
     });
     if !commands.is_empty() {
         // placing moves the cursor: put it back where drawing left it
@@ -447,6 +465,7 @@ pub fn clear() {
         let empty = sent.shown.is_empty() && sent.held.is_empty();
         sent.shown.clear();
         sent.held.clear();
+        sent.forget_drawings();
         empty
     });
     if empty {
@@ -459,6 +478,8 @@ pub fn clear() {
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
     use super::*;
 
     #[test]
@@ -607,8 +628,8 @@ mod tests {
 
     /// The PNG the terminal is sent for `placement`, as the tests compare it.
     fn sent_for(placement: &Placement) -> String {
-        let target = pixels(placement, &payload::info(&placement.path).unwrap());
-        match payload::load(&placement.path, target) {
+        let target = pixels(placement, &payload::info(&placement.picture).unwrap());
+        match payload::load(&placement.picture, target) {
             payload::Load::Ready(payload) => payload.frames[0].base64.to_string(),
             load => panic!("the image was not ready: {load:?}"),
         }
@@ -888,5 +909,47 @@ mod tests {
         assert!(out.contains(&protocol::delete(1)), "{out:?}");
         assert!(out.contains(&sent), "{out:?}");
         assert!(out.contains("a=p,i=1,p=1,"), "{out:?}");
+    }
+
+    #[cfg(feature = "mermaid")]
+    fn drawing(version: usize) -> Picture {
+        let svg = format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><!--{version}--></svg>"#
+        );
+        Picture::Drawing(
+            Drawing {
+                svg,
+                width: 8,
+                height: 8,
+            }
+            .into(),
+        )
+    }
+
+    #[cfg(feature = "mermaid")]
+    fn shown(placements: &[Placement]) {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            sync_to(placements, Instant::now(), &mut Vec::new());
+            if SENT.with_borrow(|sent| sent.shown.len() == placements.len()) {
+                return;
+            }
+            assert!(Instant::now() < deadline, "the worker never answered");
+            std::thread::sleep(Duration::from_millis(5));
+            payload::take_finished();
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "mermaid")]
+    fn two_of_the_same_drawing_go_together_and_leave_nothing() {
+        let at = |y: u16| Placement::whole(drawing(0), 0, y, 4, 2);
+        shown(&[at(1), at(5)]);
+        shown(&[]);
+        assert!(SENT.with_borrow(|sent| sent.ids.is_empty()));
+        // nor after everything was taken off the screen at once
+        shown(&[at(1)]);
+        clear();
+        assert!(SENT.with_borrow(|sent| sent.ids.is_empty()));
     }
 }

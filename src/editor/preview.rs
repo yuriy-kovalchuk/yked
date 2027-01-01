@@ -4,13 +4,12 @@
 use std::cell::{Cell, RefCell};
 use std::ops::Range;
 use std::path::Path;
-use std::path::PathBuf;
 
 use super::viewport::{SCROLL_OFF, margin};
 use super::{Editor, Flash};
 use crate::action::Scroll;
 use crate::editor::Direction;
-use crate::graphics::Placement;
+use crate::graphics::{Picture, Placement};
 use crate::text::counted;
 use crate::text::{Buffer, Cursor, Position};
 use crate::vim::register::Register;
@@ -38,7 +37,7 @@ pub struct PageLink {
 /// cells.
 #[derive(Clone, Debug)]
 pub struct PageImage {
-    pub path: PathBuf,
+    pub picture: Picture,
     pub line: usize,
     pub col: usize,
     pub width: usize,
@@ -906,7 +905,7 @@ mod tests {
             .page_images
             .borrow_mut()
             .push(PageImage {
-                path: std::path::PathBuf::from("a.png"),
+                picture: std::path::PathBuf::from("a.png").into(),
                 line: 1,
                 col: 0,
                 width: 9,
@@ -936,7 +935,7 @@ mod tests {
     fn the_text_beside_an_image_is_a_line_the_cursor_stops_on() {
         let mut editor = previewing(&["Title", "", "", "beside", "after"]);
         let image = |path: &str, line, height| PageImage {
-            path: std::path::PathBuf::from(path),
+            picture: std::path::PathBuf::from(path).into(),
             line,
             col: 0,
             width: 9,

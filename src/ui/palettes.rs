@@ -552,7 +552,7 @@ fn is_dark(background: Color) -> bool {
 
 /// The colour `share` of the way from `from` to `to`; a colour that is not hex (the terminal's
 /// own, or an index) comes back unchanged, since there is nothing to mix with.
-fn mix(from: Color, to: Color, share: f64) -> Color {
+pub(super) fn mix(from: Color, to: Color, share: f64) -> Color {
     let (Some(a), Some(b)) = (rgb(from), rgb(to)) else {
         return from;
     };

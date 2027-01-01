@@ -156,13 +156,7 @@ fn render_picture(frame: &mut Frame, content: &WindowContent, path: &Path, text_
             };
             Placement {
                 natural,
-                ..Placement::whole(
-                    path.to_path_buf(),
-                    text_area.x,
-                    text_area.y,
-                    columns as u16,
-                    rows as u16,
-                )
+                ..Placement::whole(path, text_area.x, text_area.y, columns as u16, rows as u16)
             }
         })
     } else {

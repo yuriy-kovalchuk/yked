@@ -3,18 +3,20 @@
 //! worker thread does it and [`super::payload`] only ever takes a finished result.
 
 use std::cell::RefCell;
-use std::path::{Path, PathBuf};
+#[cfg(feature = "svg")]
+use std::path::Path;
 use std::sync::mpsc;
 use std::time::Duration;
 
 #[cfg(feature = "images")]
 use super::payload::Format;
 use super::payload::{Stamp, Target};
+use super::picture::Picture;
 
-/// One image to make: the file, and the pixels to make it at.
+/// One image to make: the picture, and the pixels to make it at.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Job {
-    pub path: PathBuf,
+    pub picture: Picture,
     pub stamp: Stamp,
     pub target: Target,
 }
@@ -45,7 +47,7 @@ impl Worker {
             .spawn(move || {
                 for job in asked {
                     // a job that cannot be made is answered too, so it is not asked for again
-                    let frames = to_frames(&job.path, job.target);
+                    let frames = to_frames(&job.picture, job.target);
                     if done.send((job, frames)).is_err() {
                         break;
                     }
@@ -97,15 +99,12 @@ pub fn finished() -> Vec<(Job, Option<Vec<Made>>)> {
 
 /// The file's frames for `target` pixels: every frame of an animated GIF or WebP, or the one
 /// PNG of anything else; `None` when it is no image yked shows.
-fn to_frames(path: &Path, target: Target) -> Option<Vec<Made>> {
+fn to_frames(picture: &Picture, target: Target) -> Option<Vec<Made>> {
     #[cfg(feature = "images")]
-    if let Some(frames) = std::fs::read(path)
-        .ok()
-        .and_then(|bytes| animation(&bytes, target))
-    {
+    if let Some(frames) = picture.bytes().and_then(|bytes| animation(&bytes, target)) {
         return Some(frames);
     }
-    Some(vec![(to_png(path, target)?, Duration::ZERO)])
+    Some(vec![(to_png(picture, target)?, Duration::ZERO)])
 }
 
 /// More frames than this, or more PNG bytes, and only the first frame shows: the terminal
@@ -163,29 +162,29 @@ fn shown_for(delay: Duration) -> Duration {
 
 /// The file as PNG for `target` pixels, or `None` when it is no image yked shows.
 #[cfg(feature = "images")]
-fn to_png(path: &Path, target: Target) -> Option<Vec<u8>> {
-    let bytes = std::fs::read(path).ok()?;
+fn to_png(picture: &Picture, target: Target) -> Option<Vec<u8>> {
+    let bytes = picture.bytes()?;
     match super::payload::format(&bytes)? {
         // a PNG is sent as it is and never queued
         Format::Png => None,
         Format::Raster => raster(&bytes, target),
         #[cfg(feature = "svg")]
-        Format::Svg => svg(path, &bytes, target),
+        Format::Svg => svg(picture.folder(), &bytes, target),
     }
 }
 
 /// Without a decoder nothing can be made: every file the terminal cannot show is refused.
 #[cfg(not(feature = "images"))]
-fn to_png(_path: &Path, _target: Target) -> Option<Vec<u8>> {
+fn to_png(_picture: &Picture, _target: Target) -> Option<Vec<u8>> {
     None
 }
 
 /// A raster image's size as it shows: a JPEG turned by its EXIF, which swaps its sides, so a
 /// phone photo is laid out the way it is drawn.
 #[cfg(feature = "images")]
-pub fn size(path: &Path) -> Option<(u32, u32)> {
+pub fn size(picture: &Picture) -> Option<(u32, u32)> {
     use image::{ImageDecoder, ImageFormat};
-    let bytes = std::fs::read(path).ok()?;
+    let bytes = picture.bytes()?;
     let is_jpeg = matches!(image::guess_format(&bytes), Ok(ImageFormat::Jpeg));
     let mut cursor = std::io::Cursor::new(bytes);
     let (width, height) = if is_jpeg {
@@ -256,9 +255,9 @@ fn scaled(image: image::DynamicImage, target: Target) -> image::DynamicImage {
 /// only a `viewBox` (or a width in percent) the size is the `viewBox`'s, which gives the shape
 /// and nothing more.
 #[cfg(feature = "svg")]
-pub fn svg_size(path: &Path) -> Option<(u32, u32, bool)> {
-    let bytes = std::fs::read(path).ok()?;
-    let size = tree_of(path, &bytes)?.size();
+pub fn svg_size(picture: &Picture) -> Option<(u32, u32, bool)> {
+    let bytes = picture.bytes()?;
+    let size = tree_of(picture.folder(), &bytes)?.size();
     let (width, height) = (size.width().round() as u32, size.height().round() as u32);
     let sized = names_its_size(std::str::from_utf8(&bytes).ok()?);
     (width > 0 && height > 0).then_some((width, height, sized))
@@ -280,13 +279,19 @@ fn names_its_size(text: &str) -> bool {
     root.attribute("viewBox").is_none() || is_length("width") || is_length("height")
 }
 
-/// The SVG at `path` as a tree, when it is one yked will draw. A drawing missing a part of the
+/// Whether there is a font to write with: without one a drawing has no words.
+#[cfg(feature = "mermaid")]
+pub fn has_fonts() -> bool {
+    FONTS.with(|fonts| !fonts.is_empty())
+}
+
+/// An SVG that is in `folder` as a tree, when it is one yked will draw. A drawing missing a part of the
 /// file is no drawing of it, so one that loses an `<image>` or a word is refused, and the file's
 /// own text stays: the layout asks this too, so a picture is never laid out that cannot come.
 #[cfg(feature = "svg")]
-fn tree_of(path: &Path, bytes: &[u8]) -> Option<resvg::usvg::Tree> {
+fn tree_of(folder: &Path, bytes: &[u8]) -> Option<resvg::usvg::Tree> {
     let text = std::str::from_utf8(bytes).ok()?;
-    let folder = super::folder_of(path).canonicalize().ok()?;
+    let folder = folder.canonicalize().ok()?;
     let refused = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     // the fonts are found once for the whole run: it takes tens of milliseconds
     let options = resvg::usvg::Options {
@@ -306,8 +311,8 @@ fn tree_of(path: &Path, bytes: &[u8]) -> Option<resvg::usvg::Tree> {
 /// sharp at any zoom. Like a raster image it fills `target`, which whole cells make only nearly
 /// its shape: kept to its shape, it would leave a strip of the background along one side.
 #[cfg(feature = "svg")]
-fn svg(path: &Path, bytes: &[u8], target: Target) -> Option<Vec<u8>> {
-    let tree = tree_of(path, bytes)?;
+fn svg(folder: &Path, bytes: &[u8], target: Target) -> Option<Vec<u8>> {
+    let tree = tree_of(folder, bytes)?;
     let size = tree.size();
     let (width, height) = (target.0.max(1), target.1.max(1));
     let mut pixmap = resvg::tiny_skia::Pixmap::new(width, height)?;
@@ -359,7 +364,18 @@ thread_local! {
 /// font, and a diagram without its labels is not the diagram.
 #[cfg(feature = "svg")]
 fn lost_words(text: &str, tree: &resvg::usvg::Tree) -> bool {
-    text.contains("<text") && !tree.has_text_nodes()
+    text.contains("<text") && !has_words(tree.root())
+}
+
+/// Whether there is text in `group`, or in a group in it.
+#[cfg(feature = "svg")]
+fn has_words(group: &resvg::usvg::Group) -> bool {
+    use resvg::usvg::Node;
+    group.children().iter().any(|node| match node {
+        Node::Text(_) => true,
+        Node::Group(inner) => has_words(inner),
+        _ => false,
+    })
 }
 
 /// The file an `<image href>` names, when it is one next to the SVG. A path that leaves the
@@ -421,6 +437,8 @@ fn png(image: &image::DynamicImage) -> Option<Vec<u8>> {
 
 #[cfg(all(test, feature = "images"))]
 pub(crate) mod tests {
+    use std::path::PathBuf;
+
     use super::*;
     /// A file holding a `width`\u00d7`height` image of `format`, for the tests to decode.
     fn written(
@@ -461,10 +479,14 @@ pub(crate) mod tests {
             ("d.bmp", image::ImageFormat::Bmp),
         ] {
             let path = written(&dir, name, format, 4, 2);
-            let png = to_png(&path, (8, 4)).expect("decodable");
+            let png = to_png(&Picture::from(&path), (8, 4)).expect("decodable");
             let pixels = pixels_of(&png);
             assert_eq!((pixels.width(), pixels.height()), (4, 2), "{name}");
-            assert_eq!(size(&path).unwrap(), (4, 2), "{name}'s size");
+            assert_eq!(
+                size(&Picture::from(&path)).unwrap(),
+                (4, 2),
+                "{name}'s size"
+            );
         }
     }
 
@@ -493,7 +515,7 @@ pub(crate) mod tests {
     fn an_animated_gif_gives_every_frame_and_how_long_it_shows() {
         let dir = crate::testing::TempDir::new("decode-animated");
         let path = animated(&dir, &[([255, 0, 0], 50), ([0, 0, 255], 0)]);
-        let frames = to_frames(&path, (8, 4)).unwrap();
+        let frames = to_frames(&Picture::from(&path), (8, 4)).unwrap();
         let delays: Vec<_> = frames.iter().map(|(_, delay)| delay.as_millis()).collect();
         // a frame asking for no time shows for 100 ms, as in a browser
         assert_eq!(delays, [50, 100]);
@@ -501,17 +523,20 @@ pub(crate) mod tests {
         assert_eq!(pixels_of(&frames[1].0).get_pixel(1, 1).0[..3], [0, 0, 255]);
         // a GIF of one frame is a still image
         let still = written(&dir, "still.gif", image::ImageFormat::Gif, 4, 2);
-        assert_eq!(to_frames(&still, (8, 4)).unwrap()[0].1, Duration::ZERO);
+        assert_eq!(
+            to_frames(&Picture::from(&still), (8, 4)).unwrap()[0].1,
+            Duration::ZERO
+        );
     }
 
     #[test]
     fn an_image_is_scaled_down_to_the_pixels_it_is_shown_at() {
         let dir = crate::testing::TempDir::new("decode-scale");
         let path = written(&dir, "big.jpg", image::ImageFormat::Jpeg, 40, 20);
-        let pixels = pixels_of(&to_png(&path, (10, 5)).unwrap());
+        let pixels = pixels_of(&to_png(&Picture::from(&path), (10, 5)).unwrap());
         assert_eq!((pixels.width(), pixels.height()), (10, 5));
         // never up: a smaller target leaves the image alone
-        let pixels = pixels_of(&to_png(&path, (80, 40)).unwrap());
+        let pixels = pixels_of(&to_png(&Picture::from(&path), (80, 40)).unwrap());
         assert_eq!((pixels.width(), pixels.height()), (40, 20));
     }
 
@@ -525,7 +550,7 @@ pub(crate) mod tests {
             r##"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="20">
                   <rect width="40" height="20" fill="#ff0000"/></svg>"##,
         );
-        let pixels = pixels_of(&to_png(&path, (10, 5)).unwrap());
+        let pixels = pixels_of(&to_png(&Picture::from(&path), (10, 5)).unwrap());
         assert_eq!((pixels.width(), pixels.height()), (10, 5));
         assert_eq!(pixels.get_pixel(5, 2), &RED);
         // its own size is read from the markup, for laying it out
@@ -543,7 +568,7 @@ pub(crate) mod tests {
             r##"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="20">
                   <rect width="40" height="20" fill="#ff0000"/></svg>"##,
         );
-        let pixels = pixels_of(&to_png(&path, (10, 6)).unwrap());
+        let pixels = pixels_of(&to_png(&Picture::from(&path), (10, 6)).unwrap());
         assert_eq!((pixels.width(), pixels.height()), (10, 6));
         assert_eq!(pixels.get_pixel(5, 5), &RED, "the last row is background");
     }
@@ -590,7 +615,7 @@ pub(crate) mod tests {
             "plain.svg",
             r##"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"/>"##,
         );
-        let pixels = pixels_of(&to_png(&path, (8, 8)).unwrap());
+        let pixels = pixels_of(&to_png(&Picture::from(&path), (8, 8)).unwrap());
         assert_eq!(pixels.get_pixel(4, 4), &WHITE);
     }
 
@@ -604,7 +629,7 @@ pub(crate) mod tests {
             r##"<svg xmlns="http://www.w3.org/2000/svg" width="80" height="20">
                   <text x="2" y="16" font-size="14" fill="#000000">Hi</text></svg>"##,
         );
-        let pixels = pixels_of(&to_png(&path, (40, 10)).unwrap());
+        let pixels = pixels_of(&to_png(&Picture::from(&path), (40, 10)).unwrap());
         assert!(
             (0..40).any(|x| (0..10).any(|y| pixels.get_pixel(x, y).0[0] < 128)),
             "the words are missing: the build has no font support"
@@ -635,7 +660,7 @@ pub(crate) mod tests {
         };
         // a picture next to the SVG is drawn
         let inside = drawn(&dir, "sub/inside.svg", &markup("near.png"));
-        let pixels = pixels_of(&to_png(&inside, (8, 8)).unwrap());
+        let pixels = pixels_of(&to_png(&Picture::from(&inside), (8, 8)).unwrap());
         assert_eq!(
             pixels.get_pixel(4, 4),
             &GREEN,
@@ -651,13 +676,26 @@ pub(crate) mod tests {
         ] {
             let path = drawn(&dir, name, &markup(href));
             assert!(
-                to_png(&path, (8, 8)).is_none(),
+                to_png(&Picture::from(&path), (8, 8)).is_none(),
                 "{name} was drawn without the picture it asks for"
             );
         }
     }
 
     #[cfg(feature = "svg")]
+    #[test]
+    #[cfg(feature = "svg")]
+    fn words_in_a_group_are_not_lost() {
+        // the library counts only those outside every group
+        let markup = r##"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="20"><g transform="translate(2 2)"><g><text x="2" y="16">Hi</text></g></g></svg>"##;
+        let options = resvg::usvg::Options {
+            fontdb: FONTS.with(|fonts| fonts.clone()),
+            ..Default::default()
+        };
+        let tree = resvg::usvg::Tree::from_str(markup, &options).unwrap();
+        assert!(!lost_words(markup, &tree));
+    }
+
     #[test]
     fn an_svg_whose_words_are_lost_is_recognised() {
         let markup = r##"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="20"><text x="2" y="16">Hi</text></svg>"##;
@@ -705,9 +743,9 @@ pub(crate) mod tests {
         std::fs::write(&path, turned).unwrap();
 
         // 4 wide and 2 tall in the file, so 2 wide and 4 tall as it shows
-        assert_eq!(size(&plain).unwrap(), (4, 2));
-        assert_eq!(size(&path).unwrap(), (2, 4));
-        let pixels = pixels_of(&to_png(&path, (8, 8)).unwrap());
+        assert_eq!(size(&Picture::from(&plain)).unwrap(), (4, 2));
+        assert_eq!(size(&Picture::from(&path)).unwrap(), (2, 4));
+        let pixels = pixels_of(&to_png(&Picture::from(&path), (8, 8)).unwrap());
         assert_eq!((pixels.width(), pixels.height()), (2, 4));
     }
 

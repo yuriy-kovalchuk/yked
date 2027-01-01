@@ -17,8 +17,9 @@ use regex::Regex;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use super::diff::code_line;
-use super::theme;
+use super::{diagram, theme};
 use crate::editor::{CodeBlock, PageImage, PageLink};
+use crate::graphics::Picture;
 use crate::syntax;
 use crate::text::Buffer;
 
@@ -862,7 +863,7 @@ impl Renderer<'_> {
             (width, height, false)
         };
         Some(PageImage {
-            path: full,
+            picture: full.into(),
             line: 0,
             col: 0,
             width,
@@ -1043,6 +1044,10 @@ impl Renderer<'_> {
         let Some((language, code)) = self.code.take() else {
             return;
         };
+        let mistake = match self.diagram(&language, &code) {
+            Ok(drawing) => return self.push_diagram(drawing, code),
+            Err(mistake) => mistake,
+        };
         let highlights = syntax::highlight_code(&language, &code);
         let width = self.room().saturating_sub(1).max(1);
         let more = code_block_style().patch(quiet_style());
@@ -1088,6 +1093,54 @@ impl Renderer<'_> {
                 rows.push((index, start..start + length));
             }
         }
+        self.page.code_blocks.push(CodeBlock { first, rows, code });
+        if let Some(mistake) = mistake {
+            let style = Style::new().fg(theme::active().error);
+            self.push(format!("Not drawn: {mistake}"), style);
+            self.flush();
+        }
+        self.blank();
+    }
+
+    /// A code block as the diagram it describes, where the terminal shows pictures. What is
+    /// wrong with it comes back when it is one with a mistake.
+    fn diagram(&self, language: &str, code: &str) -> Result<Picture, Option<String>> {
+        if !self.images || language != "mermaid" {
+            return Err(None);
+        }
+        let (cell_width, cell_height) = crate::graphics::cell_size::get();
+        diagram::draw(code, self.room() as u32 * cell_width, cell_height)
+    }
+
+    /// A diagram in its block's place. The cursor goes over its rows, as through the code it
+    /// was drawn from: a tall one scrolls by, and `y` copies the code.
+    fn push_diagram(&mut self, picture: Picture, code: String) {
+        let Some(info) = crate::graphics::payload::info(&picture) else {
+            return;
+        };
+        let (width, height, natural) =
+            crate::graphics::fit(info.width, info.height, self.room(), None);
+        let first = self.page.lines.len();
+        self.push_image(PageImage {
+            picture,
+            line: 0,
+            col: 0,
+            width,
+            height,
+            skip: 0..0,
+            natural,
+        });
+        self.block_source = self.code_start;
+        self.flush();
+        if let Some(image) = self.page.images.last_mut() {
+            image.skip = 0..0;
+        }
+        let (count, last) = (
+            self.page.lines.len() - first,
+            code.lines().count().max(1) - 1,
+        );
+        let line_of = |row| if row + 1 == count { last } else { 0 };
+        let rows = (0..count).map(|row| (line_of(row), 0..0)).collect();
         self.page.code_blocks.push(CodeBlock { first, rows, code });
         self.blank();
     }
@@ -1450,7 +1503,8 @@ mod tests {
         let page = render_with(Some(&dir), Some(&dir), true, "![logo](logo.png)\n", 40);
         assert_eq!(page.images.len(), 1);
         let slot = &page.images[0];
-        assert_eq!(slot.path, dir.join("logo.png").canonicalize().unwrap());
+        let file = dir.join("logo.png").canonicalize().unwrap();
+        assert_eq!(slot.picture, file.into());
         // 80×40 px at the default 9×18 cells: at its own size, in the 9×3 cells that hold it
         assert_eq!((slot.width, slot.height, slot.natural), (9, 3, true));
         assert_eq!(page.lines.len(), 3);
@@ -1585,7 +1639,9 @@ mod tests {
         let page = render_with(Some(&dir), Some(&dir), true, "![a](a.png)\n", 40);
         assert_eq!(page.images.len(), 1);
         // its size came from its first bytes; the image goes out only when it is shown
-        assert!(!crate::graphics::payload::is_encoded(&page.images[0].path));
+        assert!(!crate::graphics::payload::is_encoded(
+            &page.images[0].picture
+        ));
     }
 
     #[test]
@@ -1745,6 +1801,72 @@ mod tests {
             ["body"],
             "front matter"
         );
+    }
+
+    /// `text` on a page where images show.
+    #[cfg(feature = "mermaid")]
+    fn with_images(text: &str) -> Rendered {
+        render_with(None, None, true, text, 60)
+    }
+
+    #[test]
+    #[cfg(feature = "mermaid")]
+    fn a_mermaid_block_is_drawn_as_a_picture() {
+        let text = "above\n\n```mermaid\ngraph TD\na --> b\n```\n\nbelow";
+        let page = with_images(text);
+        let [image] = &page.images[..] else {
+            panic!("expected one picture, got {:?}", page.images)
+        };
+        assert!(matches!(&image.picture, Picture::Drawing(d) if d.svg.starts_with("<svg")));
+        assert!(image.height > 3 && image.width <= 60);
+        assert!(image.skip.is_empty(), "the cursor goes over it row by row");
+        let lines: Vec<String> = page.lines.iter().map(Line::to_string).collect();
+        assert_eq!(lines[0].trim(), "above");
+        let under = &lines[image.line..image.line + image.height];
+        assert!(under.iter().all(|line| line.trim().is_empty()), "{under:?}");
+        assert_eq!(lines[image.line + image.height + 1].trim(), "below");
+        // its rows copy the text it was drawn from
+        let [block] = &page.code_blocks[..] else {
+            panic!("expected one block")
+        };
+        assert_eq!((block.first, block.rows.len()), (image.line, image.height));
+        assert_eq!(block.code, "graph TD\na --> b\n");
+    }
+
+    #[test]
+    #[cfg(feature = "mermaid")]
+    fn a_wide_diagram_shrinks_to_the_page() {
+        let chain: Vec<String> = (0..40).map(|n| format!("node{n}")).collect();
+        let text = format!("```mermaid\ngraph LR\n{}\n```", chain.join(" --> "));
+        let page = with_images(&text);
+        assert!(page.images[0].width <= 60);
+    }
+
+    #[test]
+    #[cfg(feature = "mermaid")]
+    fn a_diagram_that_is_not_drawn_stays_code() {
+        let lines = |page: &Rendered| -> Vec<String> {
+            page.lines
+                .iter()
+                .map(|line| line.to_string().trim().to_string())
+                .collect()
+        };
+        // a mistake is named under the code
+        let page = with_images("```mermaid\ngraph TD\na --> \n```");
+        assert!(page.images.is_empty());
+        let shown = lines(&page);
+        assert!(shown[1].contains("a -->"), "{shown:?}");
+        let mistake = "Not drawn: line 2: something is missing at the end of the line";
+        // it wraps as other text does
+        assert_eq!(shown[2..].join(" "), mistake);
+        // a type yked does not know is no mistake
+        let page = with_images("```mermaid\npie\n\"a\": 1\n```");
+        assert!(page.images.is_empty());
+        assert_eq!(lines(&page).len(), 2);
+        // and without images the code is all there is
+        let page = render("```mermaid\ngraph TD\na --> b\n```", 60);
+        assert!(page.images.is_empty());
+        assert!(lines(&page)[1].contains("a --> b"));
     }
 
     #[test]

@@ -21,6 +21,8 @@ mod graphics;
 mod help;
 mod input;
 mod merge_view;
+#[cfg(feature = "mermaid")]
+mod mermaid;
 mod message_box;
 mod palette;
 mod popup;

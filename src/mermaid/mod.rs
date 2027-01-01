@@ -1,0 +1,75 @@
+//! Mermaid diagrams as SVG: text in, a picture out. [`draw`] is all the rest of yked calls.
+//!
+//! Each diagram type is a [`Diagram`] with a parser and a drawer of its own, which [`read`] picks
+//! by the word the text starts with; [`layered`] places boxes joined by lines, for every type
+//! that has them. What is drawn means what Mermaid's own picture does, without being the same to
+//! the pixel.
+
+mod flowchart;
+mod geometry;
+mod label;
+mod layered;
+mod sequence;
+mod source;
+mod svg;
+
+use source::Source;
+pub use svg::{Colors, Rgb};
+
+/// A diagram drawn: its SVG, and its size at a font of [`FONT_SIZE`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct Drawing {
+    pub svg: String,
+    pub width: f32,
+    pub height: f32,
+}
+
+/// The height of the letters in a [`Drawing`], to show it at the size of the text around it.
+pub const FONT_SIZE: f32 = label::FONT_SIZE;
+
+/// Why a diagram is not drawn.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Error {
+    /// A type of diagram yked does not draw (yet).
+    Unsupported,
+    /// The text is no diagram: the line (from 1) and what is wrong there.
+    Invalid { line: usize, message: String },
+    /// More than is worth laying out.
+    TooLarge,
+}
+
+/// A diagram that was read and can be drawn.
+trait Diagram {
+    fn draw(&self, colors: &Colors) -> Result<Drawing, Error>;
+}
+
+/// Mermaid's own limit on a diagram's text.
+const MAX_TEXT: usize = 50_000;
+
+/// Draws the diagram `text` describes.
+pub fn draw(text: &str, colors: &Colors) -> Result<Drawing, Error> {
+    if text.len() > MAX_TEXT {
+        return Err(Error::TooLarge);
+    }
+    let source = Source::read(text);
+    let drawing = read(&source)?.draw(colors)?;
+    if drawing.svg.len() > svg::MAX_LENGTH {
+        return Err(Error::TooLarge);
+    }
+    Ok(match &source.title {
+        Some(title) => svg::titled(drawing, title, colors),
+        None => drawing,
+    })
+}
+
+/// The diagram `source` holds, of the type its first word names. A new type is added here.
+fn read(source: &Source) -> Result<Box<dyn Diagram>, Error> {
+    Ok(match source.kind.as_str() {
+        "flowchart" | "graph" | "flowchart-elk" => Box::new(flowchart::read(source)?),
+        "sequenceDiagram" => Box::new(sequence::read(source)?),
+        _ => return Err(Error::Unsupported),
+    })
+}
+
+#[cfg(test)]
+mod tests;

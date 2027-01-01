@@ -115,7 +115,7 @@ fn the_message_line_tells_where_the_link_at_the_cursor_goes() {
 #[test]
 fn an_image_partly_scrolled_out_shows_only_its_rows_inside_the_window() {
     let image = || PageImage {
-        path: std::path::PathBuf::from("a.png"),
+        picture: std::path::PathBuf::from("a.png").into(),
         line: 4,
         col: 0,
         width: 9,
@@ -176,7 +176,7 @@ fn an_image_file_tab_shows_the_image() {
     screen(&editor, 40, 12);
     let placements = editor.image_placements();
     assert_eq!(placements.len(), 1);
-    assert_eq!(placements[0].path, path);
+    assert_eq!(placements[0].picture, path.into());
     assert!(placements[0].width <= 40);
 }
 
@@ -201,7 +201,7 @@ fn an_svg_tab_shows_its_picture_only_when_it_is_asked_for() {
     screen(&editor, 40, 12);
     let placements = editor.image_placements();
     assert_eq!(placements.len(), 1);
-    assert_eq!(placements[0].path, path);
+    assert_eq!(placements[0].picture, path.into());
 }
 
 #[cfg(feature = "svg")]

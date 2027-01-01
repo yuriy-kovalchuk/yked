@@ -129,7 +129,7 @@ pub(super) fn image_placements(
             let to = (image.line + image.height).min(top + height);
             let room = usize::from(body.width).saturating_sub(image.col);
             (from < to && room > 0).then(|| Placement {
-                path: image.path.clone(),
+                picture: image.picture.clone(),
                 x: body.x + image.col as u16,
                 y: body.y + (from - top) as u16,
                 width: image.width.min(room) as u16,

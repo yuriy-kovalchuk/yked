@@ -6,6 +6,7 @@ mod change_tree;
 mod command_picker;
 mod commit;
 mod conflicts;
+mod diagram;
 mod diff;
 mod diff_pane;
 mod file_dialog;
